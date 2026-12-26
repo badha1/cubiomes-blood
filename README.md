@@ -316,3 +316,9 @@ The first needs a full clone, clang and CMake, and takes about a minute. The wor
 ## License
 
 Cubiomes has the [MIT license](LICENSE). The loot code derives from a library with [its own copyright notice](loot/LICENSE_loot_library.h.txt).
+
+## Disclaimer
+
+This project is not affiliated with, endorsed by or associated with Mojang Studios or Microsoft. Minecraft is a trademark of Microsoft.
+
+The loot tables in `loot/loot_tables` and the tables made from the game's files, such as `tables/loot_sources.blood` and `tables/structure_layouts.blood`, contain data from *Minecraft: Java Edition*. The rights to that data belong to Mojang, and the MIT license of this project does not cover it.
