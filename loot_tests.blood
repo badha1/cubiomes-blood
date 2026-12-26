@@ -45,6 +45,9 @@ test "stronghold chests of 26.3 hold what they do in the game" {
 
 test "loot follows the rules of its version" {
     for (version, name, index, expected) in [
+        (Version.V1_14, "chests/woodland_mansion", 13u64, "book+sharpness 3 x1, bread x2, gunpowder x7, iron_ingot x1, redstone x3, rotten_flesh x6, string x1")
+        (Version.V1_16, "chests/village/village_fisher", 7u64, "barrel x3, coal x3, cod x2, water_bucket x3, wheat_seeds x2")
+        (Version.V1_17, "chests/village/village_fisher", 7u64, "barrel x3, coal x3, cod x2, water_bucket x1, wheat_seeds x2")
         (Version.V1_18, "chests/village/village_weaponsmith", 3u64, "apple x2, bread x2, iron_helmet x1, iron_ingot x2, iron_leggings x2, saddle x1")
         (Version.V1_19_2, "chests/ancient_city", 6u64, "book x3, book+mending 1 x1, coal x9, compass x2, diamond_horse_armor x1, echo_shard x2, sculk x14, soul_torch x2")
         (Version.V1_19_2, "chests/desert_pyramid", 17u64, "bone x21, book+efficiency 4 x1, golden_horse_armor x1, rotten_flesh x1, sand x3")

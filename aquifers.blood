@@ -80,11 +80,18 @@ priv struct AquiferColumn {
 priv const SURFACE_CHUNKS: [(i32, i32); 12] = [(-2, -1), (-1, -1), (0, -1), (1, -1), (-3, 0), (-2, 0), (-1, 0), (1, 0), (-2, 1), (-1, 1), (0, 1), (1, 1)]
 
 /// The height of the lowest block above the ground that is neither solid nor a fluid, without the
-/// caves of carvers. The game places structures by it. This is for the Overworld from 1.18 on.
+/// caves of carvers. The game places structures by it. This is for the Overworld from Beta 1.8 on.
 @overflow(wrap)
-pub fn TerrainNoise.ground_height(noise: TerrainNoise, x: i32, z: i32) -> i32 requires noise.caves.is_some() {
+pub fn TerrainNoise.ground_height(noise: TerrainNoise, x: i32, z: i32) -> i32 requires noise.caves.is_some() || noise.generator.version < Version.V1_18 {
+    if noise.generator.version < Version.V1_18 { return noise.ground_height_without_aquifers(x, z) }
     let aquifers = AquiferNoise.new(noise.generator.seed)
     noise.ground_height_with(mut aquifers, x, z)
+}
+
+/// `TerrainNoise.ground_height` before 1.18, when everything below the level of the sea was water.
+fn TerrainNoise.ground_height_without_aquifers(noise: TerrainNoise, x: i32, z: i32) -> i32 {
+    let solid = noise.surface_height(x, z)
+    if solid > SEA_LEVEL { solid } else { SEA_LEVEL }
 }
 
 /// `TerrainNoise.ground_height` with prepared aquifers, for many positions in one world.

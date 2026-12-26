@@ -2,7 +2,8 @@
 ///
 /// The source directory has a subdirectory for every version in `VERSIONS`. In it are `structure` (or
 /// `structures`, as older versions call it) and `worldgen` from `data/minecraft` in the game's jar. Up to
-/// 1.19.2 the jar has no `worldgen`, but the game's data generator writes it with `--reports`. Run:
+/// 1.19.2 the jar has no `worldgen`, but the game's data generator writes it with `--reports`.
+/// Before 1.18 the pools are only in the game's code, so they have to be written from there in the same form. Run:
 ///
 ///     blood run structure_layouts.main -- SOURCE_DIRECTORY tables/structure_layouts.blood
 ///
@@ -10,7 +11,8 @@
 namespace structure_layouts
 
 /// The versions that are read, from old to new. The others have the layouts of the one before.
-const VERSIONS: [str; 15] = [
+const VERSIONS: [str; 20] = [
+    "1_14", "1_15", "1_16_1", "1_16", "1_17",
     "1_18", "1_19_2", "1_19", "1_20", "1_21_1", "1_21_3", "1_21_4", "1_21_5", "1_21_6", "1_21_9", "1_21_11", "26_1",
     "26_2", "26_3", "26_4",
 ]
@@ -48,7 +50,9 @@ pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress
             let root = "${arguments[0]}/$version"
             let is_renamed = std.sys.Fs.exists("$root/structure")?
             let structures = if is_renamed { "$root/structure" } else { "$root/structures" }
-            let data = GameData { structures, worldgen: "$root/worldgen" }
+            let data = GameData {
+                structures, worldgen: "$root/worldgen", is_sorted_by_height: version == "1_14" || version == "1_15"
+            }
             data.read_pools(version, mut layouts)?
             data.read_mansion(version, mut layouts)?
         }

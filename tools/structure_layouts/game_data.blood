@@ -35,7 +35,12 @@ struct Element { weight: u64, template: Option<str>, is_rigid: bool }
 struct Pool { fallback: str, elements: Vec<Element> }
 
 /// The files of one version: `structures` holds the templates, and `worldgen` the pools.
-struct GameData { structures: str, worldgen: str }
+struct GameData {
+    structures: str
+    worldgen: str
+    /// Whether the game sorts the blocks of a template by height alone, as it did up to 1.15.
+    is_sorted_by_height: bool
+}
 
 /// The pools from which the structures start.
 const START_POOLS: [str; 8] = [
@@ -165,15 +170,18 @@ fn GameData.read_template(data: GameData, name: str) -> Template needs { std.sys
         }
     }
     // The game goes through the blocks of a template layer by layer. Markers come after all blocks.
-    template.jigsaws.sort_by_key({ jigsaw => jigsaw.position.order() })
-    template.containers.sort_by_key({ container => container.position.order() })
-    markers.sort_by_key({ marker => marker.position.order() })
+    let by_height = data.is_sorted_by_height
+    template.jigsaws.sort_by_key({ jigsaw => jigsaw.position.order(by_height) })
+    template.containers.sort_by_key({ container => container.position.order(by_height) })
+    markers.sort_by_key({ marker => marker.position.order(by_height) })
     for marker in markers { template.containers.push(marker.clone()) }
     move template
 }
 
 fn read_jigsaw(at: Position, state: std.json.DocNode, data: std.json.DocNode) -> Jigsaw fails { BadData } {
-    let orientation = text(member(either(state, "Properties", "properties")?, "orientation")?)?
+    let properties = either(state, "Properties", "properties")?
+    if properties.get("facing") is .Some(facing) { return read_old_jigsaw(at, text(facing)?, data)? }
+    let orientation = text(member(properties, "orientation")?)?
     let is_vertical = orientation.starts_with("up") || orientation.starts_with("down")
     Jigsaw {
         position: at
@@ -185,6 +193,17 @@ fn read_jigsaw(at: Position, state: std.json.DocNode, data: std.json.DocNode) ->
         pool: short_name(text(member(data, "pool")?)?)
         selection_priority: if data.get("selection_priority") is .Some(priority) { number(priority)? } else { 0 }
         placement_priority: if data.get("placement_priority") is .Some(priority) { number(priority)? } else { 0 }
+    }
+}
+
+/// Up to 1.15 jigsaws had no top, so those that face up or down always rolled. They fit others of the same type.
+fn read_old_jigsaw(at: Position, facing: str, data: std.json.DocNode) -> Jigsaw fails { BadData } {
+    let is_vertical = facing == "up" || facing == "down"
+    let kind = short_name(text(member(data, "attachement_type")?)?)
+    Jigsaw {
+        position: at, orientation: if is_vertical { "${facing}_north" } else { "${facing}_up" }, is_rollable: is_vertical
+        name: kind.clone(), target: kind, pool: short_name(text(member(data, "target_pool")?)?)
+        selection_priority: 0, placement_priority: 0
     }
 }
 
@@ -208,8 +227,11 @@ fn feature_template() -> Template {
     Template { size: Position { x: 1, y: 1, z: 1 }, jigsaws: move jigsaws, containers: Vec.new() }
 }
 
-/// Where a block comes among the others of a template.
-fn Position.order(position: Position) -> u64 { position.y << 16 | position.x << 8 | position.z }
+/// Where a block comes among the others of a template. By height alone, blocks of a layer keep the order of the file.
+fn Position.order(position: Position, by_height: bool) -> u64 {
+    if by_height { return position.y }
+    position.y << 16 | position.x << 8 | position.z
+}
 
 fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
 

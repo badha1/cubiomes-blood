@@ -1,4 +1,4 @@
-/// The layouts of woodland mansions from 1.18 on.
+/// The layouts of woodland mansions from 1.14 on.
 ///
 /// The game draws the corridors and rooms on a grid whose cells are 8 blocks wide, and then places
 /// templates for the walls, the roofs and the insides of the rooms.
@@ -50,19 +50,19 @@ priv struct MansionPlan {
     rooms: [FloorRooms; 3] = [FloorRooms {}; 3]
 }
 
-/// The pieces of a mansion with its chests, or `None` before 1.18, and where the ground is too low.
+/// The pieces of a mansion with its chests, or `None` before 1.14, and where the ground is too low.
 ///
 /// `ground_height` gives the lowest free block above the ground or the water.
 @overflow(wrap)
 fn mansion_pieces(loot: ChestSeeds, chunk_x: i32, chunk_z: i32, ground_height: (i32, i32) -> i32) -> Option<Vec<Piece>> {
-    if loot.version < Version.V1_18 { return .None }
+    if loot.version < Version.V1_14 { return .None }
     let r = chunk_random(loot.seed, chunk_x, chunk_z)
     let rotation = r.next_int(4)
     let lowest = i32.MAX
     for pos in mansion_corners(chunk_x, chunk_z, rotation) { lowest = std.num.min(lowest, ground_height(pos.x, pos.z) - 1) }
     if lowest < MANSION_HEIGHT_MIN { return .None }
     let origin = Pos3 { x: chunk_x * 16 + 7, y: lowest, z: chunk_z * 16 + 7 }
-    // 1.18 placed mansions one block further along each axis.
+    // Up to 1.18 the game placed mansions one block further along each axis.
     if loot.version < Version.V1_19_2 { origin = Pos3 { x: origin.x + 1, y: origin.y + 1, z: origin.z + 1 } }
 
     let plan = MansionPlan { r }

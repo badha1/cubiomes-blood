@@ -112,6 +112,8 @@ priv fn village_salt(version: Version, biome: i32) -> Option<StructureSalt> {
         _ => return .None
     }
     let salt = salt_at(SALTS_VILLAGE, version)?
+    // All types were one structure before.
+    if version < Version.V1_18 { return .Some(salt) }
     // The order was not alphabetical at first.
     if version < Version.V1_19 && order < 2 { order = 1 - order }
     salt.decorator_index += order
@@ -260,14 +262,18 @@ priv const SALTS_END_CITY: [SaltEra; 6] = [
     SaltEra { since: .V1_19, step: 4, index: 2 }
     SaltEra { since: .V26_3, step: 4, index: 20 }
 ]
-/// The salts of the first type of village. The others follow it.
-priv const SALTS_VILLAGE: [SaltEra; 4] = [
+/// The salts of the first type of village. The others follow it from 1.18 on.
+priv const SALTS_VILLAGE: [SaltEra; 6] = [
+    SaltEra { since: .V1_14, step: 3, index: 9 }
+    SaltEra { since: .V1_16_1, step: 4, index: 11 }
     SaltEra { since: .V1_18, step: 4, index: 13 }
     SaltEra { since: .V1_19_2, step: 4, index: 14 }
     SaltEra { since: .V1_19, step: 4, index: 21 }
     SaltEra { since: .V26_3, step: 4, index: 39 }
 ]
-priv const SALTS_MANSION: [SaltEra; 3] = [
+priv const SALTS_MANSION: [SaltEra; 5] = [
+    SaltEra { since: .V1_14, step: 3, index: 7 }
+    SaltEra { since: .V1_16_1, step: 4, index: 1 }
     SaltEra { since: .V1_18, step: 4, index: 1 }
     SaltEra { since: .V1_19, step: 4, index: 5 }
     SaltEra { since: .V26_3, step: 4, index: 23 }

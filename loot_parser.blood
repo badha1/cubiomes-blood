@@ -251,8 +251,9 @@ fails { std.json.Bad, UnsupportedLoot } {
         match name {
             "set_count" => {
                 functions.push(.SetCount(IntRange.parse(function.field("count")?)?))
-                // Up to 1.20.4 the count couldn't be higher than that of a full stack.
-                if parser.version < Version.V1_20 && !is_stackable(item) { functions.push(.LimitCount(1)) }
+                // From 1.17 to 1.20.4 the count couldn't be higher than that of a full stack.
+                let is_limited = parser.version >= Version.V1_17 && parser.version < Version.V1_20
+                if is_limited && !is_stackable(item) { functions.push(.LimitCount(1)) }
             }
             "set_stew_effect" => functions.push(parse_stew_effects(function)?)
             "set_potion" => {

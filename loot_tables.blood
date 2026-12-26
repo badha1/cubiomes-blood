@@ -4,7 +4,8 @@ namespace cubiomes
 /// The loot table with the given name, such as `chests/igloo_chest` or the `table` of a `Chest`, as it is
 /// in the given version. `None` if there is no such table, or if the library doesn't know it for the
 /// version. The first version with loot tables here is 1.13, or the one that added the
-/// structure. Those of villages and mansions start with 1.18.
+/// structure. Those of villages start with 1.14, which gave their houses new chests, and those of
+/// mansions with 1.14 too, the first version whose mansions the library lays out.
 pub fn LootTable.builtin(name: str, version: Version) -> Option<LootTable> {
     let table: Option<Option<LootTable>> = try LootTable.parse(name, version, LOOT_SOURCES)
     // A test reads all the built-in tables, so that none of them fails here.

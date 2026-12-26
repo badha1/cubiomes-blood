@@ -1,5 +1,5 @@
 /// The layouts of the structures that the game assembles from templates with jigsaw blocks: villages,
-/// ancient cities, trail ruins and trial chambers, from 1.18 on.
+/// ancient cities, trail ruins and trial chambers. Villages are built this way since 1.14.
 ///
 /// Each jigsaw block of a piece names a pool of templates that may continue there, and the jigsaw
 /// that the next template has to attach with. The game tries the pool in a random order until a
@@ -130,7 +130,7 @@ priv struct Layout {
 /// `ground_height` gives the lowest free block above the ground or the water. Ancient cities and
 /// trial chambers don't use it.
 fn jigsaw_pieces(kind: StructureKind, loot: ChestSeeds, chunk_x: i32, chunk_z: i32, biome: i32, ground_height: (i32, i32) -> i32) -> Option<Vec<Piece>> {
-    if loot.version < Version.V1_18 { return .None }
+    if loot.version < Version.V1_14 { return .None }
     let layout = Layout {
         version: loot.version, rules: layout_rules(kind, biome)?, r: chunk_random(loot.seed, chunk_x, chunk_z)
         aliases: [(u64.MAX, 0); 4], pieces: Vec.new(), spaces: Vec.new(), pending: Vec.new(), pool_heights: Vec.new()
@@ -266,7 +266,7 @@ priv fn Layout.append_shuffled(mut layout: Layout, mut candidates: Vec<u64>, poo
     }
     let count = candidates.len()
     layout.r.shuffle(mut candidates[from..count])
-    // 1.18 also draws for the last one.
+    // Up to 1.18 the game also draws for the last one.
     if layout.version < Version.V1_19_2 && count > from { let _ = layout.r.next_int(1) }
 }
 
@@ -379,7 +379,7 @@ priv fn Layout.space_limits(layout: Layout, middle: Pos3) -> Bounds {
     limits
 }
 
-/// The lowest and the highest block of the Overworld from 1.18 on.
+/// The lowest and the highest block of the Overworld from 1.18 on, which limit no structure before 1.21.1.
 priv const WORLD_Y_MIN: i32 = -64
 priv const WORLD_Y_MAX: i32 = 319
 
@@ -545,6 +545,7 @@ priv fn Layout.pool_height(mut layout: Layout, pool_first: u64) -> i32 {
 priv struct ChunkDraws { chunk: Pos, r: RandomSource, is_known: bool = true }
 
 priv const FEATURE_PREFIX: str = "feature/"
+priv const MANSION_LOOT: str = "chests/woodland_mansion"
 
 /// The pieces in the form that the library returns. In each chunk, all containers of all pieces draw
 /// their seeds one after the other, including those without loot.
@@ -571,10 +572,15 @@ fn pieces_with_chests(placed_pieces: [LayoutPiece], loot: ChestSeeds) -> Vec<Pie
             let container = LAYOUT_CONTAINERS[template.containers + j].to_u64()
             let block = turned_block(mirrored(packed_pos(container), placed.mirror), placed.rotation)
             let pos = Pos { x: placed.pos.x + block.x, z: placed.pos.z + block.z }
-            let at = chunk_draws_index(mut chunks, loot, pos)
-            let drawn = chunks[at].r.next_long()
-            let seed: Option<u64> = if chunks[at].is_known { .Some(drawn) } else { .None }
             let table = LAYOUT_LOOT[container >> 18]
+            // Up to 1.15 only the code of mansions gave chests a seed. The others got one when they were opened.
+            let seed: Option<u64> = if loot.version >= Version.V1_16_1 || table == MANSION_LOOT {
+                let at = chunk_draws_index(mut chunks, loot, pos)
+                let drawn = chunks[at].r.next_long()
+                if chunks[at].is_known { .Some(drawn) } else { .None }
+            } else {
+                .None
+            }
             if table != "" { piece.chests.push(Chest { pos, table: table.clone(), seed }) }
         }
         pieces.push(piece)

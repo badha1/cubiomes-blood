@@ -24,12 +24,12 @@ Below is a list of all the major features in this library:
 - Structure piece and loot generation (loot generation only for 1.13+):
   - Mineshaft generation (b1.8+).
   - Stronghold generation and portal eye count (b1.8+, including eye count).
-  - Village generation (b1.8 to 1.13 and 1.18+, including loot).
+  - Village generation (b1.8+, including loot; the chests of 1.14 and 1.15 have no loot seed in the game either).
   - Fortress generation (1.0+).
   - End city generation (1.9+).
   - Ocean ruin generation (1.13+).
   - Abandoned camp generation (26.3+).
-  - Woodland mansion generation (1.18+ including loot).
+  - Woodland mansion generation (1.14+ including loot).
   - Ancient city generation (1.19+ including loot).
   - Trail ruin generation (1.20+, without what is buried in them).
   - Trial chamber generation (1.21+ including the loot of chests, barrels, pots and dispensers).
@@ -130,7 +130,7 @@ The generation of structures can usually be regarded as a two-stage process: gen
 
 From 1.18 on, desert pyramids, jungle temples and woodland mansions also depend on the height of the terrain. In a sample of 26.4 seeds, only about half of the desert pyramids and two thirds of the jungle temples with the right biome also had the right terrain. `TerrainNoise.is_viable_structure` checks the terrain too. It gives the same answer as the game, underground water included, and takes 60 to 100 microseconds, so call it after `Generator.is_viable_structure`. The C version only has a rough estimate; see its issue [#19](https://github.com/xpple/cubiomes/issues/19). End cities and Nether fossils have checks of their own: `Generator.end_city_height` and `BlendedNoise.fossil_height`.
 
-`structure_pieces` lists the rooms, houses and corridors of a structure, with their chests and the seeds of their loot. From 1.18 on, villages, mansions and trail ruins follow the height of the ground, so they need `TerrainNoise.structure_pieces`; a village takes about 5 milliseconds. `TerrainNoise.ground_height` gives that height for any block column. The loot seed of a chest is `None` where it depends on trees or other features that the game places before it, as for about one in seven village chests.
+`structure_pieces` lists the rooms, houses and corridors of a structure, with their chests and the seeds of their loot. From 1.14 on, villages and mansions, and later trail ruins, follow the height of the ground, so they need `TerrainNoise.structure_pieces`; a village takes about 5 milliseconds. `TerrainNoise.ground_height` gives that height for any block column. The loot seed of a chest is `None` where it depends on trees or other features that the game places before it, as for about one in seven village chests. In 1.14 and 1.15 no village chest has one, because the game itself picks the loot when a player opens the chest.
 
 ```blood
 /// Finds a seed with a Pillager Outpost in the chunk at the origin.

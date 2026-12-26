@@ -9,7 +9,8 @@ pub struct Chest {
     /// The name of the loot table without its namespace, such as "chests/igloo_chest".
     pub table: str
     /// `None` if it cannot be told: trees and piles in the same chunk of a village or an ancient city
-    /// draw random numbers before, and how many depends on the blocks around them.
+    /// draw random numbers before, and how many depends on the blocks around them. In 1.14 and 1.15 the
+    /// chests of villages have no seed at all until a player opens them.
     pub seed: Option<u64>
 }
 
@@ -111,7 +112,7 @@ pub fn structure_pieces(kind: StructureKind, version: Version, seed: u64, x: i32
 }
 
 /// The pieces of a structure like those of `structure_pieces`, but also for the structures that
-/// follow the ground: villages and mansions from 1.18 on, and trail ruins.
+/// follow the ground: villages and mansions from 1.14 on, and trail ruins.
 ///
 /// The height of the ground is that of the terrain without caves and other carvers, as in the game.
 pub fn TerrainNoise.structure_pieces(noise: TerrainNoise, kind: StructureKind, x: i32, z: i32, biome: i32) -> Option<Vec<Piece>> {
@@ -121,9 +122,15 @@ pub fn TerrainNoise.structure_pieces(noise: TerrainNoise, kind: StructureKind, x
     let loot = ChestSeeds { version, seed, salt: structure_salt(kind, version, biome)? }
     let aquifers = AquiferNoise.new(seed)
     if kind == StructureKind.Mansion {
-        return mansion_pieces(loot, x >> 4, z >> 4, { block_x, block_z => noise.ground_height_with(mut aquifers, block_x, block_z) })
+        return mansion_pieces(loot, x >> 4, z >> 4, { block_x, block_z => noise.structure_height(mut aquifers, block_x, block_z) })
     }
-    jigsaw_pieces(kind, loot, x >> 4, z >> 4, biome, { block_x, block_z => noise.ground_height_with(mut aquifers, block_x, block_z) })
+    jigsaw_pieces(kind, loot, x >> 4, z >> 4, biome, { block_x, block_z => noise.structure_height(mut aquifers, block_x, block_z) })
+}
+
+/// The height on which the game places structures.
+priv fn TerrainNoise.structure_height(noise: TerrainNoise, mut aquifers: AquiferNoise, x: i32, z: i32) -> i32 {
+    if noise.generator.version >= Version.V1_18 { return noise.ground_height_with(mut aquifers, x, z) }
+    noise.ground_height_without_aquifers(x, z)
 }
 
 // ── Boxes ──────────────────────────────────────────────────────────────────────
