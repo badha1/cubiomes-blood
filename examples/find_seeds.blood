@@ -1,0 +1,31 @@
+/// Prints seeds with a village and an outpost near a Cherry Grove at the origin.
+namespace examples.find_seeds
+
+const SEED_COUNT_MAX: u64 = 10
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let query = cubiomes.SeedQuery {
+            version: cubiomes.Version.V26_4
+            // Structures count if they are at most 300 blocks from the origin along each axis.
+            structures: [
+                cubiomes.StructurePlace { kind: .Village, area: cubiomes.Area.around(0, 0, 300) }
+                cubiomes.StructurePlace { kind: .Outpost, area: cubiomes.Area.around(0, 0, 300) }
+            ]
+            // The areas of biomes are in cells of four blocks.
+            biomes: [cubiomes.BiomePlace {
+                area: cubiomes.Area.around(0, 0, 25)
+                any_of: cubiomes.BiomeSet.of([cubiomes.Biome.CHERRY_GROVE])
+            }]
+        }
+        let .Some(finder) = cubiomes.SeedFinder.new(query, 0) else { return }
+        let count: u64 = 0
+        while !finder.is_finished() {
+            for seed in finder.next_batch() {
+                std.sys.Stdio.write_out(std.bytes.of_str("${seed.to_i64()}\n"))?
+                count += 1
+                if count == SEED_COUNT_MAX { return }
+            }
+        }
+    }
+}

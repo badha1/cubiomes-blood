@@ -17,6 +17,11 @@ pub struct Area {
 @inline @overflow(wrap)
 pub fn Area.len(area: Area) -> u64 { area.width.to_u64() * area.height.to_u64() }
 
+/// The square area up to a distance from a position, for example to search near it.
+pub fn Area.around(x: i32, z: i32, distance: i32) -> Area requires distance >= 0 {
+    Area { x: x - distance, z: z - distance, width: 2 * distance + 1, height: 2 * distance + 1 }
+}
+
 /// The area with a border of one cell on each side.
 @inline @overflow(wrap)
 priv fn Area.bordered(area: Area) -> Area {

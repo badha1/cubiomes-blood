@@ -224,11 +224,21 @@ priv fn check_climate_filter(version: Version, large_biomes: bool, places: [Biom
     assert skipped > 0
 }
 
-test "the climate filter finds the same seeds as full seeding" {
+// These are apart because full seeding takes long without optimizations.
+
+test "the climate filter of 1.18 finds the same seeds as full seeding" {
+    let point = Area { x: 10, z: -20, width: 1, height: 1 }
+    check_climate_filter(.V1_18, false, [BiomePlace { area: point, any_of: BiomeSet.of([Biome.JUNGLE, Biome.DESERT]) }], 300)
+}
+
+test "the climate filter of large biomes finds the same seeds as full seeding" {
+    let point = Area { x: 10, z: -20, width: 1, height: 1 }
+    check_climate_filter(.V1_21_11, true, [BiomePlace { area: point, any_of: BiomeSet.of([Biome.PLAINS]) }], 300)
+}
+
+test "the climate filter of an area finds the same seeds as full seeding" {
     let point = Area { x: 10, z: -20, width: 1, height: 1 }
     let area = Area { x: -40, z: 700, width: 41, height: 30 }
-    check_climate_filter(.V1_18, false, [BiomePlace { area: point, any_of: BiomeSet.of([Biome.JUNGLE, Biome.DESERT]) }], 300)
-    check_climate_filter(.V1_21_11, true, [BiomePlace { area: point, any_of: BiomeSet.of([Biome.PLAINS]) }], 300)
     check_climate_filter(.V26_4, false, [
         BiomePlace { area, any_of: BiomeSet.of([Biome.FOREST]), spacing: 8 },
         BiomePlace { area: point, any_of: BiomeSet.of([Biome.RIVER, Biome.OCEAN, Biome.PLAINS]) },

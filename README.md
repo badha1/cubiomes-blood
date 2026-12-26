@@ -32,6 +32,7 @@ Below is a list of all the major features in this library:
 - Structure loot generation (1.13+, excluding the above list): Bastions (limited), Buried Treasures, Desert Pyramids, Igloos, Jungle Temples, Pillager Outposts, Ruined Portals (OW/NE) and Shipwrecks.
 - Arbitrary loot table support, including support for [random sequences](https://minecraft.wiki/w/Random_sequence_format).
 - Fast Xoroshiro128++ state advancement.
+- A seed finder for structures and biomes at chosen places, on all processor cores (b1.8+).
 
 There are many more features than the above, if you need something, chances are it is supported.
 
@@ -152,6 +153,48 @@ pub fn main() fails { std.sys.IoError } {
     }
 }
 ```
+
+### Finding Seeds
+
+`SeedFinder` searches for seeds with structures and biomes at places of your choice. It runs the cheapest checks first: the positions of the attempts, then the biomes, and the terrain last. It works through the seeds in batches, so a program can show progress or stop at any time. The more unusual the combination, the longer it takes, and `SeedFinder.new` returns `None` if the version lacks a structure or biome.
+
+By default it returns one seed for each combination of structure positions; `seeds_per_layout` allows more. From 1.18 on it checks every fourth cell of a biome area along each axis, so it can miss small patches of a biome. Set `spacing` to 1 to check every cell. It can't search for strongholds.
+
+```blood
+/// Prints seeds with a village and an outpost near a Cherry Grove at the origin.
+namespace examples.find_seeds
+
+const SEED_COUNT_MAX: u64 = 10
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let query = cubiomes.SeedQuery {
+            version: cubiomes.Version.V26_4
+            // Structures count if they are at most 300 blocks from the origin along each axis.
+            structures: [
+                cubiomes.StructurePlace { kind: .Village, area: cubiomes.Area.around(0, 0, 300) }
+                cubiomes.StructurePlace { kind: .Outpost, area: cubiomes.Area.around(0, 0, 300) }
+            ]
+            // The areas of biomes are in cells of four blocks.
+            biomes: [cubiomes.BiomePlace {
+                area: cubiomes.Area.around(0, 0, 25)
+                any_of: cubiomes.BiomeSet.of([cubiomes.Biome.CHERRY_GROVE])
+            }]
+        }
+        let .Some(finder) = cubiomes.SeedFinder.new(query, 0) else { return }
+        let count: u64 = 0
+        while !finder.is_finished() {
+            for seed in finder.next_batch() {
+                std.sys.Stdio.write_out(std.bytes.of_str("${seed.to_i64()}\n"))?
+                count += 1
+                if count == SEED_COUNT_MAX { return }
+            }
+        }
+    }
+}
+```
+
+To write such a search yourself, use `ClimateFilter` with `Generator.set_seed_for`. From 1.18 on, seeding the biome noise takes most of the time, and this stops as soon as the wanted biomes are impossible.
 
 ### Quad-Witch-Huts
 

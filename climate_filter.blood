@@ -26,16 +26,16 @@ pub const PLACE_CELLS_MAX: u64 = 1 << 20
 priv fn checked_start(size: i32, spacing: i32) -> i32 { (size - 1) % spacing / 2 }
 
 /// The cells of a place to check.
-fn BiomePlace.cells(place: BiomePlace) -> Vec<Pos>
+fn BiomePlace.cells(place: BiomePlace) -> Vec<Pos3>
     requires place.area.width > 0 requires place.area.height > 0 requires place.spacing > 0 {
     let step = place.spacing.to_u64()
     assert (place.area.width.to_u64() / step + 1) * (place.area.height.to_u64() / step + 1) <= PLACE_CELLS_MAX
-    let cells: Vec<Pos> = []
+    let cells: Vec<Pos3> = []
     let z = checked_start(place.area.height, place.spacing)
     while z < place.area.height {
         let x = checked_start(place.area.width, place.spacing)
         while x < place.area.width {
-            cells.push(Pos { x: place.area.x + x, z: place.area.z + z })
+            cells.push(Pos3 { x: place.area.x + x, y: place.y, z: place.area.z + z })
             x += place.spacing
         }
         z += place.spacing
@@ -46,8 +46,8 @@ fn BiomePlace.cells(place: BiomePlace) -> Vec<Pos>
 /// The biomes that a seed needs at some places; see `BiomeNoise.set_seed_for`. It also holds the
 /// working space, so every thread needs its own.
 pub struct ClimateFilter {
-    priv places: Vec<BiomePlace>
-    /// The climates of the wanted biomes of each place.
+    /// The wanted biomes of each place, and their climates.
+    priv biomes: Vec<BiomeSet>
     priv wanted: Vec<Vec<ClimateLimits>>
     /// The checked cells, in the order of the places.
     priv points: Vec<ClimatePoint>
@@ -59,7 +59,7 @@ pub struct ClimateFilter {
 @derive(Copy)
 priv struct ClimatePoint {
     place: u64
-    cell: Pos
+    cell: Pos3
     /// Where the noise is sampled.
     x: f64 = 0.0
     z: f64 = 0.0
@@ -79,23 +79,33 @@ priv const SHIFT_DISTANCE_MAX: f64 = 1.4142135623730951 * 4.0 * 1.25 * 2.0 * (14
 
 /// Creates a filter, or `None` if a place wants no biome that the Overworld of the version has.
 pub fn ClimateFilter.new(version: Version, places: [BiomePlace]) -> Option<ClimateFilter> requires version >= Version.V1_18 {
-    let filter = ClimateFilter { places: [], wanted: [], points: [], is_used: [false; 6] }
-    for place in places {
-        let wanted: Vec<ClimateLimits> = []
-        for id in 0..192i32 {
-            if !place.any_of.has(id) { continue }
-            if !Biome.is_overworld(version, id) { continue }
-            if ClimateLimits.of(version, id) is .Some(limits) { wanted.push(limits) }
-        }
-        if wanted.is_empty() { return .None }
-        for limits in wanted {
-            for i in 0..6u64 { if limits.ranges[i].0 != MIN || limits.ranges[i].1 != MAX { filter.is_used[i] = true } }
-        }
-        for cell in place.cells() { filter.points.push(ClimatePoint { place: filter.places.len(), cell }) }
-        filter.wanted.push(wanted)
-        filter.places.push(place)
-    }
+    let filter = ClimateFilter.empty()
+    for place in places { if !filter.add_place(version, place.any_of, place.cells()) { return .None } }
     .Some(filter)
+}
+
+/// A filter that needs at least one place before it can be used.
+fn ClimateFilter.empty() -> ClimateFilter { ClimateFilter { biomes: [], wanted: [], points: [], is_used: [false; 6] } }
+
+fn ClimateFilter.is_empty(filter: ClimateFilter) -> bool { filter.biomes.is_empty() }
+
+/// Adds some 1:4 cells of which one needs a wanted biome. Returns false, and adds nothing, if the
+/// Overworld of the version has none of the biomes.
+fn ClimateFilter.add_place(mut filter: ClimateFilter, version: Version, any_of: BiomeSet, cells: [Pos3]) -> bool requires cells.len() > 0 {
+    let wanted: Vec<ClimateLimits> = []
+    for id in 0..192i32 {
+        if !any_of.has(id) { continue }
+        if !Biome.is_overworld(version, id) { continue }
+        if ClimateLimits.of(version, id) is .Some(limits) { wanted.push(limits) }
+    }
+    if wanted.is_empty() { return false }
+    for limits in wanted {
+        for i in 0..6u64 { if limits.ranges[i].0 != MIN || limits.ranges[i].1 != MAX { filter.is_used[i] = true } }
+    }
+    for cell in cells { filter.points.push(ClimatePoint { place: filter.wanted.len(), cell }) }
+    filter.wanted.push(wanted)
+    filter.biomes.push(any_of)
+    true
 }
 
 /// Seeds the noise like `BiomeNoise.set_seed` if the seed can have the wanted biomes. Otherwise it
@@ -132,6 +142,25 @@ pub fn BiomeNoise.set_seed_for(mut noise: BiomeNoise, seed: u64, large_biomes: b
     if !filter.is_used[limits_index(.Erosion)] { climate_init(mut noise.erosion, random, large_biomes, .Erosion, .None) }
     if !filter.is_used[limits_index(.Continentalness)] { climate_init(mut noise.continentalness, random, large_biomes, .Continentalness, .None) }
     true
+}
+
+/// Like `BiomeNoise.set_seed_for`, for the Overworld of a generator. After false, the generator must be
+/// seeded again before it is used.
+pub fn Generator.set_seed_for(mut generator: Generator, seed: u64, mut filter: ClimateFilter) -> bool requires generator.version >= Version.V1_18 {
+    generator.dimension = .Overworld
+    generator.seed = seed
+    generator.sha = voronoi_sha(seed)
+    let is_seeded = false
+    let large = generator.options.large_biomes
+    generator.overworld = match move generator.overworld {
+        .Climate(noise) => {
+            let seeded = noise
+            is_seeded = seeded.set_seed_for(seed, large, mut filter)
+            .Climate(seeded)
+        }
+        other => other
+    }
+    is_seeded
 }
 
 /// The index of a parameter in `ClimateLimits`.
@@ -238,12 +267,12 @@ priv fn ClimateFilter.has_wanted(filter: ClimateFilter, place: u64, possible: Cl
 /// Whether every place has one of its biomes, after `BiomeNoise.set_seed_for` returned true.
 pub fn BiomeNoise.has_places(noise: BiomeNoise, filter: ClimateFilter) -> bool {
     let at: u64 = 0
-    for i in 0..filter.places.len() {
+    for i in 0..filter.biomes.len() {
         let is_found = false
         while at < filter.points.len() && filter.points[at].place == i {
             if !is_found && filter.points[at].is_possible {
                 let cell = filter.points[at].cell
-                is_found = filter.places[i].any_of.has(noise.biome_at(cell.x, filter.places[i].y, cell.z))
+                is_found = filter.biomes[i].has(noise.biome_at(cell.x, cell.y, cell.z))
             }
             at += 1
         }

@@ -1,0 +1,413 @@
+/// Finds seeds with certain biomes and structures at certain places, on all processor cores.
+///
+/// Where structures are attempted depends only on the lower 48 bits of a seed, its layout, and takes
+/// nanoseconds to check. So layouts with all the attempts are found first. Their seeds are then
+/// checked in the order of the costs: the biomes of a few cells, whole areas, and the terrain.
+namespace cubiomes
+
+/// An area that needs structures of a type.
+@derive(Copy)
+pub struct StructurePlace {
+    pub kind: StructureKind
+    /// The area in blocks. A structure counts if the position of its attempt is inside.
+    pub area: Area
+    pub count: u64 = 1
+}
+
+/// What a seed needs. The structures can be in any dimension, and the biomes are in the Overworld.
+pub struct SeedQuery {
+    /// Beta 1.8 or later.
+    pub version: Version
+    pub large_biomes: bool = false
+    pub structures: Vec<StructurePlace> = []
+    /// These areas are in 1:4 cells, not in blocks. Up to 1.17 every cell is checked, whatever the
+    /// `spacing` is, and the height doesn't matter.
+    pub biomes: Vec<BiomePlace> = []
+    /// Seeds with the same layout have the same structure attempts, so by default only one seed is
+    /// returned for each layout. There are 65536 seeds with every layout.
+    pub seeds_per_layout: u64 = 1
+}
+
+/// An endless search for seeds, which goes on with each call of `SeedFinder.next_batch`.
+pub struct SeedFinder {
+    priv query: SeedQuery
+    priv places: Vec<SearchedPlace>
+    /// The layouts found by the last scan, and the first one whose seeds aren't tested yet.
+    priv layouts: Vec<u64> = []
+    priv layout_next: u64 = 0
+    /// Where the next scan for layouts starts, and how many it looks at.
+    priv scan_next: u64
+    priv scan_len: u64 = SCAN_LEN_MIN
+}
+
+/// A structure place and the regions that it touches.
+@derive(Copy)
+priv struct SearchedPlace {
+    place: StructurePlace
+    config: StructureConfig
+    first: Pos
+    last: Pos
+}
+
+/// The most regions of a place. Mineshafts and decorators have a region for every chunk.
+pub const PLACE_REGIONS_MAX: u64 = 1 << 20
+
+/// A scan starts small, since most layouts pass a simple query, and grows while it finds nothing.
+priv const SCAN_LEN_MIN: u64 = 1 << 10
+priv const SCAN_LEN_MAX: u64 = 1 << 26
+priv const SCAN_BLOCKS: u64 = 64
+/// A batch is short enough to show progress, and has enough blocks to keep all cores busy.
+priv const LAYOUTS_PER_BATCH: u64 = 4
+priv const UPPER_COUNT: u64 = 1 << 16
+priv const UPPERS_PER_BLOCK: u64 = 1 << 12
+/// A place with more cells costs more than most seeds take to be ruled out by the structures.
+priv const FEW_CELLS_MAX: u64 = 16
+
+/// Prepares a search. It goes through the layouts from `layout_start` on, so that another start gives
+/// other seeds. Returns `None` if no seed can match, for example because the version doesn't have a
+/// structure or a biome. Strongholds and End islands can't be searched for.
+pub fn SeedFinder.new(move query: SeedQuery, layout_start: u64) -> Option<SeedFinder>
+    requires query.version >= Version.B1_8 requires layout_start < SEED_48_END requires query.seeds_per_layout > 0 {
+    let places: Vec<SearchedPlace> = []
+    for place in query.structures { places.push(searched_place(query.version, place)?) }
+    // The fewer regions there are, the sooner a layout without the attempts is ruled out.
+    places.sort_by_key({ searched => searched.region_count() })
+    for place in query.biomes { if !has_searched_biome(query.version, place) { return .None } }
+    .Some(SeedFinder { query, places, scan_next: layout_start })
+}
+
+/// Tests the next seeds and returns those that match, often none. That usually takes less than a few
+/// seconds, but longer if `SeedQuery.seeds_per_layout` is high and the areas of the biomes are large.
+/// The results don't depend on the number of cores.
+pub fn SeedFinder.next_batch(mut finder: SeedFinder) -> Vec<u64> needs { std.tasks.Tasks } {
+    if finder.layout_next == finder.layouts.len() { finder.scan_layouts() }
+    let end = std.num.min(finder.layout_next + LAYOUTS_PER_BATCH, finder.layouts.len())
+    let first_seeds: Vec<u64> = []
+    while finder.layout_next < end {
+        for block in 0..UPPER_COUNT / UPPERS_PER_BLOCK {
+            first_seeds.push(finder.layouts[finder.layout_next] | (block * UPPERS_PER_BLOCK) << 48)
+        }
+        finder.layout_next += 1
+    }
+
+    let found: Vec<u64> = []
+    let layout_count: u64 = 0
+    let results = test_blocks(finder.query, finder.places, first_seeds)
+    for i in 0..results.len() {
+        if i % (UPPER_COUNT / UPPERS_PER_BLOCK) == 0 { layout_count = 0 }
+        for seed in results[i] {
+            if layout_count == finder.query.seeds_per_layout { break }
+            found.push(seed)
+            layout_count += 1
+        }
+    }
+    found
+}
+
+/// Whether all layouts have been searched.
+pub fn SeedFinder.is_finished(finder: SeedFinder) -> bool {
+    finder.scan_next == SEED_48_END && finder.layout_next == finder.layouts.len()
+}
+
+// ── Layouts ────────────────────────────────────────────────────────────────────
+
+priv fn searched_place(version: Version, place: StructurePlace) -> Option<SearchedPlace>
+    requires place.area.width > 0 requires place.area.height > 0 requires place.count > 0 {
+    match place.kind {
+        .Feature | .Stronghold | .EndIsland => { return .None }
+        _ => {}
+    }
+    let config = StructureConfig.of(place.kind, version)?
+    let size = config.region_size * 16
+    let searched = SearchedPlace {
+        place, config
+        first: Pos { x: floor_div(place.area.x, size), z: floor_div(place.area.z, size) }
+        last: Pos { x: floor_div(place.area.x + place.area.width - 1, size), z: floor_div(place.area.z + place.area.height - 1, size) }
+    }
+    assert searched.region_count() <= PLACE_REGIONS_MAX
+    if place.count > searched.region_count() { return .None }
+    .Some(searched)
+}
+
+priv fn SearchedPlace.region_count(searched: SearchedPlace) -> u64 {
+    (searched.last.x - searched.first.x + 1).to_u64() * (searched.last.z - searched.first.z + 1).to_u64()
+}
+
+/// Whether the attempts depend on the upper 16 bits of the seed as well.
+priv fn SearchedPlace.needs_whole_seed(searched: SearchedPlace, version: Version) -> bool {
+    if version < Version.V1_18 { return false }
+    match searched.place.kind {
+        .DesertWell | .Geode | .EndGateway => true
+        _ => false
+    }
+}
+
+@inline
+priv fn SearchedPlace.attempt(searched: SearchedPlace, version: Version, seed: u64, region_x: i32, region_z: i32) -> Option<Pos> {
+    let pos = searched.config.attempt(searched.place.kind, version, seed, region_x, region_z)?
+    let area = searched.place.area
+    if pos.x < area.x || pos.x >= area.x + area.width { return .None }
+    if pos.z < area.z || pos.z >= area.z + area.height { return .None }
+    .Some(pos)
+}
+
+priv fn SearchedPlace.has_enough_attempts(searched: SearchedPlace, version: Version, seed: u64) -> bool {
+    let count: u64 = 0
+    for z in searched.first.z..=searched.last.z {
+        for x in searched.first.x..=searched.last.x {
+            if searched.attempt(version, seed, x, z).is_none() { continue }
+            count += 1
+            if count == searched.place.count { return true }
+        }
+    }
+    false
+}
+
+priv fn SearchedPlace.attempts(searched: SearchedPlace, version: Version, seed: u64) -> Vec<Pos> {
+    let found: Vec<Pos> = []
+    for z in searched.first.z..=searched.last.z {
+        for x in searched.first.x..=searched.last.x {
+            if searched.attempt(version, seed, x, z) is .Some(pos) { found.push(pos) }
+        }
+    }
+    found
+}
+
+/// Replaces the layouts with those of the next ones that have all the structure attempts.
+priv fn SeedFinder.scan_layouts(mut finder: SeedFinder) needs { std.tasks.Tasks } {
+    let end = std.num.min(finder.scan_next + finder.scan_len, SEED_48_END)
+    let block_len = finder.scan_len / SCAN_BLOCKS
+    let blocks: Vec<u64> = []
+    let next = finder.scan_next
+    while next < end {
+        blocks.push(next)
+        next += block_len
+    }
+    finder.layouts = []
+    finder.layout_next = 0
+    for layouts in scan_blocks(finder.query.version, finder.places, blocks, block_len) {
+        for layout in layouts { if layout < end { finder.layouts.push(layout) } }
+    }
+    finder.scan_next = end
+    if finder.layouts.is_empty() { finder.scan_len = std.num.min(finder.scan_len * 4, SCAN_LEN_MAX) }
+}
+
+priv fn scan_blocks(version: Version, places: [SearchedPlace], blocks: Vec<u64>, block_len: u64) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(blocks, 1) { first =>
+        let found: Vec<u64> = []
+        for layout in first..first + block_len { if has_layout(version, places, layout) { found.push(layout) } }
+        found
+    }
+}
+
+priv fn has_layout(version: Version, places: [SearchedPlace], layout: u64) -> bool {
+    for searched in places {
+        if searched.needs_whole_seed(version) { continue }
+        if !searched.has_enough_attempts(version, layout) { return false }
+    }
+    true
+}
+
+// ── Seeds ──────────────────────────────────────────────────────────────────────
+
+/// What one task needs to test the seeds of a layout.
+priv struct SeedTester {
+    places: Vec<SearchedPlace>
+    /// The attempts of each place.
+    attempts: Vec<Vec<Pos>>
+    overworld: TerrainNoise
+    nether: Generator
+    end: Generator
+    /// The biomes that the places need, from 1.18 on. The first filter has the places with few cells,
+    /// so that it rules out most seeds before the second one looks at the large areas. Either can be
+    /// empty.
+    climate: ClimateFilter
+    climate_large: ClimateFilter
+    /// The biome places up to 1.17.
+    areas: Vec<(Area, BiomeFilter)>
+}
+
+priv fn test_blocks(query: SeedQuery, places: [SearchedPlace], first_seeds: Vec<u64>) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(first_seeds, 1) { first =>
+        let found: Vec<u64> = []
+        let tester = SeedTester.new(query, places, first & (SEED_48_END - 1))
+        for i in 0..UPPERS_PER_BLOCK {
+            let seed = first + (i << 48)
+            if !tester.accepts(seed) { continue }
+            found.push(seed)
+            if found.len() == query.seeds_per_layout { break }
+        }
+        found
+    }
+}
+
+priv fn SeedTester.new(query: SeedQuery, places: [SearchedPlace], layout: u64) -> SeedTester {
+    let version = query.version
+    let options = GeneratorOptions { large_biomes: query.large_biomes }
+    let tester = SeedTester {
+        places: places.to_vec(), attempts: []
+        overworld: TerrainNoise.new(version, options), nether: Generator.new(version, options), end: Generator.new(version, options)
+        climate: ClimateFilter.empty(), climate_large: ClimateFilter.empty(), areas: []
+    }
+    for searched in places { tester.attempts.push(searched.attempts(version, layout)) }
+    if version < Version.V1_18 {
+        for place in query.biomes { tester.areas.push((place.area, BiomeFilter.new([], [], listed_biomes(place.any_of), false, false))) }
+        return tester
+    }
+    for i in 0..places.len() { if !places[i].needs_whole_seed(version) { tester.add_climate(places[i].place, tester.attempts[i], layout) } }
+    for place in query.biomes {
+        let cells = place.cells()
+        let is_added = if cells.len() <= FEW_CELLS_MAX {
+            tester.climate.add_place(version, place.any_of, cells)
+        } else {
+            tester.climate_large.add_place(version, place.any_of, cells)
+        }
+        assert is_added
+    }
+    tester
+}
+
+/// Lets the climate filter look for the biomes of the structures of a place.
+priv fn SeedTester.add_climate(mut tester: SeedTester, place: StructurePlace, attempts: [Pos], layout: u64) {
+    let version = tester.overworld.generator.version
+    if structure_dimension(place.kind) != Dimension.Overworld { return }
+    let viable = BiomeSet {}
+    for id in listed_biomes(BiomeSet { low: ~0u64, high: ~0u64 }) { if is_viable_structure_biome(place.kind, version, id) { viable.add(id) } }
+    let cells: Vec<Pos3> = []
+    for pos in attempts {
+        let own = structure_cells(place.kind, version, layout, pos.x, pos.z)
+        if own.is_empty() { return }
+        if attempts.len() == place.count {
+            // None of the attempts can be missing, so each needs its biomes.
+            let _ = tester.climate.add_place(version, viable, own)
+        } else {
+            for cell in own { cells.push(cell) }
+        }
+    }
+    if !cells.is_empty() { let _ = tester.climate.add_place(version, viable, cells) }
+}
+
+/// Whether a seed of the layout has everything. The order is that of the costs.
+priv fn SeedTester.accepts(mut tester: SeedTester, seed: u64) -> bool {
+    let version = tester.overworld.generator.version
+    for i in 0..tester.places.len() {
+        if !tester.places[i].needs_whole_seed(version) { continue }
+        tester.attempts[i] = tester.places[i].attempts(version, seed)
+        if tester.attempts[i].len() < tester.places[i].place.count { return false }
+    }
+    if tester.has_dimension(.Nether) {
+        tester.nether.set_seed(.Nether, seed)
+        if !tester.has_viable_structures(tester.nether) { return false }
+    }
+    if tester.has_dimension(.End) {
+        tester.end.set_seed(.End, seed)
+        if !tester.has_viable_structures(tester.end) { return false }
+    }
+    if !tester.climate.is_empty() {
+        if !tester.overworld.generator.set_seed_for(seed, mut tester.climate) { return false }
+    } else if tester.climate_large.is_empty() {
+        tester.overworld.generator.set_seed(.Overworld, seed)
+    }
+    if !tester.climate.is_empty() || tester.climate_large.is_empty() {
+        if !tester.has_viable_structures(tester.overworld.generator) { return false }
+    }
+    if !tester.climate_large.is_empty() {
+        // Few seeds get here, so seeding the noise again for the large areas hardly matters.
+        if !tester.overworld.generator.set_seed_for(seed, mut tester.climate_large) { return false }
+        if tester.climate.is_empty() {
+            if !tester.has_viable_structures(tester.overworld.generator) { return false }
+        }
+    }
+    tester.has_biomes() && tester.has_terrain(seed)
+}
+
+priv fn SeedTester.has_dimension(tester: SeedTester, dimension: Dimension) -> bool {
+    for searched in tester.places { if structure_dimension(searched.place.kind) == dimension { return true } }
+    false
+}
+
+/// Whether the biomes allow enough structures at the places in the dimension of the generator.
+priv fn SeedTester.has_viable_structures(tester: SeedTester, generator: Generator) -> bool {
+    for i in 0..tester.places.len() {
+        let place = tester.places[i].place
+        if structure_dimension(place.kind) != generator.dimension { continue }
+        let count: u64 = 0
+        for pos in tester.attempts[i] {
+            if generator.is_viable_structure(place.kind, pos.x, pos.z) { count += 1 }
+            if count == place.count { break }
+        }
+        if count < place.count { return false }
+    }
+    true
+}
+
+priv fn SeedTester.has_biomes(tester: SeedTester) -> bool {
+    if tester.overworld.generator.overworld is .Climate(noise) {
+        if !tester.climate.is_empty() && !noise.has_places(tester.climate) { return false }
+        return tester.climate_large.is_empty() || noise.has_places(tester.climate_large)
+    }
+    for (area, filter) in tester.areas {
+        let range = Range { scale: 4, x: area.x, z: area.z, size_x: area.width, size_z: area.height }
+        if !tester.overworld.generator.has_biomes(range, filter) { return false }
+    }
+    true
+}
+
+/// Whether the terrain allows enough structures too. Most types don't depend on it.
+priv fn SeedTester.has_terrain(mut tester: SeedTester, seed: u64) -> bool {
+    let version = tester.overworld.generator.version
+    let is_overworld_ready = false
+    for i in 0..tester.places.len() {
+        let place = tester.places[i].place
+        let attempts = tester.attempts[i]
+        let is_enough = match place.kind {
+            .DesertPyramid | .JungleTemple | .Mansion => {
+                if !is_overworld_ready { tester.overworld.follow_generator() }
+                is_overworld_ready = true
+                is_count_met(attempts, place.count) { pos => tester.overworld.is_viable_structure(place.kind, pos.x, pos.z) }
+            }
+            .EndCity => {
+                let surface = SurfaceNoise.new(.End, seed, version)
+                is_count_met(attempts, place.count) { pos =>
+                    tester.end.is_viable_structure(place.kind, pos.x, pos.z) && tester.end.end_city_height(surface, pos.x, pos.z).is_some()
+                }
+            }
+            .NetherFossil => {
+                let blended = BlendedNoise.new(seed, .Nether, version)
+                is_count_met(attempts, place.count) { pos => tester.nether.is_viable_structure(place.kind, pos.x, pos.z) && has_fossil_ground(blended, version, seed, pos) }
+            }
+            _ => true
+        }
+        if !is_enough { return false }
+    }
+    true
+}
+
+priv fn has_fossil_ground(blended: BlendedNoise, version: Version, seed: u64, pos: Pos) -> bool {
+    let .Some(variant) = StructureVariant.of(StructureKind.NetherFossil, version, seed, pos.x, pos.z, Biome.NONE) else { return false }
+    blended.fossil_height(version, pos.x >> 4, pos.z >> 4, variant).is_some()
+}
+
+priv fn is_count_met(attempts: [Pos], needed: u64, check: Pos -> bool) -> bool {
+    let count: u64 = 0
+    for pos in attempts {
+        if check(pos) { count += 1 }
+        if count == needed { return true }
+    }
+    false
+}
+
+// ── Biomes ─────────────────────────────────────────────────────────────────────
+
+/// Whether the Overworld of a version has one of the biomes that a place wants.
+priv fn has_searched_biome(version: Version, place: BiomePlace) -> bool {
+    if version >= Version.V1_18 { return ClimateFilter.new(version, [place]).is_some() }
+    let layer = LayerStack.new(version, false, false).entry(4) ?? LayerId.RIVER_MIX_4
+    place.any_of.has_any_of(available_biomes(version, layer, false))
+}
+
+priv fn listed_biomes(set: BiomeSet) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    for id in 0..192i32 { if set.has(id) { ids.push(id) } }
+    ids
+}

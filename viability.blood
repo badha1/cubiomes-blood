@@ -343,6 +343,34 @@ priv fn outpost_cell(seed: u64, chunk: Pos) -> Pos {
     Pos { x: (chunk.x * 32 + step.x) / 2 >> 2, z: (chunk.z * 32 + step.z) / 2 >> 2 }
 }
 
+/// Some 1:4 cells of the Overworld, of which at least one has a viable biome if a structure generates
+/// at a position, from 1.18 on. There are none if the biomes hardly matter. The cells only depend on
+/// the lower 48 bits of the seed.
+@overflow(wrap)
+fn structure_cells(kind: StructureKind, version: Version, seed: u64, x: i32, z: i32) -> Vec<Pos3> requires version >= Version.V1_18 {
+    let cells: Vec<Pos3> = []
+    let chunk = Pos { x: x >> 4, z: z >> 4 }
+    match kind {
+        .DesertPyramid | .JungleTemple | .SwampHut | .Igloo | .OceanRuin | .Shipwreck | .Treasure | .TrailRuins => {
+            cells.push(Pos3 { x: chunk.x * 4 + 2, y: SURFACE_CELL_Y, z: chunk.z * 4 + 2 })
+        }
+        .Mansion => cells.push(Pos3 { x: (chunk.x * 16 + 7) >> 2, y: SURFACE_CELL_Y, z: (chunk.z * 16 + 7) >> 2 })
+        .Monument => cells.push(Pos3 { x: chunk.x * 4 + 2, y: MONUMENT_CELL_Y, z: chunk.z * 4 + 2 })
+        .Outpost => {
+            let cell = outpost_cell(seed, chunk)
+            cells.push(Pos3 { x: cell.x, y: SURFACE_CELL_Y, z: cell.z })
+        }
+        .Village => {
+            for style in VILLAGE_STYLES { if jigsaw_cell(kind, version, seed, x, z, style) is .Some(cell) { cells.push(cell) } }
+        }
+        .AncientCity | .AbandonedCamp => {
+            if jigsaw_cell(kind, version, seed, x, z, Biome.NONE) is .Some(cell) { cells.push(cell) }
+        }
+        _ => {}
+    }
+    cells
+}
+
 // ── Terrain ────────────────────────────────────────────────────────────────────
 
 /// The lowest height of the block that a desert pyramid or a jungle temple stands on.
