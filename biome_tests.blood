@@ -171,3 +171,72 @@ test "the biomes of the versions since 26.1 stay the same" {
         (Version.V26_2, 0x043cc9a7), (Version.V26_3, 0xa8fe92e3), (Version.V26_4, 0x198f024f)
     ])
 }
+
+test "every biome generates within its climate limits" {
+    // The ranges reach a bit further than the noise does.
+    let reach: [(i32, i32); 6] = [(-12000, 12000), (-12000, 12000), (-13000, 13000), (-12000, 12000), (-3000, 14000), (-12000, 12000)]
+    let random = JavaRandom.new(1)
+    for version in [Version.V1_18, .V1_21_11, .V26_4] {
+        for _ in 0..20000 {
+            let point: [i64; 6] = [0; 6]
+            for i in 0..6u64 { point[i] = (reach[i].0 + random.next_int(reach[i].1 - reach[i].0)).to_i64() }
+            let .Some(limits) = ClimateLimits.of(version, climate_to_biome(version, point)) else {
+                assert false
+                return
+            }
+            // Neighboring biomes share a border, so the limits can be off by one.
+            for i in 0..6u64 {
+                assert point[i] >= limits.ranges[i].0.to_i64() - 1
+                assert point[i] <= limits.ranges[i].1.to_i64() + 1
+            }
+        }
+    }
+}
+
+/// Checks that filtered seeding finds the same seeds as full seeding, and that it skips some.
+priv fn check_climate_filter(version: Version, large_biomes: bool, places: [BiomePlace], seeds: u64) {
+    let .Some(filter) = ClimateFilter.new(version, places) else {
+        assert false
+        return
+    }
+    let filtered = BiomeNoise.new(version)
+    let full = BiomeNoise.new(version)
+    let found: u64 = 0
+    let skipped: u64 = 0
+    for seed in 0..seeds {
+        full.set_seed(seed, large_biomes)
+        let is_expected = true
+        for place in places {
+            let has_biome = false
+            for cell in place.cells() { if place.any_of.has(full.biome_at(cell.x, place.y, cell.z)) { has_biome = true } }
+            if !has_biome { is_expected = false }
+        }
+        let is_found = false
+        if filtered.set_seed_for(seed, large_biomes, mut filter) { is_found = filtered.has_places(filter) } else { skipped += 1 }
+        assert is_found == is_expected
+        if is_found {
+            found += 1
+            // The noise is complete, so it can be used for other places too.
+            assert filtered.biome_at(1000, 15, -1000) == full.biome_at(1000, 15, -1000)
+        }
+    }
+    assert found > 0
+    assert skipped > 0
+}
+
+test "the climate filter finds the same seeds as full seeding" {
+    let point = Area { x: 10, z: -20, width: 1, height: 1 }
+    let area = Area { x: -40, z: 700, width: 41, height: 30 }
+    check_climate_filter(.V1_18, false, [BiomePlace { area: point, any_of: BiomeSet.of([Biome.JUNGLE, Biome.DESERT]) }], 300)
+    check_climate_filter(.V1_21_11, true, [BiomePlace { area: point, any_of: BiomeSet.of([Biome.PLAINS]) }], 300)
+    check_climate_filter(.V26_4, false, [
+        BiomePlace { area, any_of: BiomeSet.of([Biome.FOREST]), spacing: 8 },
+        BiomePlace { area: point, any_of: BiomeSet.of([Biome.RIVER, Biome.OCEAN, Biome.PLAINS]) },
+    ], 300)
+}
+
+test "the climate filter refuses biomes that the version lacks" {
+    let area = Area { x: 0, z: 0, width: 1, height: 1 }
+    assert ClimateFilter.new(.V1_18, [BiomePlace { area, any_of: BiomeSet.of([Biome.CHERRY_GROVE]) }]).is_none()
+    assert ClimateFilter.new(.V1_20, [BiomePlace { area, any_of: BiomeSet.of([Biome.CHERRY_GROVE]) }]).is_some()
+}

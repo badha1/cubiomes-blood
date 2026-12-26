@@ -1,0 +1,253 @@
+/// Seeding of the biome noise that stops as soon as a seed can't have the wanted biomes, for 1.18 and
+/// later.
+///
+/// Seeding all the noise takes far longer than sampling it at a few places. So the octaves are
+/// seeded one at a time, the largest of each parameter first, and what the missing ones can still
+/// add is bounded. A seed is given up when no wanted biome fits into the climates that remain. This
+/// never gives up a seed that has the biomes.
+namespace cubiomes
+
+/// An area of 1:4 cells that needs one of some biomes.
+@derive(Copy)
+pub struct BiomePlace {
+    pub area: Area
+    /// The height in 1:4 cells.
+    pub y: i32 = 15
+    pub any_of: BiomeSet
+    /// The distance between the cells that are checked. Biomes can be missed if they cover no such
+    /// cell, but fewer cells take less time. With 1, every cell is checked.
+    pub spacing: i32 = 4
+}
+
+/// The most cells of a place that are checked.
+pub const PLACE_CELLS_MAX: u64 = 1 << 20
+
+/// The checked cells of a place start here, so that they are spread around its center.
+priv fn checked_start(size: i32, spacing: i32) -> i32 { (size - 1) % spacing / 2 }
+
+/// The cells of a place to check.
+fn BiomePlace.cells(place: BiomePlace) -> Vec<Pos>
+    requires place.area.width > 0 requires place.area.height > 0 requires place.spacing > 0 {
+    let step = place.spacing.to_u64()
+    assert (place.area.width.to_u64() / step + 1) * (place.area.height.to_u64() / step + 1) <= PLACE_CELLS_MAX
+    let cells: Vec<Pos> = []
+    let z = checked_start(place.area.height, place.spacing)
+    while z < place.area.height {
+        let x = checked_start(place.area.width, place.spacing)
+        while x < place.area.width {
+            cells.push(Pos { x: place.area.x + x, z: place.area.z + z })
+            x += place.spacing
+        }
+        z += place.spacing
+    }
+    cells
+}
+
+/// The biomes that a seed needs at some places; see `BiomeNoise.set_seed_for`. It also holds the
+/// working space, so every thread needs its own.
+pub struct ClimateFilter {
+    priv places: Vec<BiomePlace>
+    /// The climates of the wanted biomes of each place.
+    priv wanted: Vec<Vec<ClimateLimits>>
+    /// The checked cells, in the order of the places.
+    priv points: Vec<ClimatePoint>
+    /// Whether the wanted biomes depend on each parameter, in the order of `ClimateLimits`.
+    priv is_used: [bool; 6]
+}
+
+/// A checked cell and what is known about its climate.
+@derive(Copy)
+priv struct ClimatePoint {
+    place: u64
+    cell: Pos
+    /// Where the noise is sampled.
+    x: f64 = 0.0
+    z: f64 = 0.0
+    /// The bounds of the octaves so far, for the parameter that is being seeded.
+    low: f64 = 0.0
+    high: f64 = 0.0
+    possible: ClimateLimits = CLIMATE_ANY
+    is_possible: bool = true
+}
+
+priv const CLIMATE_ANY: ClimateLimits = ClimateLimits { ranges: [(MIN, MAX); 6] }
+/// Covers the rounding of the climate values, which are scaled by 10000 and cut off.
+priv const CLIMATE_MARGIN: f64 = 2.0
+/// The most that the local distortion moves a cell. It moves both axes by four times the shift
+/// noise, whose octaves have the amplitudes 8/15, 4/15 and 2/15 and the factor 5/4.
+priv const SHIFT_DISTANCE_MAX: f64 = 1.4142135623730951 * 4.0 * 1.25 * 2.0 * (14.0 / 15.0) * PERLIN_VALUE_MAX
+
+/// Creates a filter, or `None` if a place wants no biome that the Overworld of the version has.
+pub fn ClimateFilter.new(version: Version, places: [BiomePlace]) -> Option<ClimateFilter> requires version >= Version.V1_18 {
+    let filter = ClimateFilter { places: [], wanted: [], points: [], is_used: [false; 6] }
+    for place in places {
+        let wanted: Vec<ClimateLimits> = []
+        for id in 0..192i32 {
+            if !place.any_of.has(id) { continue }
+            if !Biome.is_overworld(version, id) { continue }
+            if ClimateLimits.of(version, id) is .Some(limits) { wanted.push(limits) }
+        }
+        if wanted.is_empty() { return .None }
+        for limits in wanted {
+            for i in 0..6u64 { if limits.ranges[i].0 != MIN || limits.ranges[i].1 != MAX { filter.is_used[i] = true } }
+        }
+        for cell in place.cells() { filter.points.push(ClimatePoint { place: filter.places.len(), cell }) }
+        filter.wanted.push(wanted)
+        filter.places.push(place)
+    }
+    .Some(filter)
+}
+
+/// Seeds the noise like `BiomeNoise.set_seed` if the seed can have the wanted biomes. Otherwise it
+/// returns false and leaves the noise partly seeded.
+///
+/// True doesn't mean that the biomes are there; see `BiomeNoise.has_places`.
+pub fn BiomeNoise.set_seed_for(mut noise: BiomeNoise, seed: u64, large_biomes: bool, mut filter: ClimateFilter) -> bool {
+    let random = positional_random(seed)
+    for i in 0..filter.points.len() {
+        let point = filter.points[i]
+        filter.points[i] = ClimatePoint { place: point.place, cell: point.cell, x: point.cell.x.to_f64(), z: point.cell.z.to_f64() }
+    }
+    // These two change slowly enough to rule out many seeds before the local distortion is known.
+    if !climate_init_for(mut noise.temperature, random, large_biomes, .Temperature, mut filter, SHIFT_DISTANCE_MAX) { return false }
+    if !climate_init_for(mut noise.humidity, random, large_biomes, .Humidity, mut filter, SHIFT_DISTANCE_MAX) { return false }
+    climate_init(mut noise.shift, random, large_biomes, .Shift, .None)
+    for i in 0..filter.points.len() {
+        let point = filter.points[i]
+        if !point.is_possible { continue }
+        let shifted = climate_shifted(noise, point.x, point.z)
+        filter.points[i].x = shifted.0
+        filter.points[i].z = shifted.1
+    }
+    if !filter.narrow_exactly(noise.temperature, .Temperature) { return false }
+    if !filter.narrow_exactly(noise.humidity, .Humidity) { return false }
+    if !climate_init_for(mut noise.weirdness, random, large_biomes, .Weirdness, mut filter, 0.0) { return false }
+    if !climate_init_for(mut noise.erosion, random, large_biomes, .Erosion, mut filter, 0.0) { return false }
+    if !climate_init_for(mut noise.continentalness, random, large_biomes, .Continentalness, mut filter, 0.0) { return false }
+
+    // The seed may have the biomes, so the noise that doesn't matter for them is needed as well.
+    if !filter.is_used[limits_index(.Temperature)] { climate_init(mut noise.temperature, random, large_biomes, .Temperature, .None) }
+    if !filter.is_used[limits_index(.Humidity)] { climate_init(mut noise.humidity, random, large_biomes, .Humidity, .None) }
+    if !filter.is_used[limits_index(.Weirdness)] { climate_init(mut noise.weirdness, random, large_biomes, .Weirdness, .None) }
+    if !filter.is_used[limits_index(.Erosion)] { climate_init(mut noise.erosion, random, large_biomes, .Erosion, .None) }
+    if !filter.is_used[limits_index(.Continentalness)] { climate_init(mut noise.continentalness, random, large_biomes, .Continentalness, .None) }
+    true
+}
+
+/// The index of a parameter in `ClimateLimits`.
+priv fn limits_index(climate: Climate) -> u64 {
+    match climate {
+        .Temperature => 0
+        .Humidity => 1
+        .Continentalness => 2
+        .Erosion => 3
+        .Weirdness | .Shift => 5
+    }
+}
+
+/// Seeds the noise of one parameter, until the filter has a place without a possible cell. Leaves
+/// out a parameter that no wanted biome depends on. The
+/// points can be up to `distance` cells away from where the game samples.
+priv fn climate_init_for(mut noise: DoublePerlinNoise, random: Xoroshiro, large: bool, climate: Climate, mut filter: ClimateFilter, distance: f64) -> bool {
+    if !filter.is_used[limits_index(climate)] { return true }
+    let seed = climate_seed(climate, large)
+    let table = climate_amplitudes(climate)
+    let amplitudes = table.values[0..table.len]
+    let xr = Xoroshiro { lo: random.lo ^ seed.lo, hi: random.hi ^ seed.hi }
+    let seeds_a = OctaveSeeds.new(mut xr, seed.octave_min)
+    let seeds_b = OctaveSeeds.new(mut xr, seed.octave_min)
+    let count = nonzero_count(amplitudes)
+    noise.octaves_a.resize(count)
+    noise.octaves_b.resize(count)
+    noise.amplitude = double_amplitude(amplitudes)
+    for i in 0..filter.points.len() {
+        filter.points[i].low = 0.0
+        filter.points[i].high = 0.0
+    }
+
+    let missing = 0.0
+    for i in 0..amplitudes.len { missing += 2.0 * PERLIN_VALUE_MAX * octave_amplitude(amplitudes, i) }
+    let n: u64 = 0
+    for i in 0..amplitudes.len {
+        if amplitudes[i] == 0.0 { continue }
+        seeds_a.init(mut noise.octaves_a.octaves[n], amplitudes, i)
+        missing -= PERLIN_VALUE_MAX * noise.octaves_a.octaves[n].amplitude
+        filter.add_octave(noise.octaves_a.octaves[n], 1.0, distance)
+        if !filter.narrow(climate, noise.amplitude, missing) { return false }
+
+        seeds_b.init(mut noise.octaves_b.octaves[n], amplitudes, i)
+        missing -= PERLIN_VALUE_MAX * noise.octaves_b.octaves[n].amplitude
+        filter.add_octave(noise.octaves_b.octaves[n], DOUBLE_FREQUENCY, distance)
+        if !filter.narrow(climate, noise.amplitude, missing) { return false }
+        n += 1
+    }
+    true
+}
+
+/// Adds the bounds of an octave at each point, from its value there and its steepest slope.
+priv fn ClimateFilter.add_octave(mut filter: ClimateFilter, octave: PerlinNoise, factor: f64, distance: f64) {
+    let frequency = octave.lacunarity * factor
+    let change = PERLIN_SLOPE_MAX * frequency * distance
+    for i in 0..filter.points.len() {
+        if !filter.points[i].is_possible { continue }
+        let value = octave.sample(filter.points[i].x * frequency, 0.0, filter.points[i].z * frequency, 0.0, 0.0)
+        filter.points[i].low += octave.amplitude * std.num.max(value - change, -PERLIN_VALUE_MAX)
+        filter.points[i].high += octave.amplitude * std.num.min(value + change, PERLIN_VALUE_MAX)
+    }
+}
+
+/// Narrows a parameter whose noise is complete, now that the points are where the game samples.
+priv fn ClimateFilter.narrow_exactly(mut filter: ClimateFilter, noise: DoublePerlinNoise, climate: Climate) -> bool {
+    if !filter.is_used[limits_index(climate)] { return true }
+    for i in 0..filter.points.len() {
+        if !filter.points[i].is_possible { continue }
+        let value = noise.sample(filter.points[i].x, 0.0, filter.points[i].z)
+        filter.points[i].low = value
+        filter.points[i].high = value
+    }
+    filter.narrow(climate, 1.0, 0.0)
+}
+
+/// Bounds one parameter at each point and drops the points where no wanted biome is left. The
+/// octaves that aren't seeded yet add up to `missing`. Returns whether every place still has a point.
+priv fn ClimateFilter.narrow(mut filter: ClimateFilter, climate: Climate, amplitude: f64, missing: f64) -> bool {
+    let index = limits_index(climate)
+    let place: u64 = 0
+    let has_possible = false
+    for i in 0..filter.points.len() {
+        if filter.points[i].place != place {
+            if !has_possible { return false }
+            place = filter.points[i].place
+            has_possible = false
+        }
+        if !filter.points[i].is_possible { continue }
+        let low = CLIMATE_SCALE * amplitude * (filter.points[i].low - missing) - CLIMATE_MARGIN
+        let high = CLIMATE_SCALE * amplitude * (filter.points[i].high + missing) + CLIMATE_MARGIN
+        filter.points[i].possible.ranges[index] = (low.to_i32(), high.to_i32())
+        if filter.has_wanted(place, filter.points[i].possible) { has_possible = true } else { filter.points[i].is_possible = false }
+    }
+    has_possible
+}
+
+@inline
+priv fn ClimateFilter.has_wanted(filter: ClimateFilter, place: u64, possible: ClimateLimits) -> bool {
+    for i in 0..filter.wanted[place].len() { if filter.wanted[place][i].overlaps(possible) { return true } }
+    false
+}
+
+/// Whether every place has one of its biomes, after `BiomeNoise.set_seed_for` returned true.
+pub fn BiomeNoise.has_places(noise: BiomeNoise, filter: ClimateFilter) -> bool {
+    let at: u64 = 0
+    for i in 0..filter.places.len() {
+        let is_found = false
+        while at < filter.points.len() && filter.points[at].place == i {
+            if !is_found && filter.points[at].is_possible {
+                let cell = filter.points[at].cell
+                is_found = filter.places[i].any_of.has(noise.biome_at(cell.x, filter.places[i].y, cell.z))
+            }
+            at += 1
+        }
+        if !is_found { return false }
+    }
+    true
+}
