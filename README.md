@@ -130,7 +130,7 @@ The generation of structures can usually be regarded as a two-stage process: gen
 
 From 1.18 on, desert pyramids, jungle temples and woodland mansions also depend on the height of the terrain. In a sample of 26.4 seeds, only about half of the desert pyramids and two thirds of the jungle temples with the right biome also had the right terrain. `TerrainNoise.is_viable_structure` checks the terrain too. It gives the same answer as the game, underground water included, and takes 60 to 100 microseconds, so call it after `Generator.is_viable_structure`. The C version only has a rough estimate; see its issue [#19](https://github.com/xpple/cubiomes/issues/19). End cities and Nether fossils have checks of their own: `Generator.end_city_height` and `BlendedNoise.fossil_height`.
 
-`structure_pieces` lists the rooms, houses and corridors of a structure, with their chests and the seeds of their loot. From 1.14 on, villages and mansions, and later trail ruins, follow the height of the ground, so they need `TerrainNoise.structure_pieces`; a village takes about 5 milliseconds. `TerrainNoise.ground_height` gives that height for any block column. The loot seed of a chest is `None` where it depends on trees or other features that the game places before it, as for about one in seven village chests. In 1.14 and 1.15 no village chest has one, because the game itself picks the loot when a player opens the chest.
+`structure_pieces` lists the rooms, houses and corridors of a structure, with their chests and the seeds of their loot. From 1.14 on, villages and mansions, and later trail ruins, follow the height of the ground, so they need `TerrainNoise.structure_pieces`; a village takes about 5 milliseconds. `TerrainNoise.ground_height` gives that height for any block column. The loot seed of a chest is `None` where it depends on trees or other features that the game places before it, as for about one in six or seven village chests. In 1.14 and 1.15 no village chest has one, because the game itself picks the loot when a player opens the chest.
 
 ```blood
 /// Finds a seed with a Pillager Outpost in the chunk at the origin.
@@ -279,6 +279,14 @@ pub fn main() fails { std.sys.IoError } {
     }
 }
 ```
+
+## Known limitations
+
+- **Chests without a loot seed.** About one in six or seven village chests from 1.16 on, and some chests in ancient cities, have `None` as their seed. The game places trees, piles or sculk in the same chunk first, and how many random numbers those take depends on the blocks around them.
+- **Village chests in 1.14 and 1.15** never have a loot seed. This is not a gap in the library: the game itself only picks the loot when a player opens the chest.
+- **Trail ruins** come without the items that are buried in them.
+- **The world spawn** is an estimate, because the library doesn't model individual blocks.
+- **The seed finder** can miss small patches of a biome from 1.18 on, unless `spacing` is 1.
 
 ## Development
 
