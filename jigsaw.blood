@@ -1,0 +1,593 @@
+/// The layouts of the structures that the game assembles from templates with jigsaw blocks: villages,
+/// ancient cities, trail ruins and trial chambers, from 1.18 on.
+///
+/// Each jigsaw block of a piece names a pool of templates that may continue there, and the jigsaw
+/// that the next template has to attach with. The game tries the pool in a random order until a
+/// template fits into the space that is left.
+namespace cubiomes
+
+/// A pool of elements in the generated tables. The entries of one pool follow each other, one for each
+/// version that changed it.
+@derive(Copy)
+struct LayoutPool {
+    /// The index of the first entry of this pool, by which the tables refer to it.
+    first: u64
+    since: Version
+    /// The pool that is tried after this one.
+    fallback: u64
+    elements: u64
+    element_count: u64
+}
+
+/// A template in the generated tables, with entries like those of a pool. The parts of a template
+/// that is placed together with others are joined, with a "+" between their names. The game's
+/// features, such as trees and hay bales, are templates of one block here.
+@derive(Copy)
+struct LayoutTemplate {
+    first: u64
+    since: Version
+    size: Pos3
+    jigsaws: u64
+    jigsaw_count: u64
+    containers: u64
+    container_count: u64
+}
+
+/// How the pieces of a structure are chosen.
+priv struct LayoutRules {
+    start_pool: str
+    /// How many pieces can follow each other after the first.
+    depth_max: i32
+    /// How far the pieces reach from the middle of the first.
+    distance_max: i32
+    /// The height of the structure, or its height above the ground.
+    y: i32 = 0
+    is_on_ground: bool = false
+    /// Low pieces of villages keep the space above them free for what is placed inside of them.
+    keeps_height: bool = false
+    /// The first piece is placed by its jigsaw with the anchor's name.
+    has_anchor: bool = false
+    /// How much of the lowest and highest part of the world is left free.
+    padding: i32 = 0
+}
+
+/// An element of a pool: bits 0 to 15 are the template, 16 to 23 the weight, and 24 is set if
+/// the piece keeps its height relative to the one before instead of following the ground.
+priv const ELEMENT_EMPTY: u64 = 0xffff
+priv fn element_template(element: u64) -> u64 { element & 0xffff }
+priv fn element_weight(element: u64) -> u64 { element >> 16 & 0xff }
+priv fn element_is_rigid(element: u64) -> bool { element >> 24 & 1 != 0 }
+
+/// A jigsaw block: bits 0 to 17 are its position, 18 to 20 its front, 21 and 22 its top if it
+/// points up or down, 23 is set if it can turn, 24 to 31 are its name, 32 to 39 the name it attaches
+/// to, 40 to 47 its pool, and 48 to 51 and 52 to 55 the priorities of selection and placement.
+priv const UP: i32 = 4
+priv const DOWN: i32 = 5
+priv fn packed_pos(packed: u64) -> Pos3 {
+    Pos3 { x: (packed & 63).to_i32(), y: (packed >> 6 & 63).to_i32(), z: (packed >> 12 & 63).to_i32() }
+}
+priv fn jigsaw_front(jigsaw: u64, rotation: i32) -> i32 {
+    let front = (jigsaw >> 18 & 7).to_i32()
+    if front >= UP { front } else { (front + rotation) & 3 }
+}
+priv fn jigsaw_top(jigsaw: u64, rotation: i32) -> i32 { ((jigsaw >> 21 & 3).to_i32() + rotation) & 3 }
+priv fn jigsaw_can_turn(jigsaw: u64) -> bool { jigsaw >> 23 & 1 != 0 }
+priv fn jigsaw_name(jigsaw: u64) -> u64 { jigsaw >> 24 & 0xff }
+priv fn jigsaw_target(jigsaw: u64) -> u64 { jigsaw >> 32 & 0xff }
+priv fn jigsaw_pool(jigsaw: u64) -> u64 { jigsaw >> 40 & 0xff }
+priv fn jigsaw_selection_priority(jigsaw: u64) -> u64 { jigsaw >> 48 & 0xf }
+priv fn jigsaw_placement_priority(jigsaw: u64) -> u64 { jigsaw >> 52 & 0xf }
+
+/// The step from a jigsaw to the block in front of it.
+priv fn front_step(front: i32) -> Pos3 {
+    match front {
+        NORTH => Pos3 { z: -1 }
+        EAST => Pos3 { x: 1 }
+        SOUTH => Pos3 { z: 1 }
+        WEST => Pos3 { x: -1 }
+        UP => Pos3 { y: 1 }
+        _ => Pos3 { y: -1 }
+    }
+}
+
+/// A piece that is placed from a template of the tables.
+@derive(Copy)
+struct LayoutPiece {
+    template: u64
+    pos: Pos3
+    bounds: Bounds
+    rotation: i32
+    /// Before it is turned, the template is mirrored along z if this is 1, and along x if it is 2.
+    mirror: i32 = 0
+    is_rigid: bool = true
+    depth: i32 = 0
+    /// The index of the space that the pieces after this one share with it.
+    space: u64 = 0
+}
+
+/// A box with those that were already taken from it.
+priv struct LayoutSpace { limits: Bounds, taken: Vec<PackedBounds> }
+
+priv const PLACEMENT_PRIORITY_COUNT: u64 = 4
+/// The pools of trial chambers that stand for others, which are drawn for each structure.
+priv const POOL_ALIAS_COUNT: u64 = 4
+
+priv struct Layout {
+    version: Version
+    rules: LayoutRules
+    r: JavaRandom
+    aliases: [(u64, u64); 4]
+    pieces: Vec<LayoutPiece>
+    spaces: Vec<LayoutSpace>
+    /// The pieces that still get others, by the priority of the jigsaw that they were placed at.
+    pending: Vec<Vec<u64>>
+    /// The height of the highest template of each pool, or -1 if it is not known yet.
+    pool_heights: Vec<i32>
+}
+
+/// The pieces of a structure with their chests, or `None` if the version does not have it.
+///
+/// `ground_height` gives the lowest free block above the ground or the water. Ancient cities and
+/// trial chambers don't use it.
+fn jigsaw_pieces(kind: StructureKind, loot: ChestSeeds, chunk_x: i32, chunk_z: i32, biome: i32, ground_height: (i32, i32) -> i32) -> Option<Vec<Piece>> {
+    if loot.version < Version.V1_18 { return .None }
+    let layout = Layout {
+        version: loot.version, rules: layout_rules(kind, biome)?, r: chunk_random(loot.seed, chunk_x, chunk_z)
+        aliases: [(u64.MAX, 0); 4], pieces: Vec.new(), spaces: Vec.new(), pending: Vec.new(), pool_heights: Vec.new()
+    }
+    layout.place_first(kind, loot.seed, chunk_x, chunk_z, ground_height)
+    let next: [u64; 4] = [0; 4]
+    while true {
+        let priority = PLACEMENT_PRIORITY_COUNT
+        for i in 0..PLACEMENT_PRIORITY_COUNT { if next[i] < layout.pending[i].len() { priority = i } }
+        if priority == PLACEMENT_PRIORITY_COUNT { break }
+        let index = layout.pending[priority][next[priority]]
+        next[priority] += 1
+        layout.place_children(index, ground_height)
+    }
+    .Some(pieces_with_chests(layout.pieces, loot))
+}
+
+priv fn layout_rules(kind: StructureKind, biome: i32) -> Option<LayoutRules> {
+    match kind {
+        .Village => {
+            let start_pool = match biome {
+                Biome.PLAINS | Biome.MEADOW => "village/plains/town_centers"
+                Biome.DESERT => "village/desert/town_centers"
+                Biome.SAVANNA => "village/savanna/town_centers"
+                Biome.TAIGA => "village/taiga/town_centers"
+                Biome.SNOWY_TUNDRA => "village/snowy/town_centers"
+                _ => return .None
+            }
+            .Some(LayoutRules { start_pool, depth_max: 6, distance_max: 80, is_on_ground: true, keeps_height: true })
+        }
+        .AncientCity => .Some(LayoutRules { start_pool: "ancient_city/city_center", depth_max: 7, distance_max: 116, y: -27, has_anchor: true })
+        .TrailRuins => .Some(LayoutRules { start_pool: "trail_ruins/tower", depth_max: 7, distance_max: 80, y: -15, is_on_ground: true })
+        .TrialChambers => .Some(LayoutRules { start_pool: "trial_chambers/chamber/end", depth_max: 20, distance_max: 116, padding: 10 })
+        _ => .None
+    }
+}
+
+// ── The tables ─────────────────────────────────────────────────────────────────
+
+/// The index of the first entry of a pool. The tables are sorted by name.
+priv fn pool_index(name: str) -> u64 {
+    let low = 0u64
+    let high = LAYOUT_POOLS.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if LAYOUT_POOL_NAMES[middle] < name { low = middle + 1 } else { high = middle }
+    }
+    assert low < LAYOUT_POOLS.len() && LAYOUT_POOL_NAMES[low] == name
+    low
+}
+
+/// The pool of a version, by the index of its first entry. Pools that a version does not have are
+/// never reached in it.
+priv fn pool_at(first: u64, version: Version) -> LayoutPool {
+    let index = first
+    while index + 1 < LAYOUT_POOLS.len() && LAYOUT_POOLS[index + 1].first == first && LAYOUT_POOLS[index + 1].since <= version { index += 1 }
+    LAYOUT_POOLS[index]
+}
+
+/// The index of the first entry of a template.
+fn template_first(name: str) -> u64 {
+    let low = 0u64
+    let high = LAYOUT_TEMPLATES.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if LAYOUT_TEMPLATE_NAMES[middle] < name { low = middle + 1 } else { high = middle }
+    }
+    assert low < LAYOUT_TEMPLATES.len() && LAYOUT_TEMPLATE_NAMES[low] == name
+    low
+}
+
+fn template_index(first: u64, version: Version) -> u64 {
+    let index = first
+    while index + 1 < LAYOUT_TEMPLATES.len() && LAYOUT_TEMPLATES[index + 1].first == first && LAYOUT_TEMPLATES[index + 1].since <= version { index += 1 }
+    index
+}
+
+/// The box of a template whose first block is at `pos`. Templates without a size reach one block
+/// back, as they do in the game.
+@overflow(wrap)
+fn template_bounds(template: LayoutTemplate, pos: Pos3, rotation: i32, mirror: i32 = 0) -> Bounds {
+    let corner = mirrored(Pos3 { x: template.size.x - 1, z: template.size.z - 1 }, mirror)
+    let far = turned_step(rotation, corner.x, corner.z)
+    let top = template.size.y - 1
+    Bounds {
+        min: Pos3 { x: pos.x + std.num.min(far.x, 0), y: pos.y + std.num.min(top, 0), z: pos.z + std.num.min(far.z, 0) }
+        max: Pos3 { x: pos.x + std.num.max(far.x, 0), y: pos.y + std.num.max(top, 0), z: pos.z + std.num.max(far.z, 0) }
+    }
+}
+
+// ── Random orders ──────────────────────────────────────────────────────────────
+
+priv fn JavaRandom.shuffle(mut r: JavaRandom, mut items: [u64]) {
+    let left = items.len()
+    while left > 1 {
+        let other = r.next_int(left.to_i32()).to_u64()
+        left -= 1
+        let item = items[left]
+        items[left] = items[other]
+        items[other] = item
+    }
+}
+
+/// Fills `order` with the jigsaws of a template in the order in which they are tried.
+priv fn JavaRandom.shuffle_jigsaws(mut r: JavaRandom, mut order: Vec<u64>, template: LayoutTemplate) {
+    order.clear()
+    let has_priorities = false
+    for i in 0..template.jigsaw_count {
+        let jigsaw = LAYOUT_JIGSAWS[template.jigsaws + i]
+        if jigsaw_selection_priority(jigsaw) != 0 { has_priorities = true }
+        order.push(jigsaw)
+    }
+    r.shuffle(mut order)
+    if !has_priorities { return }
+    // Those with a high priority come first, and otherwise the order stays.
+    for i in 1..order.len() {
+        let jigsaw = order[i]
+        let at = i
+        while at > 0 && jigsaw_selection_priority(order[at - 1]) < jigsaw_selection_priority(jigsaw) {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = jigsaw
+    }
+}
+
+/// Appends the elements of a pool, each as often as its weight says, in a random order.
+priv fn Layout.append_shuffled(mut layout: Layout, mut candidates: Vec<u64>, pool: LayoutPool) {
+    let from = candidates.len()
+    for i in 0..pool.element_count {
+        let element = LAYOUT_ELEMENTS[pool.elements + i].to_u64()
+        for _ in 0..element_weight(element) { candidates.push(element) }
+    }
+    let count = candidates.len()
+    layout.r.shuffle(mut candidates[from..count])
+    // 1.18 also draws for the last one.
+    if layout.version < Version.V1_19_2 && count > from { let _ = layout.r.next_int(1) }
+}
+
+// ── Placement ──────────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn Layout.place_first(mut layout: Layout, kind: StructureKind, seed: u64, chunk_x: i32, chunk_z: i32, ground_height: (i32, i32) -> i32) {
+    for _ in 0..PLACEMENT_PRIORITY_COUNT { layout.pending.push(Vec.new()) }
+    layout.pool_heights = Vec.filled(LAYOUT_POOLS.len(), -1)
+    let pos = Pos3 { x: chunk_x * 16, y: layout.rules.y, z: chunk_z * 16 }
+    if kind == StructureKind.TrialChambers {
+        pos.y = layout.r.next_int(21) - 40
+        layout.draw_aliases(seed, pos)
+    }
+    let rotation = layout.r.next_int(4)
+    let element = layout.draw_first_element()
+    let template = template_index(element_template(element), layout.version)
+    let anchor = Pos3 {}
+    if layout.rules.has_anchor {
+        anchor = layout.draw_anchor(LAYOUT_TEMPLATES[template], rotation)
+        pos = Pos3 { x: pos.x - anchor.x, y: pos.y - anchor.y, z: pos.z - anchor.z }
+    }
+    let bounds = template_bounds(LAYOUT_TEMPLATES[template], pos, rotation)
+    let middle = Pos { x: (bounds.min.x + bounds.max.x) / 2, z: (bounds.min.z + bounds.max.z) / 2 }
+    if layout.rules.is_on_ground { pos.y += ground_height(middle.x, middle.z) }
+    // The middle of the space, and the lowest layer of the piece belongs below the ground.
+    let y = pos.y + anchor.y
+    let down = Pos3 { y: pos.y - 1 - bounds.min.y }
+    bounds = bounds.moved(down)
+    pos.y -= 1
+    layout.spaces.push(LayoutSpace { limits: layout.space_limits(Pos3 { x: middle.x, y, z: middle.z }), taken: [bounds.packed()] })
+    layout.pieces.push(LayoutPiece { template, pos, bounds, rotation, is_rigid: element_is_rigid(element), depth: 0, space: 0 })
+    layout.pending[0].push(0)
+}
+
+priv fn Layout.draw_first_element(mut layout: Layout) -> u64 {
+    let pool = pool_at(pool_index(layout.rules.start_pool), layout.version)
+    let total: u64 = 0
+    for i in 0..pool.element_count { total += element_weight(LAYOUT_ELEMENTS[pool.elements + i].to_u64()) }
+    let drawn = layout.r.next_int(total.to_i32()).to_u64()
+    for i in 0..pool.element_count {
+        let element = LAYOUT_ELEMENTS[pool.elements + i].to_u64()
+        if drawn < element_weight(element) { return element }
+        drawn -= element_weight(element)
+    }
+    // The number is less than the sum of the weights.
+    assert false
+    0
+}
+
+/// The turned position of the first anchor among the shuffled jigsaws.
+priv fn Layout.draw_anchor(mut layout: Layout, template: LayoutTemplate, rotation: i32) -> Pos3 {
+    let order: Vec<u64> = Vec.new()
+    layout.r.shuffle_jigsaws(mut order, template)
+    for jigsaw in order {
+        if jigsaw_name(jigsaw) == LAYOUT_NAME_CITY_ANCHOR { return turned_block(packed_pos(jigsaw), rotation) }
+    }
+    // Each center of an ancient city has one.
+    assert false
+    Pos3 {}
+}
+
+fn mirrored(pos: Pos3, mirror: i32) -> Pos3 {
+    match mirror {
+        0 => pos
+        1 => Pos3 { x: pos.x, y: pos.y, z: -pos.z }
+        _ => Pos3 { x: -pos.x, y: pos.y, z: pos.z }
+    }
+}
+
+fn turned_block(pos: Pos3, rotation: i32) -> Pos3 {
+    let step = turned_step(rotation, pos.x, pos.z)
+    Pos3 { x: step.x, y: pos.y, z: step.z }
+}
+
+/// Chooses the mobs of the spawners. All spawners of a kind in one structure share them.
+priv fn Layout.draw_aliases(mut layout: Layout, seed: u64, pos: Pos3) {
+    let positional = JavaRandom.new(seed)
+    let r = JavaRandom.new(position_seed(pos.x, pos.y, pos.z) ^ positional.next_long())
+    let ranged = ["skeleton", "stray", "poison_skeleton"][r.next_int(3).to_u64()]
+    let melee = ["zombie", "husk", "spider"][r.next_int(3).to_u64()]
+    let small_melee = ["slime", "cave_spider", "silverfish", "baby_zombie"][r.next_int(4).to_u64()]
+    let spawner = "trial_chambers/spawner"
+    layout.aliases = [
+        (pool_index("$spawner/contents/ranged"), pool_index("$spawner/ranged/$ranged"))
+        (pool_index("$spawner/contents/slow_ranged"), pool_index("$spawner/slow_ranged/$ranged"))
+        (pool_index("$spawner/contents/melee"), pool_index("$spawner/melee/$melee"))
+        (pool_index("$spawner/contents/small_melee"), pool_index("$spawner/small_melee/$small_melee"))
+    ]
+}
+
+priv fn Layout.pool_of(layout: Layout, jigsaw: u64) -> u64 {
+    let pool = jigsaw_pool(jigsaw)
+    for i in 0..POOL_ALIAS_COUNT { if layout.aliases[i].0 == pool { return layout.aliases[i].1 } }
+    pool
+}
+
+@overflow(wrap)
+priv fn Layout.space_limits(layout: Layout, middle: Pos3) -> Bounds {
+    let distance = layout.rules.distance_max
+    let limits = Bounds {
+        min: Pos3 { x: middle.x - distance, y: middle.y - distance, z: middle.z - distance }
+        max: Pos3 { x: middle.x + distance, y: middle.y + distance, z: middle.z + distance }
+    }
+    // Structures could reach out of the world before.
+    if layout.version >= Version.V1_21_1 {
+        limits.min.y = std.num.max(limits.min.y, WORLD_Y_MIN + layout.rules.padding)
+        limits.max.y = std.num.min(limits.max.y, WORLD_Y_MAX - layout.rules.padding)
+    }
+    limits
+}
+
+/// The lowest and the highest block of the Overworld from 1.18 on.
+priv const WORLD_Y_MIN: i32 = -64
+priv const WORLD_Y_MAX: i32 = 319
+
+priv fn LayoutSpace.fits(space: LayoutSpace, bounds: Bounds) -> bool {
+    let limits = space.limits
+    if bounds.min.x < limits.min.x || bounds.min.y < limits.min.y || bounds.min.z < limits.min.z { return false }
+    if bounds.max.x > limits.max.x || bounds.max.y > limits.max.y || bounds.max.z > limits.max.z { return false }
+    let packed = bounds.packed()
+    for i in 0..space.taken.len() { if space.taken[i].intersects(packed) { return false } }
+    true
+}
+
+/// A jigsaw of a placed piece that another piece is wanted for.
+@derive(Copy)
+priv struct Socket {
+    jigsaw: u64
+    rotation: i32
+    front: i32
+    /// The block in front of the jigsaw.
+    target: Pos3
+    space: u64
+    is_rigid: bool
+    depth: i32
+    /// The height of the ground at the jigsaw. Only set for pieces that follow the ground.
+    ground: Option<i32> = .None
+}
+
+/// Continues the layout at all jigsaws of a piece.
+@overflow(wrap)
+priv fn Layout.place_children(mut layout: Layout, index: u64, ground_height: (i32, i32) -> i32) {
+    let source = layout.pieces[index]
+    let jigsaws: Vec<u64> = Vec.new()
+    layout.r.shuffle_jigsaws(mut jigsaws, LAYOUT_TEMPLATES[source.template])
+    let candidates: Vec<u64> = Vec.new()
+    let inner_space: Option<u64> = .None
+    for jigsaw in jigsaws {
+        let pool = pool_at(layout.pool_of(jigsaw), layout.version)
+        let fallback = pool_at(pool.fallback, layout.version)
+        if pool.element_count == 0 && pool.first != LAYOUT_POOL_EMPTY { continue }
+        if fallback.element_count == 0 && fallback.first != LAYOUT_POOL_EMPTY { continue }
+
+        let front = jigsaw_front(jigsaw, source.rotation)
+        let step = front_step(front)
+        let block = turned_block(packed_pos(jigsaw), source.rotation)
+        let target = Pos3 { x: source.pos.x + block.x + step.x, y: source.pos.y + block.y + step.y, z: source.pos.z + block.z + step.z }
+        let space = source.space
+        if source.bounds.contains(target) {
+            if inner_space is .None {
+                inner_space = .Some(layout.spaces.len())
+                layout.spaces.push(LayoutSpace { limits: source.bounds, taken: Vec.new() })
+            }
+            space = inner_space ?? 0
+        }
+        candidates.clear()
+        if source.depth != layout.rules.depth_max { layout.append_shuffled(mut candidates, pool) }
+        layout.append_shuffled(mut candidates, fallback)
+        let socket = Socket { jigsaw, rotation: source.rotation, front, target, space, is_rigid: source.is_rigid, depth: source.depth + 1 }
+        layout.fill_socket(socket, candidates, ground_height)
+    }
+}
+
+fn Bounds.contains(bounds: Bounds, pos: Pos3) -> bool {
+    pos.x >= bounds.min.x && pos.x <= bounds.max.x && pos.z >= bounds.min.z && pos.z <= bounds.max.z && pos.y >= bounds.min.y && pos.y <= bounds.max.y
+}
+
+/// Places the first of the candidates that fits.
+priv fn Layout.fill_socket(mut layout: Layout, move socket: Socket, candidates: [u64], ground_height: (i32, i32) -> i32) {
+    let order: Vec<u64> = Vec.new()
+    // Elements are tried as often as their weight says. The later tries only draw numbers.
+    let failed: Vec<u64> = Vec.new()
+    for candidate in candidates {
+        let element = element_template(candidate)
+        if element == ELEMENT_EMPTY { return }
+        let index = template_index(element, layout.version)
+        let template = LAYOUT_TEMPLATES[index]
+        let has_failed = failed.contains(candidate)
+        let rotations: [u64; 4] = [0, 1, 2, 3]
+        layout.r.shuffle(mut rotations)
+        let kept_height = if has_failed || !layout.rules.keeps_height { 0 } else { layout.kept_height(template) }
+        for rotation in rotations {
+            layout.r.shuffle_jigsaws(mut order, template)
+            if has_failed { continue }
+            for jigsaw in order {
+                if !can_attach(socket, jigsaw, rotation.to_i32()) { continue }
+                let piece = layout.attached_piece(mut socket, jigsaw, index, candidate, rotation.to_i32(), kept_height, ground_height)
+                if !layout.spaces[socket.space].fits(piece.bounds) { continue }
+                layout.add_piece(piece, jigsaw_placement_priority(socket.jigsaw))
+                return
+            }
+        }
+        if !has_failed { failed.push(candidate) }
+    }
+}
+
+priv fn can_attach(socket: Socket, jigsaw: u64, rotation: i32) -> bool {
+    if jigsaw_target(socket.jigsaw) != jigsaw_name(jigsaw) { return false }
+    let front = jigsaw_front(jigsaw, rotation)
+    if socket.front < UP { return front == (socket.front + 2) & 3 }
+    if front != UP + DOWN - socket.front { return false }
+    jigsaw_can_turn(socket.jigsaw) || jigsaw_top(jigsaw, rotation) == jigsaw_top(socket.jigsaw, socket.rotation)
+}
+
+@overflow(wrap)
+priv fn Layout.attached_piece(
+    layout: Layout, mut socket: Socket, jigsaw: u64, template: u64, element: u64, rotation: i32, kept_height: i32, ground_height: (i32, i32) -> i32
+) -> LayoutPiece {
+    let block = turned_block(packed_pos(jigsaw), rotation)
+    let pos = Pos3 { x: socket.target.x - block.x, y: socket.target.y - block.y, z: socket.target.z - block.z }
+    let is_rigid = element_is_rigid(element)
+    if !socket.is_rigid || !is_rigid {
+        if socket.ground is .None {
+            let step = front_step(socket.front)
+            socket.ground = .Some(ground_height(socket.target.x - step.x, socket.target.z - step.z))
+        }
+        // The jigsaw of the new piece belongs just above the ground.
+        pos.y = (socket.ground ?? 0) - block.y
+    }
+    let bounds = template_bounds(LAYOUT_TEMPLATES[template], pos, rotation)
+    if kept_height > 0 { bounds.max.y = std.num.max(bounds.max.y, bounds.min.y + kept_height + 1) }
+    LayoutPiece { template, pos, bounds, rotation, is_rigid, depth: socket.depth, space: socket.space }
+}
+
+priv fn Layout.add_piece(mut layout: Layout, piece: LayoutPiece, priority: u64) requires priority < PLACEMENT_PRIORITY_COUNT {
+    layout.spaces[piece.space].taken.push(piece.bounds.packed())
+    if piece.depth <= layout.rules.depth_max { layout.pending[priority].push(layout.pieces.len()) }
+    layout.pieces.push(piece)
+}
+
+/// The height of the highest piece that can follow inside of a low template, or 0.
+priv fn Layout.kept_height(mut layout: Layout, template: LayoutTemplate) -> i32 {
+    if template.size.y > 16 { return 0 }
+    let highest: i32 = 0
+    for i in 0..template.jigsaw_count {
+        let jigsaw = LAYOUT_JIGSAWS[template.jigsaws + i]
+        let step = front_step(jigsaw_front(jigsaw, 0))
+        let block = packed_pos(jigsaw)
+        let next = Pos3 { x: block.x + step.x, y: block.y + step.y, z: block.z + step.z }
+        if !template_bounds(template, Pos3 {}, 0).contains(next) { continue }
+        let pool = layout.pool_of(jigsaw)
+        let fallback = pool_at(pool, layout.version).fallback
+        highest = std.num.max(highest, std.num.max(layout.pool_height(pool), layout.pool_height(fallback)))
+    }
+    highest
+}
+
+priv fn Layout.pool_height(mut layout: Layout, pool_first: u64) -> i32 {
+    if layout.pool_heights[pool_first] >= 0 { return layout.pool_heights[pool_first] }
+    let pool = pool_at(pool_first, layout.version)
+    let highest: i32 = 0
+    for i in 0..pool.element_count {
+        let element = element_template(LAYOUT_ELEMENTS[pool.elements + i].to_u64())
+        if element == ELEMENT_EMPTY { continue }
+        let bounds = template_bounds(LAYOUT_TEMPLATES[template_index(element, layout.version)], Pos3 {}, 0)
+        highest = std.num.max(highest, bounds.max.y - bounds.min.y + 1)
+    }
+    layout.pool_heights[pool_first] = highest
+    highest
+}
+
+// ── Chests ─────────────────────────────────────────────────────────────────────
+
+/// The random numbers of a chunk while the pieces are placed in it.
+priv struct ChunkDraws { chunk: Pos, r: RandomSource, is_known: bool = true }
+
+priv const FEATURE_PREFIX: str = "feature/"
+
+/// The pieces in the form that the library returns. In each chunk, all containers of all pieces draw
+/// their seeds one after the other, including those without loot.
+@overflow(wrap)
+fn pieces_with_chests(placed_pieces: [LayoutPiece], loot: ChestSeeds) -> Vec<Piece> {
+    let pieces: Vec<Piece> = Vec.with_capacity(placed_pieces.len())
+    let chunks: Vec<ChunkDraws> = Vec.new()
+    for i in 0..placed_pieces.len() {
+        let placed = placed_pieces[i]
+        let template = LAYOUT_TEMPLATES[placed.template]
+        let name = LAYOUT_TEMPLATE_NAMES[placed.template]
+        let is_feature = std.text.starts_with(name, FEATURE_PREFIX)
+        let piece = Piece {
+            name: if is_feature { feature_name(name) } else { name.clone() }
+            kind: if is_feature { PieceKind.Feature } else { PieceKind.Template }
+            pos: placed.pos, bounds: placed.bounds, rotation: placed.rotation, depth: placed.depth, details: placed.mirror
+        }
+        if is_feature {
+            // Trees and piles draw numbers that depend on the blocks around them.
+            let at = chunk_draws_index(mut chunks, loot, Pos { x: placed.pos.x, z: placed.pos.z })
+            chunks[at].is_known = false
+        }
+        for j in 0..template.container_count {
+            let container = LAYOUT_CONTAINERS[template.containers + j].to_u64()
+            let block = turned_block(mirrored(packed_pos(container), placed.mirror), placed.rotation)
+            let pos = Pos { x: placed.pos.x + block.x, z: placed.pos.z + block.z }
+            let at = chunk_draws_index(mut chunks, loot, pos)
+            let drawn = chunks[at].r.next_long()
+            let seed: Option<u64> = if chunks[at].is_known { .Some(drawn) } else { .None }
+            let table = LAYOUT_LOOT[container >> 18]
+            if table != "" { piece.chests.push(Chest { pos, table: table.clone(), seed }) }
+        }
+        pieces.push(piece)
+    }
+    pieces
+}
+
+/// The index of a chunk's random numbers, which are added when they are first needed.
+priv fn chunk_draws_index(mut chunks: Vec<ChunkDraws>, loot: ChestSeeds, pos: Pos) -> u64 {
+    let chunk = Pos { x: pos.x >> 4, z: pos.z >> 4 }
+    for i in 0..chunks.len() { if chunks[i].chunk == chunk { return i } }
+    chunks.push(ChunkDraws { chunk, r: loot.random(pos) })
+    chunks.len() - 1
+}
+
+priv fn feature_name(template_name: str) -> str { std.text.strip_prefix(template_name, FEATURE_PREFIX) ?? template_name.clone() }

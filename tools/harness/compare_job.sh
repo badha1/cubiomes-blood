@@ -6,10 +6,19 @@ set -eu
 c_folder=$1
 work=$2
 job=$3
-# Differences that are known, in lines of `diff`.
+# Differences that are known, in lines of `diff`. The loot and the salts of 1.19.2 (`finders0` and
+# `pieces7`) were compared with the game, and the C version is wrong there.
 case $job in
     quads4) known=72 ;;
     viable1) known=36 ;;
+    finders0) known=4 ;;
+    pieces7) known=5440 ;;
+    loot0) known=388 ;;
+    loot1) known=648 ;;
+    loot2 | loot3 | loot4) known=872 ;;
+    loot5) known=528 ;;
+    loot6) known=434 ;;
+    loot7) known=390 ;;
     *) known=0 ;;
 esac
 
@@ -22,7 +31,7 @@ grep -v '^[A-Za-z]*()' "$work/$job.raw.txt" > "$work/$job.c.txt"
 rm "$work/$job.raw.txt"
 
 lines=$(wc -l < "$work/$job.c.txt" | tr -d ' ')
-different=$(diff "$work/$job.c.txt" "$work/$job.blood.txt" | grep -c '^[<>]' || true)
+different=$(diff -d "$work/$job.c.txt" "$work/$job.blood.txt" | grep -c '^[<>]' || true)
 if [ "$lines" -gt 0 ] && [ "$different" -eq "$known" ]; then
     echo "$job: same, $lines lines, $known known differences"
 else

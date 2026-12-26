@@ -87,6 +87,34 @@ fn ops_generate(only: str) needs { std.sys.Stdio } {
         fold(cells)
     }
 }
+/// The structures that follow the ground, with the layouts of 26.4.
+@overflow(wrap)
+fn ops_layouts(only: str) needs { std.sys.Stdio } {
+    let t = cubiomes.TerrainNoise.new(.V26_4, cubiomes.GeneratorOptions {})
+    t.set_seed(.Overworld, 5)
+    measure(only, "terrain.ground", 1000) { i => t.ground_height(i.to_i32() * 31, i.to_i32() * -77).to_u32().to_u64() }
+    for (kind, name, biome) in [
+        (cubiomes.StructureKind.DesertPyramid, "pyramid", cubiomes.Biome.DESERT)
+        (cubiomes.StructureKind.Mansion, "mansion", cubiomes.Biome.DARK_FOREST)
+        (cubiomes.StructureKind.Village, "village", cubiomes.Biome.PLAINS)
+        (cubiomes.StructureKind.TrailRuins, "ruins", cubiomes.Biome.TAIGA)
+        (cubiomes.StructureKind.AncientCity, "city", cubiomes.Biome.DEEP_DARK)
+        (cubiomes.StructureKind.TrialChambers, "chambers", cubiomes.Biome.PLAINS)
+    ] {
+        if kind == .DesertPyramid || kind == .Mansion {
+            // Only positions with the right biome get as far as the terrain.
+            let places: Vec<cubiomes.Pos> = Vec.new()
+            for i in -40..40i32 { for j in -40..40i32 {
+                if places.len() == 32 { continue }
+                let .Some(p) = cubiomes.structure_attempt(kind, .V26_4, 5, i, j) else { continue }
+                if t.generator.is_viable_structure(kind, p.x, p.z) { places.push(p) }
+            } }
+            measure(only, "terrain.check.$name", places.len()) { i => bit(t.is_viable_structure(kind, places[i].x, places[i].z)).to_u64() }
+        }
+        if kind == .DesertPyramid { continue }
+        measure(only, "terrain.layout.$name", 50) { i => (t.structure_pieces(kind, i.to_i32() * 1600, 800, biome) ?? []).len() }
+    }
+}
 @overflow(wrap)
 fn ops_terrain(only: str) needs { std.sys.Stdio } {
     let versions: [cubiomes.Version; 6] = [.V1_12, .V1_16, .V1_18, .V26_4, .V1_21_11, .V1_21_11]
@@ -121,6 +149,7 @@ fn ops_terrain(only: str) needs { std.sys.Stdio } {
             }
         }
     }
+    ops_layouts(only)
     measure(only, "end.surface", 1000) { i => cubiomes.end_surface_height(.V1_16, 77, i.to_i32() * 57 - 900, i.to_i32() * 31 - 1500).to_u32().to_u64() }
     let en = cubiomes.EndNoise.new(.V1_16)
     en.set_seed(5)

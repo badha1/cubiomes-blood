@@ -1,0 +1,127 @@
+namespace cubiomes
+
+/// Adds up the boxes of a layout, so that the place and the order of every piece count.
+@overflow(wrap)
+fn box_sum(pieces: [Piece]) -> i64 {
+    let sum: i64 = 0
+    for i in 0..pieces.len {
+        let low = pieces[i].bounds.min
+        let high = pieces[i].bounds.max
+        let box = low.x * 3 + low.y * 5 + low.z * 7 + high.x * 11 + high.y * 13 + high.z * 17
+        sum += (i.to_i64() + 1) * box.to_i64()
+    }
+    sum
+}
+
+/// Compares layouts of one version with those that the game builds in the same chunk.
+fn check_layouts(version: Version, expected: [(StructureKind, i32, u64, i32, i32, u64, i64)]) {
+    let noise = TerrainNoise.new(version, GeneratorOptions {})
+    for (kind, biome, seed, chunk_x, chunk_z, piece_count, sum) in expected {
+        noise.set_seed(.Overworld, seed)
+        let pieces = noise.structure_pieces(kind, chunk_x * 16, chunk_z * 16, biome) ?? []
+        assert pieces.len() == piece_count
+        assert box_sum(pieces) == sum
+    }
+}
+
+test "a village and a mansion of 1.18.2 are built as in the game" {
+    check_layouts(Version.V1_18, [
+        (StructureKind.Village, Biome.SAVANNA, 1, -3, 5, 52, 2743571)
+        (StructureKind.Mansion, Biome.DARK_FOREST, 1, -3, 5, 594, 373061783)
+    ])
+}
+
+test "layouts between 1.19.2 and 1.21.1 are built as in the game" {
+    check_layouts(Version.V1_19_2, [
+        (StructureKind.AncientCity, Biome.DEEP_DARK, 1, -3, 5, 95, 1204717)
+    ])
+    check_layouts(Version.V1_20, [
+        (StructureKind.TrailRuins, Biome.TAIGA, 1, -3, 5, 15, 222681)
+    ])
+    check_layouts(Version.V1_21_1, [
+        (StructureKind.Mansion, Biome.DARK_FOREST, 1, -3, 5, 594, 363165743)
+        (StructureKind.TrialChambers, Biome.PLAINS, 1, -3, 5, 223, 32859127)
+    ])
+}
+
+test "layouts of 26.4 are built as in the game" {
+    check_layouts(Version.V26_4, [
+        (StructureKind.TrialChambers, Biome.PLAINS, 1, 0, 0, 208, -15829759)
+        (StructureKind.AncientCity, Biome.DEEP_DARK, 1, 0, 0, 76, -3155581)
+        (StructureKind.TrailRuins, Biome.TAIGA, 9000, 1200, -801, 18, -6555143)
+        (StructureKind.Mansion, Biome.DARK_FOREST, 1, 0, 0, 579, 296481083)
+    ])
+}
+
+test "structures without a layout for the version give nothing" {
+    assert structure_pieces(StructureKind.TrialChambers, Version.V1_20, 1, 0, 0, Biome.PLAINS).is_none()
+    // These need the height of the ground.
+    assert structure_pieces(StructureKind.Village, Version.V26_4, 1, 0, 0, Biome.PLAINS).is_none()
+    let noise = TerrainNoise.new(Version.V1_17, GeneratorOptions {})
+    noise.set_seed(.Overworld, 1)
+    assert noise.structure_pieces(StructureKind.Village, 0, 0, Biome.PLAINS).is_none()
+    assert noise.structure_pieces(StructureKind.Mansion, 0, 0, Biome.DARK_FOREST).is_none()
+}
+
+test "a village of 26.4 and the seeds of its chests are those of the game" {
+    let noise = TerrainNoise.new(Version.V26_4, GeneratorOptions {})
+    noise.set_seed(.Overworld, 1)
+    let pieces = noise.structure_pieces(StructureKind.Village, 0, 0, Biome.PLAINS) ?? []
+    assert pieces.len() == 159
+    assert box_sum(pieces) == 13384775
+    let chests: Vec<Chest> = []
+    for piece in pieces {
+        for chest in piece.chests { chests.push(chest.clone()) }
+    }
+    assert chests.len() == 6
+    for (x, z, table, seed) in [
+        (-14i32, 29i32, "village_plains_house", Option.Some(10775342584454638251u64))
+        (-22, -9, "village_plains_house", Option.Some(15556145023852590630))
+        (-44, 6, "village_weaponsmith", Option.Some(7416405006949257799))
+        (-79, 5, "village_plains_house", Option.Some(5801361049859339092))
+        // A tree or haystack that the village places before this chest draws an unknown count of numbers.
+        (-26, -25, "village_cartographer", Option.None)
+    ] {
+        let is_found = chests.any({ chest => chest.pos == Pos { x, z } && chest.table == "chests/village/$table" && chest.seed == seed })
+        assert is_found
+    }
+}
+
+test "the ground is as high as in the game" {
+    for (version, expected) in [
+        (Version.V26_4, [(2u64, -70i32, -75i32, 69i32), (2, 5, -50, 66), (2, 40, -75, 71), (8, -35, -30, 110), (1, -80, -80, 63)])
+        (Version.V1_18, [(2u64, 70i32, -35i32, 69i32), (3, 65, -10, 64), (5, 55, 40, 71), (1, 75, -60, 63), (8, 45, -45, 64)])
+    ] {
+        let noise = TerrainNoise.new(version, GeneratorOptions {})
+        for (seed, x, z, height) in expected {
+            noise.set_seed(.Overworld, seed)
+            assert noise.ground_height(x, z) == height
+        }
+    }
+}
+
+test "the terrain of 26.4 stops the same structures as in the game" {
+    let noise = TerrainNoise.new(Version.V26_4, GeneratorOptions {})
+    for (kind, seed, chunk_x, chunk_z, is_viable) in [
+        (StructureKind.DesertPyramid, 1u64, -782i32, -172i32, true)
+        (StructureKind.DesertPyramid, 1, -790, -113, false)
+        (StructureKind.JungleTemple, 40, 176, 490, true)
+        (StructureKind.JungleTemple, 54, -235, -595, false)
+        (StructureKind.Mansion, 20, -1187, 657, true)
+        (StructureKind.Mansion, 5, 1398, -1909, false)
+    ] {
+        noise.set_seed(.Overworld, seed)
+        assert noise.generator.is_viable_structure(kind, chunk_x * 16, chunk_z * 16)
+        assert noise.is_viable_structure(kind, chunk_x * 16, chunk_z * 16) == is_viable
+    }
+}
+
+test "the salts of 1.19.2 differ from those of 1.19.4" {
+    for (kind, version, index) in [
+        (StructureKind.DesertPyramid, Version.V1_19_2, 3i32), (StructureKind.DesertPyramid, Version.V1_19, 1)
+        (StructureKind.Igloo, Version.V1_19_2, 4), (StructureKind.Igloo, Version.V1_19, 3)
+        (StructureKind.Mansion, Version.V1_19_2, 1), (StructureKind.Mansion, Version.V1_19, 5)
+    ] {
+        assert structure_salt(kind, version, Biome.NONE) == .Some(StructureSalt { generation_step: 4, decorator_index: index })
+    }
+}

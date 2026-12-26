@@ -114,7 +114,7 @@ priv fn seed_ruin_chests(loot: ChestSeeds, move ruins: Vec<RuinPiece>) -> Vec<Pi
             if index == chunks.len() { chunks.push((pos, loot.random(pos))) }
             // A later ruin in the same place replaces the chest.
             for earlier in mut pieces { earlier.chests.retain({ chest => chest.pos != pos }) }
-            piece.chests.push(Chest { pos, table: ruin.table, seed: chunks[index].1.next_long() })
+            piece.chests.push(Chest { pos, table: ruin.table, seed: .Some(chunks[index].1.next_long()) })
         }
         pieces.push(move piece)
     }

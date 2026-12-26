@@ -1,0 +1,6 @@
+/// `structure_layouts`: turns the game's jigsaw pools and templates into `tables/structure_layouts.blood`.
+Package {
+    name: "structure_layouts"
+    entry: "structure_layouts.main"
+    caps: [.Env, .Fs, .Stdio]
+}

@@ -31,7 +31,7 @@ priv fn salt_at(eras: [SaltEra], version: Version) -> Option<StructureSalt> {
 /// structure, or if the salt of the structure is not known.
 ///
 /// `biome` is the variant from `StructureVariant.biome`, or the biome at the structure before 1.18.
-/// It matters for camps, ocean ruins, shipwrecks, portals, mineshafts and End cities.
+/// It matters for camps, villages, ocean ruins, shipwrecks, portals, mineshafts and End cities.
 pub fn structure_salt(kind: StructureKind, version: Version, biome: i32) -> Option<StructureSalt> {
     match kind {
         .AbandonedCamp => abandoned_camp_salt(version, biome)
@@ -50,6 +50,11 @@ pub fn structure_salt(kind: StructureKind, version: Version, biome: i32) -> Opti
         .Fortress => salt_at(SALTS_FORTRESS, version)
         .NetherFossil => salt_at(SALTS_NETHER_FOSSIL, version)
         .EndCity => end_city_salt(version, biome)
+        .Village => village_salt(version, biome)
+        .Mansion => salt_at(SALTS_MANSION, version)
+        .AncientCity => salt_at(SALTS_ANCIENT_CITY, version)
+        .TrailRuins => salt_at(SALTS_TRAIL_RUINS, version)
+        .TrialChambers => salt_at(SALTS_TRIAL_CHAMBERS, version)
         _ => .None
     }
 }
@@ -97,6 +102,22 @@ priv fn end_city_salt(version: Version, biome: i32) -> Option<StructureSalt> {
     .Some(salt)
 }
 
+priv fn village_salt(version: Version, biome: i32) -> Option<StructureSalt> {
+    let order: i32 = match biome {
+        Biome.DESERT => 0
+        Biome.PLAINS | Biome.MEADOW => 1
+        Biome.SAVANNA => 2
+        Biome.SNOWY_TUNDRA => 3
+        Biome.TAIGA => 4
+        _ => return .None
+    }
+    let salt = salt_at(SALTS_VILLAGE, version)?
+    // The order was not alphabetical at first.
+    if version < Version.V1_19 && order < 2 { order = 1 - order }
+    salt.decorator_index += order
+    .Some(salt)
+}
+
 priv const SALTS_TREASURE: [SaltEra; 4] = [
     SaltEra { since: .V1_13, step: 2, index: 2 }
     SaltEra { since: .V1_16_1, step: 3, index: 1 }
@@ -112,13 +133,13 @@ priv const SALTS_BASTION: [SaltEra; 4] = [
 priv const SALTS_DESERT_PYRAMID: [SaltEra; 4] = [
     SaltEra { since: .V1_13, step: 3, index: 2 }
     SaltEra { since: .V1_16_1, step: 4, index: 3 }
-    SaltEra { since: .V1_19_2, step: 4, index: 1 }
+    SaltEra { since: .V1_19, step: 4, index: 1 }
     SaltEra { since: .V26_3, step: 4, index: 19 }
 ]
 priv const SALTS_IGLOO: [SaltEra; 4] = [
     SaltEra { since: .V1_13, step: 3, index: 4 }
     SaltEra { since: .V1_16_1, step: 4, index: 4 }
-    SaltEra { since: .V1_19_2, step: 4, index: 3 }
+    SaltEra { since: .V1_19, step: 4, index: 3 }
     SaltEra { since: .V26_3, step: 4, index: 21 }
 ]
 priv const SALTS_OCEAN_RUIN_COLD: [SaltEra; 5] = [
@@ -238,4 +259,26 @@ priv const SALTS_END_CITY: [SaltEra; 6] = [
     SaltEra { since: .V1_19_2, step: 4, index: 12 }
     SaltEra { since: .V1_19, step: 4, index: 2 }
     SaltEra { since: .V26_3, step: 4, index: 20 }
+]
+/// The salts of the first type of village. The others follow it.
+priv const SALTS_VILLAGE: [SaltEra; 4] = [
+    SaltEra { since: .V1_18, step: 4, index: 13 }
+    SaltEra { since: .V1_19_2, step: 4, index: 14 }
+    SaltEra { since: .V1_19, step: 4, index: 21 }
+    SaltEra { since: .V26_3, step: 4, index: 39 }
+]
+priv const SALTS_MANSION: [SaltEra; 3] = [
+    SaltEra { since: .V1_18, step: 4, index: 1 }
+    SaltEra { since: .V1_19, step: 4, index: 5 }
+    SaltEra { since: .V26_3, step: 4, index: 23 }
+]
+priv const SALTS_ANCIENT_CITY: [SaltEra; 2] = [
+    SaltEra { since: .V1_19_2, step: 7, index: 2 }
+    SaltEra { since: .V1_19, step: 7, index: 0 }
+]
+priv const SALTS_TRAIL_RUINS: [SaltEra; 1] = [
+    SaltEra { since: .V1_20, step: 3, index: 3 }
+]
+priv const SALTS_TRIAL_CHAMBERS: [SaltEra; 1] = [
+    SaltEra { since: .V1_21_1, step: 3, index: 4 }
 ]

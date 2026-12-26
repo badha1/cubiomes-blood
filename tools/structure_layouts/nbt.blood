@@ -1,0 +1,101 @@
+namespace structure_layouts
+
+/// Templates are at most a few megabytes, so more than this means a damaged file.
+const NBT_SIZE_MAX: u64 = 268_435_456
+
+/// The game itself doesn't read tags nested deeper than this.
+const NBT_DEPTH_MAX: u64 = 512
+
+const GZIP_HEADER_SIZE: u64 = 10
+
+struct NbtReader { bytes: Vec<u8>, at: u64 }
+
+/// The contents of a compressed NBT file as JSON. Numbers with a fraction and arrays become `null`, since
+/// templates hold nothing in them that the layouts need.
+fn nbt_to_json(file: Vec<u8>) -> str fails { BadData, std.compress.deflate.Error, std.Malformed } {
+    if file.len() < GZIP_HEADER_SIZE { fail BadData { what: "a truncated template" } }
+    let is_plain_gzip = file[0] == 0x1f && file[1] == 0x8b && file[3] == 0
+    if !is_plain_gzip { fail BadData { what: "a template with an unknown compression" } }
+    let bytes = std.compress.deflate.inflate_raw(file[GZIP_HEADER_SIZE..], NBT_SIZE_MAX)?
+    let reader = NbtReader { bytes: move bytes, at: 0 }
+    let out = std.bytes.Bytes.new()
+    let kind = reader.take(1)?
+    // The name of the outermost tag is always empty.
+    let _ = reader.take_text()?
+    reader.write_json(kind, 0, mut out)?
+    out.to_str()?
+}
+
+/// The next big endian number.
+fn NbtReader.take(mut reader: NbtReader, size: u64) -> u64 fails { BadData } {
+    if reader.at + size > reader.bytes.len() { fail BadData { what: "a truncated template" } }
+    let value = 0u64
+    for i in reader.at..reader.at + size { value = value << 8 | reader.bytes[i].to_u64() }
+    reader.at += size
+    value
+}
+
+fn NbtReader.skip(mut reader: NbtReader, size: u64) fails { BadData } {
+    if size > reader.bytes.len() - reader.at { fail BadData { what: "a truncated template" } }
+    reader.at += size
+}
+
+fn NbtReader.take_text(mut reader: NbtReader) -> str fails { BadData } {
+    let size = reader.take(2)?
+    let start = reader.at
+    reader.skip(size)?
+    std.text.from_utf8_lossy(reader.bytes[start..start + size])
+}
+
+/// Writes the value of a tag of the given kind.
+fn NbtReader.write_json(mut reader: NbtReader, kind: u64, depth: u64, mut out: std.bytes.Bytes) fails { BadData } {
+    if depth > NBT_DEPTH_MAX { fail BadData { what: "a template nested too deeply" } }
+    match kind {
+        1 => { out.push_str("${reader.take(1)?.to_i8()}") }
+        2 => { out.push_str("${reader.take(2)?.to_i16()}") }
+        3 => { out.push_str("${reader.take(4)?.to_i32()}") }
+        4 => { out.push_str("${reader.take(8)?.to_i64()}") }
+        5 => { reader.skip_as_null(4, mut out)? }
+        6 => { reader.skip_as_null(8, mut out)? }
+        7 => { let count = reader.take(4)?; reader.skip_as_null(count, mut out)? }
+        8 => { let text = reader.take_text()?; out.push_str(std.json.encode(text)) }
+        9 => { reader.write_list(depth, mut out)? }
+        10 => { reader.write_compound(depth, mut out)? }
+        11 => { let count = reader.take(4)?; reader.skip_as_null(4 * count, mut out)? }
+        12 => { let count = reader.take(4)?; reader.skip_as_null(8 * count, mut out)? }
+        _ => { fail BadData { what: "a template with an unknown tag" } }
+    }
+}
+
+fn NbtReader.skip_as_null(mut reader: NbtReader, size: u64, mut out: std.bytes.Bytes) fails { BadData } {
+    reader.skip(size)?
+    out.push_str("null")
+}
+
+fn NbtReader.write_list(mut reader: NbtReader, depth: u64, mut out: std.bytes.Bytes) fails { BadData } {
+    let kind = reader.take(1)?
+    let count = reader.take(4)?
+    out.push_str("[")
+    for i in 0..count {
+        if i > 0 { out.push_str(",") }
+        reader.write_json(kind, depth + 1, mut out)?
+    }
+    out.push_str("]")
+}
+
+fn NbtReader.write_compound(mut reader: NbtReader, depth: u64, mut out: std.bytes.Bytes) fails { BadData } {
+    out.push_str("{")
+    let is_first = true
+    // Every tag takes at least a byte, so this ends with the file at the latest.
+    loop {
+        let kind = reader.take(1)?
+        if kind == 0 { break }
+        if !is_first { out.push_str(",") }
+        is_first = false
+        let name = reader.take_text()?
+        out.push_str(std.json.encode(name))
+        out.push_str(":")
+        reader.write_json(kind, depth + 1, mut out)?
+    }
+    out.push_str("}")
+}

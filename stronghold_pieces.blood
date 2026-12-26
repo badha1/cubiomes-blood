@@ -300,7 +300,7 @@ priv fn Piece.draw_walls(piece: Piece, chunk: Pos, mut r: RandomSource) {
 /// Adds a chest if its block is in the chunk.
 fn Piece.add_chest_in_chunk(mut piece: Piece, x: i32, z: i32, table: str, chunk: Pos, mut r: RandomSource) {
     let pos = piece.bounds.block(piece.rotation, x, z)
-    if pos.is_in_chunk(chunk.x, chunk.z) { piece.chests.push(Chest { pos, table: table.clone(), seed: r.next_long() }) }
+    if pos.is_in_chunk(chunk.x, chunk.z) { piece.chests.push(Chest { pos, table: table.clone(), seed: .Some(r.next_long()) }) }
 }
 
 /// Draws what the game draws for the part of a piece in a chunk.

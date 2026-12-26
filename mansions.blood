@@ -1,0 +1,620 @@
+/// The layouts of woodland mansions from 1.18 on.
+///
+/// The game draws the corridors and rooms on a grid whose cells are 8 blocks wide, and then places
+/// templates for the walls, the roofs and the insides of the rooms.
+namespace cubiomes
+
+/// The number of cells along each side of the grid.
+priv const GRID_SIZE: i32 = 11
+/// Where the entrance is. It takes four cells, of which this is the first.
+priv const ENTRANCE_X: i32 = 7
+priv const ENTRANCE_Z: i32 = 4
+/// The cell from which the positions of all pieces are counted.
+priv const START_X: i32 = ENTRANCE_X + 1
+priv const START_Z: i32 = ENTRANCE_Z + 1
+
+@derive(Copy, Eq)
+priv enum MansionCell { Empty, Corridor, Room, Start, Blocked }
+
+priv fn MansionCell.is_house(cell: MansionCell) -> bool { cell != MansionCell.Empty && cell != MansionCell.Blocked }
+
+/// The plan of a floor. The cell (x, z) has the index `z * GRID_SIZE + x`.
+@derive(Copy)
+priv struct FloorPlan { cells: [MansionCell; 121] = [MansionCell.Empty; 121] }
+
+@derive(Copy, Eq)
+priv enum RoomSize { None, Single, Double, Quad }
+
+/// What a cell of a floor belongs to.
+@derive(Copy)
+priv struct RoomCell {
+    size: RoomSize = RoomSize.None
+    /// Different for each room of a floor, and 0 without a room.
+    id: i32 = 0
+    /// The room is placed from this cell.
+    is_origin: bool = false
+    has_door: bool = false
+    has_stairs: bool = false
+    /// A part of the entrance or the stairs that is open to the corridors.
+    is_open: bool = false
+}
+
+@derive(Copy)
+priv struct FloorRooms { cells: [RoomCell; 121] = [RoomCell {}; 121] }
+
+priv struct MansionPlan {
+    r: JavaRandom
+    /// The first two floors have the same plan.
+    base: FloorPlan = FloorPlan {}
+    third: FloorPlan = FloorPlan {}
+    rooms: [FloorRooms; 3] = [FloorRooms {}; 3]
+}
+
+/// The pieces of a mansion with its chests, or `None` before 1.18, and where the ground is too low.
+///
+/// `ground_height` gives the lowest free block above the ground or the water.
+@overflow(wrap)
+fn mansion_pieces(loot: ChestSeeds, chunk_x: i32, chunk_z: i32, ground_height: (i32, i32) -> i32) -> Option<Vec<Piece>> {
+    if loot.version < Version.V1_18 { return .None }
+    let r = chunk_random(loot.seed, chunk_x, chunk_z)
+    let rotation = r.next_int(4)
+    let lowest = i32.MAX
+    for pos in mansion_corners(chunk_x, chunk_z, rotation) { lowest = std.num.min(lowest, ground_height(pos.x, pos.z) - 1) }
+    if lowest < MANSION_HEIGHT_MIN { return .None }
+    let origin = Pos3 { x: chunk_x * 16 + 7, y: lowest, z: chunk_z * 16 + 7 }
+    // 1.18 placed mansions one block further along each axis.
+    if loot.version < Version.V1_19_2 { origin = Pos3 { x: origin.x + 1, y: origin.y + 1, z: origin.z + 1 } }
+
+    let plan = MansionPlan { r }
+    plan.draw()
+    let builder = MansionBuilder { version: loot.version, origin, rotation, pieces: Vec.with_capacity(PIECES_EXPECTED) }
+    builder.add_outside(plan)
+    for floor in 0..3u64 { builder.add_floor(mut plan, floor) }
+    .Some(pieces_with_chests(builder.pieces, loot))
+}
+
+/// The lowest height of the ground, at the highest block that is not air.
+const MANSION_HEIGHT_MIN: i32 = 60
+
+/// Where the game measures the height for a mansion.
+@overflow(wrap)
+fn mansion_corners(chunk_x: i32, chunk_z: i32, rotation: i32) -> [Pos; 4] {
+    let size = Pos { x: if rotation == 1 || rotation == 2 { -5 } else { 5 }, z: if rotation >= 2 { -5 } else { 5 } }
+    corners_of(Pos { x: chunk_x * 16 + 7, z: chunk_z * 16 + 7 }, size)
+}
+
+// ── The plan ───────────────────────────────────────────────────────────────────
+
+/// The step to the next cell in a direction.
+priv fn cell_step(direction: i32) -> Pos { turned_step(direction, 0, -1) }
+
+priv fn is_in_grid(x: i32, z: i32) -> bool { x >= 0 && x < GRID_SIZE && z >= 0 && z < GRID_SIZE }
+
+priv fn FloorPlan.get(plan: FloorPlan, x: i32, z: i32) -> MansionCell {
+    if is_in_grid(x, z) { plan.cells[(z * GRID_SIZE + x).to_u64()] } else { MansionCell.Blocked }
+}
+
+priv fn FloorPlan.is_house(plan: FloorPlan, x: i32, z: i32) -> bool { plan.get(x, z).is_house() }
+
+priv fn FloorPlan.set(mut plan: FloorPlan, x: i32, z: i32, cell: MansionCell) {
+    if is_in_grid(x, z) { plan.cells[(z * GRID_SIZE + x).to_u64()] = cell }
+}
+
+priv fn FloorPlan.set_empty(mut plan: FloorPlan, x: i32, z: i32, cell: MansionCell) {
+    if plan.get(x, z) == MansionCell.Empty { plan.set(x, z, cell) }
+}
+
+/// Fills a box of cells. Both corners belong to it.
+priv fn FloorPlan.fill(mut plan: FloorPlan, from: Pos, to: Pos, cell: MansionCell) {
+    for z in from.z..=to.z { for x in from.x..=to.x { plan.set(x, z, cell) } }
+}
+
+priv fn FloorPlan.is_beside_corridor(plan: FloorPlan, x: i32, z: i32) -> bool {
+    for direction in 0..4i32 {
+        let step = cell_step(direction)
+        if plan.get(x + step.x, z + step.z) == MansionCell.Corridor { return true }
+    }
+    false
+}
+
+priv fn FloorRooms.get(rooms: FloorRooms, x: i32, z: i32) -> RoomCell {
+    if is_in_grid(x, z) { rooms.cells[(z * GRID_SIZE + x).to_u64()] } else { RoomCell { id: -1 } }
+}
+
+priv fn FloorRooms.set(mut rooms: FloorRooms, x: i32, z: i32, cell: RoomCell) requires is_in_grid(x, z) {
+    rooms.cells[(z * GRID_SIZE + x).to_u64()] = cell
+}
+
+/// Whether a cell can still become a part of a room.
+priv fn FloorRooms.is_free(rooms: FloorRooms, plan: FloorPlan, x: i32, z: i32) -> bool {
+    let cell = rooms.get(x, z)
+    plan.get(x, z) == MansionCell.Room && cell.size == RoomSize.None && !cell.is_open
+}
+
+/// The direction from a cell to the other one of its room.
+priv fn FloorRooms.direction_of(rooms: FloorRooms, x: i32, z: i32, id: i32) -> Option<i32> {
+    for direction in 0..4i32 {
+        let step = cell_step(direction)
+        if rooms.get(x + step.x, z + step.z).id == id { return .Some(direction) }
+    }
+    .None
+}
+
+priv fn MansionPlan.draw(mut plan: MansionPlan) {
+    let base = FloorPlan {}
+    let x = ENTRANCE_X
+    let z = ENTRANCE_Z
+    base.fill(Pos { x, z }, Pos { x: x + 1, z: z + 1 }, .Start)
+    base.fill(Pos { x: x - 1, z }, Pos { x: x - 1, z: z + 1 }, .Room)
+    base.fill(Pos { x: x + 2, z: z - 2 }, Pos { x: x + 3, z: z + 3 }, .Blocked)
+    base.fill(Pos { x: x + 1, z: z - 2 }, Pos { x: x + 1, z: z - 1 }, .Corridor)
+    base.fill(Pos { x: x + 1, z: z + 2 }, Pos { x: x + 1, z: z + 3 }, .Corridor)
+    base.set(x - 1, z - 1, .Corridor)
+    base.set(x - 1, z + 2, .Corridor)
+    base.fill(Pos { x: 0, z: 0 }, Pos { x: GRID_SIZE, z: 1 }, .Blocked)
+    base.fill(Pos { x: 0, z: 9 }, Pos { x: GRID_SIZE, z: GRID_SIZE }, .Blocked)
+    plan.r.add_corridor(mut base, Pos { x, z: z - 2 }, WEST, 6)
+    plan.r.add_corridor(mut base, Pos { x, z: z + 3 }, WEST, 6)
+    plan.r.add_corridor(mut base, Pos { x: x - 2, z: z - 1 }, WEST, 3)
+    plan.r.add_corridor(mut base, Pos { x: x - 2, z: z + 2 }, WEST, 3)
+    base.fill_gaps()
+    plan.base = base
+
+    for floor in 0..2u64 {
+        plan.r.add_rooms(base, mut plan.rooms[floor])
+        plan.rooms[floor].set(x + 1, z, RoomCell { is_open: true })
+        plan.rooms[floor].set(x + 1, z + 1, RoomCell { is_open: true })
+    }
+    plan.draw_third_floor()
+    let third = plan.third
+    plan.r.add_rooms(third, mut plan.rooms[2])
+}
+
+/// Draws a corridor and those that go on from its end, with rooms along them. `depth` is how many
+/// can still follow each other, which is never more than 6.
+@overflow(wrap)
+priv fn JavaRandom.add_corridor(mut r: JavaRandom, mut plan: FloorPlan, from: Pos, direction: i32, depth: i32) {
+    if depth <= 0 { return }
+    let ahead = cell_step(direction)
+    let next = Pos { x: from.x + ahead.x, z: from.z + ahead.z }
+    plan.set(from.x, from.z, .Corridor)
+    plan.set_empty(next.x, next.z, .Corridor)
+    for _ in 0..8 {
+        // The game counts directions from the south.
+        let turn = (r.next_int(4) + 2) & 3
+        if turn == (direction + 2) & 3 { continue }
+        if turn == EAST { if r.next_boolean() { continue } }
+        let step = cell_step(turn)
+        if plan.get(next.x + step.x, next.z + step.z) != MansionCell.Empty { continue }
+        if plan.get(next.x + step.x * 2, next.z + step.z * 2) != MansionCell.Empty { continue }
+        r.add_corridor(mut plan, Pos { x: next.x + step.x, z: next.z + step.z }, turn, depth - 1)
+        break
+    }
+    let side = cell_step(direction + 1)
+    plan.set_empty(from.x + side.x, from.z + side.z, .Room)
+    plan.set_empty(from.x - side.x, from.z - side.z, .Room)
+    plan.set_empty(next.x + side.x, next.z + side.z, .Room)
+    plan.set_empty(next.x - side.x, next.z - side.z, .Room)
+    plan.set_empty(next.x + ahead.x, next.z + ahead.z, .Room)
+    plan.set_empty(from.x + side.x * 2, from.z + side.z * 2, .Room)
+    plan.set_empty(from.x - side.x * 2, from.z - side.z * 2, .Room)
+}
+
+/// Turns the empty cells that are mostly enclosed into rooms until there are none.
+priv fn FloorPlan.fill_gaps(mut plan: FloorPlan) {
+    let has_changed = true
+    // Each round fills at least one cell.
+    while has_changed {
+        has_changed = false
+        for z in 0..GRID_SIZE { for x in 0..GRID_SIZE {
+            if plan.get(x, z) != MansionCell.Empty { continue }
+            let beside = 0i32
+            let diagonal = 0i32
+            for direction in 0..4i32 {
+                let step = cell_step(direction)
+                let side = cell_step(direction + 1)
+                if plan.is_house(x + step.x, z + step.z) { beside += 1 }
+                if plan.is_house(x + step.x + side.x, z + step.z + side.z) { diagonal += 1 }
+            }
+            if beside >= 3 || (beside == 2 && diagonal <= 1) {
+                plan.set(x, z, .Room)
+                has_changed = true
+            }
+        } }
+    }
+}
+
+/// Divides the cells for rooms of a floor into rooms of one, two and four cells.
+@overflow(wrap)
+priv fn JavaRandom.add_rooms(mut r: JavaRandom, plan: FloorPlan, mut rooms: FloorRooms) {
+    let cells: Vec<Pos> = Vec.new()
+    for z in 0..GRID_SIZE { for x in 0..GRID_SIZE { if plan.get(x, z) == MansionCell.Room { cells.push(Pos { x, z }) } } }
+    r.shuffle_cells(mut cells)
+    let id = 10i32
+    for pos in cells {
+        if !rooms.is_free(plan, pos.x, pos.z) { continue }
+        let (size, far) = room_shape(plan, rooms, pos)
+        let low = Pos { x: std.num.min(pos.x, far.x), z: std.num.min(pos.z, far.z) }
+        let high = Pos { x: std.num.max(pos.x, far.x), z: std.num.max(pos.z, far.z) }
+        let door = Pos { x: if r.next_boolean() { low.x } else { high.x }, z: if r.next_boolean() { low.z } else { high.z } }
+        let other = Pos { x: low.x + high.x - door.x, z: low.z + high.z - door.z }
+        let has_door = false
+        // The door belongs to the first of these cells that a corridor is next to.
+        for candidate in [door, other, Pos { x: other.x, z: door.z }, Pos { x: door.x, z: other.z }] {
+            if plan.is_beside_corridor(candidate.x, candidate.z) {
+                door = candidate
+                has_door = true
+                break
+            }
+        }
+        if !has_door { door = low }
+        for z in low.z..=high.z { for x in low.x..=high.x {
+            let is_origin = x == door.x && z == door.z
+            rooms.set(x, z, RoomCell { size, id, is_origin, has_door: is_origin && has_door })
+        } }
+        id += 1
+    }
+}
+
+/// The size of the room at a cell, and its opposite corner. Large rooms are preferred.
+@overflow(wrap)
+priv fn room_shape(plan: FloorPlan, rooms: FloorRooms, pos: Pos) -> (RoomSize, Pos) {
+    for (x, z) in [(1i32, 1i32), (-1, 1), (-1, -1)] {
+        if !rooms.is_free(plan, pos.x + x, pos.z) || !rooms.is_free(plan, pos.x, pos.z + z) { continue }
+        if rooms.is_free(plan, pos.x + x, pos.z + z) { return (.Quad, Pos { x: pos.x + x, z: pos.z + z }) }
+    }
+    for (x, z) in [(1i32, 0i32), (0, 1), (-1, 0), (0, -1)] {
+        if rooms.is_free(plan, pos.x + x, pos.z + z) { return (.Double, Pos { x: pos.x + x, z: pos.z + z }) }
+    }
+    (.Single, pos)
+}
+
+priv fn JavaRandom.shuffle_cells(mut r: JavaRandom, mut cells: [Pos]) {
+    let left = cells.len()
+    while left > 1 {
+        let other = r.next_int(left.to_i32()).to_u64()
+        left -= 1
+        let cell = cells[left]
+        cells[left] = cells[other]
+        cells[other] = cell
+    }
+}
+
+/// Draws the plan of the third floor around the stairs, which replace a double room of the second.
+/// There is no third floor without a place for them.
+@overflow(wrap)
+priv fn MansionPlan.draw_third_floor(mut plan: MansionPlan) {
+    plan.third = FloorPlan { cells: [MansionCell.Blocked; 121] }
+    let candidates: Vec<Pos> = Vec.new()
+    for z in 0..GRID_SIZE { for x in 0..GRID_SIZE {
+        let cell = plan.rooms[1].get(x, z)
+        if cell.size == RoomSize.Double && cell.has_door { candidates.push(Pos { x, z }) }
+    } }
+    if candidates.len() == 0 { return }
+    let stairs = candidates[plan.r.next_int(candidates.len().to_i32()).to_u64()]
+    let cell = plan.rooms[1].get(stairs.x, stairs.z)
+    // A double room always has another cell.
+    let step = cell_step(plan.rooms[1].direction_of(stairs.x, stairs.z, cell.id) ?? NORTH)
+    let end = Pos { x: stairs.x + step.x, z: stairs.z + step.z }
+
+    let third = FloorPlan {}
+    for z in 0..GRID_SIZE { for x in 0..GRID_SIZE { if !plan.base.is_house(x, z) { third.set(x, z, .Blocked) } } }
+    third.set(stairs.x, stairs.z, .Start)
+    third.set(end.x, end.z, .Start)
+    let ways: Vec<i32> = Vec.new()
+    for direction in 0..4i32 {
+        let step = cell_step(direction)
+        if third.get(end.x + step.x, end.z + step.z) == MansionCell.Empty { ways.push(direction) }
+    }
+    if ways.len() == 0 { return }
+    cell.has_stairs = true
+    plan.rooms[1].set(stairs.x, stairs.z, cell)
+    plan.rooms[2].set(end.x, end.z, RoomCell { is_open: true })
+    let way = ways[plan.r.next_int(ways.len().to_i32()).to_u64()]
+    let step = cell_step(way)
+    plan.r.add_corridor(mut third, Pos { x: end.x + step.x, z: end.z + step.z }, way, 4)
+    third.fill_gaps()
+    plan.third = third
+}
+
+// ── The outside ────────────────────────────────────────────────────────────────
+
+priv struct MansionBuilder { version: Version, origin: Pos3, rotation: i32, pieces: Vec<LayoutPiece> }
+
+/// Adds a template at a position before the mansion is turned.
+@overflow(wrap)
+priv fn MansionBuilder.add(mut builder: MansionBuilder, name: str, at: Pos3, turn: i32, mirror: i32 = 0) {
+    let template = template_index(template_first("woodland_mansion/$name"), builder.version)
+    let step = turned_step(builder.rotation, at.x, at.z)
+    let pos = Pos3 { x: builder.origin.x + step.x, y: builder.origin.y + at.y, z: builder.origin.z + step.z }
+    let rotation = (builder.rotation + turn) & 3
+    let bounds = template_bounds(LAYOUT_TEMPLATES[template], pos, rotation, mirror)
+    builder.pieces.push(LayoutPiece { template, pos, bounds, rotation, mirror })
+}
+
+/// The position of a grid cell, moved by some blocks.
+@overflow(wrap)
+priv fn cell_pos(x: i32, z: i32, y: i32, by_x: i32, by_z: i32) -> Pos3 {
+    Pos3 { x: (x - START_X) * 8 + by_x, y, z: 8 + (z - START_Z) * 8 + by_z }
+}
+
+priv fn MansionBuilder.add_outside(mut builder: MansionBuilder, plan: MansionPlan) {
+    builder.add("entrance", Pos3 { x: -9 }, 0)
+    let start = Pos { x: START_X, z: START_Z }
+    let end = Pos { x: START_X, z: ENTRANCE_Z }
+    builder.add_walls(plan.base, "wall_flat", Pos3 { z: 16 }, start, end)
+    builder.add_walls(plan.base, "wall_window", Pos3 { y: 8, z: 16 }, start, end)
+    builder.add_third_walls(plan.third)
+    builder.add_roof(plan.base, .Some(plan.third), 16)
+    builder.add_roof(plan.third, .None, 27)
+}
+
+@overflow(wrap)
+priv fn MansionBuilder.add_third_walls(mut builder: MansionBuilder, third: FloorPlan) {
+    for z in 0..GRID_SIZE { for i in 0..GRID_SIZE {
+        let x = GRID_SIZE - 1 - i
+        if !third.is_house(x, z) { continue }
+        let at = cell_pos(x, z, 19, 0, 0)
+        builder.add("wall_window", moved_along(at, 0, 7, 0), 0)
+        let start = Pos { x, z }
+        builder.add_walls(third, "wall_window", moved_along(at, 0, 0, 8), start, start)
+        return
+    } }
+}
+
+/// Adds the walls of a floor, clockwise around it from the east side of a cell to that of another.
+@overflow(wrap)
+priv fn MansionBuilder.add_walls(mut builder: MansionBuilder, plan: FloorPlan, wall: str, move at: Pos3, start: Pos, end: Pos) {
+    let cell = start
+    let direction = SOUTH
+    // At most three steps lead along each cell of the grid.
+    for _ in 0..3u64 * 121 {
+        let turn = direction - SOUTH
+        let step = cell_step(direction)
+        let side = cell_step(direction + 3)
+        if !plan.is_house(cell.x + step.x, cell.z + step.z) {
+            at = moved_along(at, turn, 0, -1)
+            builder.add("wall_corner", at, turn)
+            at = moved_along(at, turn, 6, -7)
+            direction = (direction + 1) & 3
+        } else {
+            cell = Pos { x: cell.x + step.x, z: cell.z + step.z }
+            if plan.is_house(cell.x + side.x, cell.z + side.z) {
+                at = moved_along(at, turn, 8, 6)
+                direction = (direction + 3) & 3
+                if cell == end && direction == SOUTH { return }
+                continue
+            }
+        }
+        if cell == end && direction == SOUTH { return }
+        let turn = direction - SOUTH
+        builder.add(wall, moved_along(at, turn, 7, 0), turn)
+        at = moved_along(at, turn, 0, 8)
+    }
+    // The way around a floor ends where it began.
+    assert false
+}
+
+@overflow(wrap)
+priv fn moved_along(at: Pos3, turn: i32, x: i32, z: i32) -> Pos3 {
+    let step = turned_step(turn, x, z)
+    Pos3 { x: at.x + step.x, y: at.y, z: at.z + step.z }
+}
+
+/// The roof over the cells of a floor without another floor above, and the low walls below the edges
+/// of that other floor.
+@overflow(wrap)
+priv fn MansionBuilder.add_roof(mut builder: MansionBuilder, plan: FloorPlan, above: Option<FloorPlan>, y: i32) {
+    let blocked = FloorPlan { cells: [MansionCell.Blocked; 121] }
+    let covered = above ?? blocked
+    for z in 0..GRID_SIZE { for x in 0..GRID_SIZE {
+        if !plan.is_house(x, z) || covered.is_house(x, z) { continue }
+        builder.add("roof", cell_pos(x, z, y + 3, 0, 0), 0)
+        if !plan.is_house(x + 1, z) { builder.add("roof_front", cell_pos(x, z, y, 6, 0), 0) }
+        if !plan.is_house(x - 1, z) { builder.add("roof_front", cell_pos(x, z, y, 0, 7), 2) }
+        if !plan.is_house(x, z - 1) { builder.add("roof_front", cell_pos(x, z, y, -1, 0), 3) }
+        if !plan.is_house(x, z + 1) { builder.add("roof_front", cell_pos(x, z, y, 6, 6), 1) }
+    } }
+    for z in 0..GRID_SIZE { for x in 0..GRID_SIZE {
+        if plan.is_house(x, z) && covered.is_house(x, z) { builder.add_low_walls(plan, x, z, y) }
+    } }
+    for z in 0..GRID_SIZE { for x in 0..GRID_SIZE {
+        if plan.is_house(x, z) && !covered.is_house(x, z) { builder.add_roof_corners(plan, x, z, y) }
+    } }
+}
+
+priv fn MansionBuilder.add_low_walls(mut builder: MansionBuilder, plan: FloorPlan, x: i32, z: i32, y: i32) {
+    let east = !plan.is_house(x + 1, z)
+    let west = !plan.is_house(x - 1, z)
+    let north = !plan.is_house(x, z - 1)
+    let south = !plan.is_house(x, z + 1)
+    if east { builder.add("small_wall", cell_pos(x, z, y, 7, 0), 0) }
+    if west { builder.add("small_wall", cell_pos(x, z, y, -1, 6), 2) }
+    if north { builder.add("small_wall", cell_pos(x, z, y, 0, -1), 3) }
+    if south { builder.add("small_wall", cell_pos(x, z, y, 6, 7), 1) }
+    if east && north { builder.add("small_wall_corner", cell_pos(x, z, y, 7, -2), 0) }
+    if east && south { builder.add("small_wall_corner", cell_pos(x, z, y, 8, 7), 1) }
+    if west && north { builder.add("small_wall_corner", cell_pos(x, z, y, -2, -1), 3) }
+    if west && south { builder.add("small_wall_corner", cell_pos(x, z, y, -1, 8), 2) }
+}
+
+priv fn MansionBuilder.add_roof_corners(mut builder: MansionBuilder, plan: FloorPlan, x: i32, z: i32, y: i32) {
+    let north = plan.is_house(x, z - 1)
+    let south = plan.is_house(x, z + 1)
+    if !plan.is_house(x + 1, z) {
+        if !south {
+            builder.add("roof_corner", cell_pos(x, z, y, 6, 6), 0)
+        } else if plan.is_house(x + 1, z + 1) {
+            builder.add("roof_inner_corner", cell_pos(x, z, y, 6, 5), 0)
+        }
+        if !north {
+            builder.add("roof_corner", cell_pos(x, z, y, 6, 0), 3)
+        } else if plan.is_house(x + 1, z - 1) {
+            builder.add("roof_inner_corner", cell_pos(x, z, y, 9, -2), 1)
+        }
+    }
+    if !plan.is_house(x - 1, z) {
+        if !south {
+            builder.add("roof_corner", cell_pos(x, z, y, 0, 6), 1)
+        } else if plan.is_house(x - 1, z + 1) {
+            builder.add("roof_inner_corner", cell_pos(x, z, y, -3, 8), 3)
+        }
+        if !north {
+            builder.add("roof_corner", cell_pos(x, z, y, 0, 0), 2)
+        } else if plan.is_house(x - 1, z - 1) {
+            builder.add("roof_inner_corner", cell_pos(x, z, y, 0, 1), 2)
+        }
+    }
+}
+
+// ── The inside ─────────────────────────────────────────────────────────────────
+
+priv fn MansionBuilder.add_floor(mut builder: MansionBuilder, mut plan: MansionPlan, floor: u64) requires floor < 3 {
+    let cells = if floor == 2 { plan.third } else { plan.base }
+    let heights: [i32; 3] = [0, 8, 19]
+    let y = heights[floor]
+    let rooms = plan.rooms[floor]
+    for z in 0..GRID_SIZE { for x in 0..GRID_SIZE {
+        if cells.get(x, z) == MansionCell.Corridor { builder.add_corridor_floor(cells, rooms, floor, x, z, y) }
+    } }
+    for z in 0..GRID_SIZE { for x in 0..GRID_SIZE {
+        let cell = cells.get(x, z)
+        if cell == MansionCell.Room || (floor == 2 && cell == MansionCell.Start) { builder.add_room(mut plan.r, cells, rooms, floor, x, z, y) }
+    } }
+}
+
+/// Whether a corridor goes on into a cell.
+priv fn is_passage(cells: FloorPlan, rooms: FloorRooms, x: i32, z: i32) -> bool {
+    cells.get(x, z) == MansionCell.Corridor || rooms.get(x, z).is_open
+}
+
+@overflow(wrap)
+priv fn MansionBuilder.add_corridor_floor(mut builder: MansionBuilder, cells: FloorPlan, rooms: FloorRooms, floor: u64, x: i32, z: i32, y: i32) {
+    let story: i32 = if floor == 0 { 1 } else { 2 }
+    builder.add("corridor_floor", cell_pos(x, z, y, 0, 0), 0)
+    if is_passage(cells, rooms, x, z - 1) { builder.add("carpet_north", cell_pos(x, z, y + 1, 1, 0), 0) }
+    if is_passage(cells, rooms, x + 1, z) { builder.add("carpet_east", cell_pos(x, z, y + 1, 5, 1), 0) }
+    if is_passage(cells, rooms, x, z + 1) { builder.add("carpet_south_$story", cell_pos(x, z, y, -1, 5), 0) }
+    if is_passage(cells, rooms, x - 1, z) { builder.add("carpet_west_$story", cell_pos(x, z, y, -1, -1), 0) }
+}
+
+/// Adds the walls that a cell of a room has towards other rooms and corridors, and the room itself if
+/// it is placed from this cell.
+@overflow(wrap)
+priv fn MansionBuilder.add_room(mut builder: MansionBuilder, mut r: JavaRandom, cells: FloorPlan, rooms: FloorRooms, floor: u64, x: i32, z: i32, y: i32) {
+    let room = rooms.get(x, z)
+    let door: Option<i32> = .None
+    if room.has_door {
+        let doors: Vec<i32> = Vec.new()
+        for direction in 0..4i32 {
+            let step = cell_step(direction)
+            if cells.get(x + step.x, z + step.z) == MansionCell.Corridor { doors.push(direction) }
+        }
+        // The cell with the door is beside a corridor.
+        door = .Some(doors[r.next_int(doors.len().to_i32()).to_u64()])
+    }
+    let has_west = cells.is_house(x - 1, z) && rooms.get(x - 1, z).id != room.id
+    let has_south = cells.is_house(x, z + 1) && rooms.get(x, z + 1).id != room.id
+    if has_west { builder.add(wall_name(floor, door == .Some(WEST)), cell_pos(x, z, y, -1, 0), 0) }
+    // The top of the stairs is open to the corridor.
+    if cells.get(x + 1, z) == MansionCell.Corridor && !room.is_open { builder.add(wall_name(floor, door == .Some(EAST)), cell_pos(x, z, y, 7, 0), 0) }
+    if has_south { builder.add(wall_name(floor, door == .Some(SOUTH)), cell_pos(x, z, y, 6, 7), 1) }
+    if cells.get(x, z - 1) == MansionCell.Corridor && !room.is_open { builder.add(wall_name(floor, door == .Some(NORTH)), cell_pos(x, z, y, 6, -1), 1) }
+
+    let at = cell_pos(x, z, y, -1, 0)
+    match room.size {
+        .None => {}
+        .Single => builder.add_single_room(mut r, floor, at, door)
+        .Double => {
+            if room.is_origin { builder.add_double_room(mut r, floor, at, rooms.direction_of(x, z, room.id) ?? NORTH, door, room.has_stairs) }
+        }
+        .Quad => {
+            if !room.is_origin { return }
+            let side: Option<i32> = .None
+            if door is .Some(direction) {
+                let step = cell_step(direction + 1)
+                side = .Some((direction + if rooms.get(x + step.x, z + step.z).id == room.id { 1 } else { 3 }) & 3)
+            }
+            builder.add_quad_room(mut r, floor, at, side ?? NORTH, door)
+        }
+    }
+}
+
+priv fn wall_name(floor: u64, has_door: bool) -> str {
+    if floor == 0 { if has_door { "indoors_door_1" } else { "indoors_wall_1" } } else { if has_door { "indoors_door_2" } else { "indoors_wall_2" } }
+}
+
+/// The name of one of several templates for the same kind of room.
+priv fn JavaRandom.room_name(mut r: JavaRandom, prefix: str, count: i32) -> str { "$prefix${r.next_int(count) + 1}" }
+
+priv fn MansionBuilder.add_single_room(mut builder: MansionBuilder, mut r: JavaRandom, floor: u64, at: Pos3, door: Option<i32>) {
+    // The last room of the upper floors was never chosen before 1.21.6.
+    let upper_count: i32 = if builder.version < Version.V1_21_6 { 4 } else { 5 }
+    let name = if floor == 0 { r.room_name("1x1_a", 5) } else { r.room_name("1x1_b", upper_count) }
+    if door is .None { name = r.room_name("1x1_as", 4) }
+    // The templates have their door in the east.
+    let turn = ((door ?? EAST) - EAST) & 3
+    let corner = [Pos { x: 1, z: 0 }, Pos { x: 7, z: 0 }, Pos { x: 7, z: 6 }, Pos { x: 1, z: 6 }][turn.to_u64()]
+    builder.add(name, Pos3 { x: at.x + corner.x, y: at.y, z: at.z + corner.z }, turn)
+}
+
+/// How a template for a larger room is placed: the position of its first block, the turn and the
+/// mirror.
+@derive(Copy)
+priv struct RoomPlacement { x: i32, z: i32, turn: i32 = 0, mirror: i32 = 0 }
+
+/// Rooms of two cells. `towards` is the direction from the cell with the door to the other.
+@overflow(wrap)
+priv fn MansionBuilder.add_double_room(mut builder: MansionBuilder, mut r: JavaRandom, floor: u64, at: Pos3, towards: i32, door: Option<i32>, has_stairs: bool) {
+    let name = ""
+    let placement = RoomPlacement { x: 1, z: 0 }
+    if door is .Some(direction) {
+        if direction == (towards + 2) & 3 {
+            name = if has_stairs { "1x2_d_stairs" } else { r.room_name(if floor == 0 { "1x2_b" } else { "1x2_d" }, 5) }
+            placement = match direction {
+                NORTH => RoomPlacement { x: 7, z: 14, turn: 2 }
+                EAST => RoomPlacement { x: -7, z: 6, turn: 3 }
+                SOUTH => RoomPlacement { x: 1, z: -8 }
+                _ => RoomPlacement { x: 15, z: 0, turn: 1 }
+            }
+        } else {
+            name = if has_stairs { "1x2_c_stairs" } else if floor == 0 { r.room_name("1x2_a", 9) } else { r.room_name("1x2_c", 4) }
+            placement = match (direction, towards) {
+                (EAST, SOUTH) => RoomPlacement { x: 1, z: 0 }
+                (EAST, _) => RoomPlacement { x: 1, z: 6, mirror: 1 }
+                (WEST, NORTH) => RoomPlacement { x: 7, z: 6, turn: 2 }
+                (WEST, _) => RoomPlacement { x: 7, z: 0, mirror: 2 }
+                (SOUTH, EAST) => RoomPlacement { x: 1, z: 0, turn: 1, mirror: 1 }
+                (SOUTH, _) => RoomPlacement { x: 7, z: 0, turn: 1 }
+                (_, WEST) => RoomPlacement { x: 7, z: 6, turn: 1, mirror: 2 }
+                _ => RoomPlacement { x: 1, z: 6, turn: 3 }
+            }
+        }
+    } else {
+        // Rooms without a door are placed from their first cell.
+        name = if floor == 0 { r.room_name("1x2_s", 2) } else { r.room_name("1x2_se", 1) }
+        if towards == EAST { placement = RoomPlacement { x: 15, z: 0, turn: 1 } }
+    }
+    builder.add(name, Pos3 { x: at.x + placement.x, y: at.y, z: at.z + placement.z }, placement.turn, placement.mirror)
+}
+
+/// Rooms of four cells. `side` is the direction along the wall with the door to the next cell.
+@overflow(wrap)
+priv fn MansionBuilder.add_quad_room(mut builder: MansionBuilder, mut r: JavaRandom, floor: u64, at: Pos3, side: i32, door: Option<i32>) {
+    let name = "2x2_s1"
+    let placement = RoomPlacement { x: 1, z: 0 }
+    if door is .Some(direction) {
+        name = if floor == 0 { r.room_name("2x2_a", 4) } else { r.room_name("2x2_b", 5) }
+        placement = match (direction, side) {
+            (EAST, SOUTH) => RoomPlacement { x: -7, z: 0 }
+            (EAST, _) => RoomPlacement { x: -7, z: 6, mirror: 1 }
+            (NORTH, EAST) => RoomPlacement { x: 1, z: 14, turn: 3 }
+            (NORTH, _) => RoomPlacement { x: 7, z: 14, turn: 3, mirror: 1 }
+            (SOUTH, WEST) => RoomPlacement { x: 7, z: -8, turn: 1 }
+            (SOUTH, _) => RoomPlacement { x: 1, z: -8, turn: 1, mirror: 1 }
+            (_, NORTH) => RoomPlacement { x: 15, z: 6, turn: 2 }
+            _ => RoomPlacement { x: 15, z: 0, mirror: 2 }
+        }
+    }
+    builder.add(name, Pos3 { x: at.x + placement.x, y: at.y, z: at.z + placement.z }, placement.turn, placement.mirror)
+}

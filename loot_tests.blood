@@ -121,7 +121,7 @@ test "the book in an outpost depends on the enchantments of the version" {
     // 1.21.11 added an enchantment, so that the same draw picks another one.
     for (version, book) in [(Version.V1_21_9, "book+blast_protection 4 x1"), (Version.V1_21_11, "book+fortune 1 x1")] {
         let .Some(table) = LootTable.builtin(chest.table, version) else { assert false; continue }
-        assert std.text.contains(loot_text(table, chest.seed), book)
+        assert std.text.contains(loot_text(table, chest.seed ?? 0), book)
     }
 }
 
@@ -135,7 +135,7 @@ priv fn check_chests(pieces: [Piece], expected: [(u64, i32, i32, i64, str)]) {
             assert i == piece
             assert chest.pos.x == x
             assert chest.pos.z == z
-            assert chest.seed == seed.to_u64()
+            assert chest.seed == .Some(seed.to_u64())
             assert chest.table == table
             next += 1
         }
@@ -186,7 +186,7 @@ priv fn check_loot_seeds(pieces: [Piece], expected: [(str, i64)]) {
             assert next < expected.len
             let (table, seed) = expected[next]
             assert chest.table == table
-            assert chest.seed == seed.to_u64()
+            assert chest.seed == .Some(seed.to_u64())
             next += 1
         }
     }

@@ -1,0 +1,252 @@
+namespace structure_layouts
+
+/// Something in the game's files that this tool doesn't understand.
+pub struct BadData { pub what: str }
+
+/// A block that connects pieces.
+@derive(Eq)
+struct Jigsaw {
+    position: Position
+    /// Such as `up_north`: where it faces, and where its top points.
+    orientation: str
+    is_rollable: bool
+    name: str
+    target: str
+    pool: str
+    selection_priority: u64
+    placement_priority: u64
+}
+
+/// A block with loot. The table is empty where the structure's code or nothing at all fills it.
+@derive(Eq)
+struct Container { position: Position, loot: str }
+
+@derive(Copy, Eq)
+struct Position { x: u64, y: u64, z: u64 }
+
+@derive(Eq)
+struct Template { size: Position, jigsaws: Vec<Jigsaw>, containers: Vec<Container> }
+
+/// One choice of a pool. The template is `None` where the choice is to place nothing.
+@derive(Eq)
+struct Element { weight: u64, template: Option<str>, is_rigid: bool }
+
+@derive(Eq)
+struct Pool { fallback: str, elements: Vec<Element> }
+
+/// The files of one version: `structures` holds the templates, and `worldgen` the pools.
+struct GameData { structures: str, worldgen: str }
+
+/// The pools from which the structures start.
+const START_POOLS: [str; 8] = [
+    "village/plains/town_centers", "village/desert/town_centers", "village/savanna/town_centers",
+    "village/snowy/town_centers", "village/taiga/town_centers", "ancient_city/city_center", "trail_ruins/tower",
+    "trial_chambers/chamber/end",
+]
+
+/// Pools that the game looks up without shipping them. It takes them for empty.
+const MISSING_POOLS: str = "trial_chambers/spawner/contents"
+
+/// Adds everything that can be reached from the start pools of one version.
+fn GameData.read_pools(data: GameData, version: str, mut layouts: Layouts) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.deflate.Error, BadData } {
+    let todo: Vec<str> = Vec.new()
+    for pool in START_POOLS { todo.push(pool.clone()) }
+    data.collect_alias_targets(mut todo)?
+    let seen: std.Set<str> = std.Set.new()
+    let next = 0u64
+    while next < todo.len() {
+        let name = todo[next].clone()
+        next += 1
+        if seen.contains(name) { continue }
+        seen.insert(name.clone())
+        let path = "${data.worldgen}/template_pool/$name.json"
+        if !std.sys.Fs.exists(path)? {
+            if name.starts_with(MISSING_POOLS) {
+                layouts.pools.add(name, version, Pool { fallback: "empty", elements: Vec.new() })
+            }
+            continue
+        }
+        let pool = data.read_pool(path, version, mut layouts, mut todo)?
+        todo.push(pool.fallback.clone())
+        layouts.pools.add(name, version, move pool)
+    }
+}
+
+/// Trial chambers choose some of their pools by an alias, which only their own file names.
+fn GameData.collect_alias_targets(data: GameData, mut todo: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "${data.worldgen}/structure/trial_chambers.json"
+    if !std.sys.Fs.exists(path)? { return }
+    for text in std.sys.Fs.read_text(path)?.split("\"") {
+        if text.starts_with("minecraft:trial_chambers/") { todo.push(short_name(text)) }
+    }
+}
+
+/// Reads a pool, adds the templates of its elements, and the pools of their jigsaws to `todo`.
+fn GameData.read_pool(data: GameData, path: str, version: str, mut layouts: Layouts, mut todo: Vec<str>) -> Pool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.deflate.Error, BadData } {
+    let doc = std.json.Doc.parse(std.sys.Fs.read_text(path)?)?
+    let elements: Vec<Element> = Vec.new()
+    let entries = member(doc.root(), "elements")?
+    for i in 0..entries.len() {
+        let entry = item(entries, i)?
+        let weight = number(member(entry, "weight")?)?
+        let element = member(entry, "element")?
+        let kind = short_name(text(member(element, "element_type")?)?)
+        if kind == "empty_pool_element" {
+            elements.push(Element { weight, template: .None, is_rigid: false })
+            continue
+        }
+        let is_rigid = text(member(element, "projection")?)? == "rigid"
+        let (name, template) = if kind == "list_pool_element" {
+            data.read_list(member(element, "elements")?)?
+        } else if kind == "feature_pool_element" {
+            ("feature/${short_name(text(member(element, "feature")?)?)}", feature_template())
+        } else {
+            let name = short_name(text(member(element, "location")?)?)
+            let template = data.read_template(name)?
+            (move name, move template)
+        }
+        for jigsaw in template.jigsaws { todo.push(jigsaw.pool.clone()) }
+        layouts.templates.add(name, version, move template)
+        elements.push(Element { weight, template: .Some(name), is_rigid })
+    }
+    Pool { fallback: short_name(text(member(doc.root(), "fallback")?)?), elements: move elements }
+}
+
+/// Several templates in the same place. The game connects them by the jigsaws of the first one.
+fn GameData.read_list(data: GameData, parts: std.json.DocNode) -> (str, Template) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.deflate.Error, BadData } {
+    let names: Vec<str> = Vec.new()
+    let whole = empty_template()
+    for i in 0..parts.len() {
+        let name = short_name(text(member(item(parts, i)?, "location")?)?)
+        let part = data.read_template(name)?
+        names.push(move name)
+        whole.size = Position {
+            x: larger(whole.size.x, part.size.x), y: larger(whole.size.y, part.size.y), z: larger(whole.size.z, part.size.z)
+        }
+        if i == 0 { whole.jigsaws = part.jigsaws.clone() }
+        for container in part.containers { whole.containers.push(container.clone()) }
+    }
+    (std.text.join(names, "+"), move whole)
+}
+
+/// Adds the rooms of mansions. Their code places them, so no pool names them.
+fn GameData.read_mansion(data: GameData, version: str, mut layouts: Layouts) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.deflate.Error, BadData } {
+    for entry in std.sys.Fs.list("${data.structures}/woodland_mansion")? {
+        if !entry.name.ends_with(".nbt") { continue }
+        let base = std.text.strip_suffix(entry.name, ".nbt") ?? entry.name.clone()
+        let name = "woodland_mansion/$base"
+        let template = data.read_template(name)?
+        layouts.templates.add(name, version, move template)
+    }
+}
+
+/// The template with a name. Pools also name some that don't exist, which the game takes for empty.
+fn GameData.read_template(data: GameData, name: str) -> Template needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.deflate.Error, BadData } {
+    let path = "${data.structures}/$name.nbt"
+    if !std.sys.Fs.exists(path)? { return empty_template() }
+    let doc = std.json.Doc.parse(nbt_to_json(std.sys.Fs.read(path)?)?)?
+    let root = doc.root()
+    let palette = if root.get("palette") is .Some(single) { single } else { item(member(root, "palettes")?, 0)? }
+    let template = Template { size: position(member(root, "size")?)?, jigsaws: Vec.new(), containers: Vec.new() }
+    let markers: Vec<Container> = Vec.new()
+    let blocks = member(root, "blocks")?
+    let elements = blocks.elems()
+    while elements.next(blocks) is .Some(block) {
+        let .Some(contents) = block.get("nbt") else { continue }
+        let state = item(palette, number(member(block, "state")?)?)?
+        let kind = short_name(text(either(state, "Name", "id")?)?)
+        let at = position(member(block, "pos")?)?
+        if kind == "jigsaw" {
+            template.jigsaws.push(read_jigsaw(at, state, contents)?)
+        } else if is_container(kind) {
+            template.containers.push(Container { position: at, loot: short_name(optional_text(contents, "LootTable")) })
+        } else if kind == "structure_block" && optional_text(contents, "metadata").starts_with("Chest") {
+            markers.push(Container { position: at, loot: "chests/woodland_mansion" })
+        }
+    }
+    // The game goes through the blocks of a template layer by layer. Markers come after all blocks.
+    template.jigsaws.sort_by_key({ jigsaw => jigsaw.position.order() })
+    template.containers.sort_by_key({ container => container.position.order() })
+    markers.sort_by_key({ marker => marker.position.order() })
+    for marker in markers { template.containers.push(marker.clone()) }
+    move template
+}
+
+fn read_jigsaw(at: Position, state: std.json.DocNode, data: std.json.DocNode) -> Jigsaw fails { BadData } {
+    let orientation = text(member(either(state, "Properties", "properties")?, "orientation")?)?
+    let is_vertical = orientation.starts_with("up") || orientation.starts_with("down")
+    Jigsaw {
+        position: at
+        // Without a joint the game lets those that face up or down roll.
+        is_rollable: if data.get("joint") is .Some(joint) { text(joint)? == "rollable" } else { is_vertical }
+        orientation
+        name: short_name(text(member(data, "name")?)?)
+        target: short_name(text(member(data, "target")?)?)
+        pool: short_name(text(member(data, "pool")?)?)
+        selection_priority: if data.get("selection_priority") is .Some(priority) { number(priority)? } else { 0 }
+        placement_priority: if data.get("placement_priority") is .Some(priority) { number(priority)? } else { 0 }
+    }
+}
+
+fn is_container(block: str) -> bool {
+    block is "chest" | "trapped_chest" | "barrel" | "dispenser" | "dropper" | "hopper" | "crafter" | "decorated_pot"
+        | "shulker_box"
+}
+
+fn empty_template() -> Template {
+    Template { size: Position { x: 0, y: 0, z: 0 }, jigsaws: Vec.new(), containers: Vec.new() }
+}
+
+/// The game takes a feature for a template of a single jigsaw that faces down.
+fn feature_template() -> Template {
+    let jigsaw = Jigsaw {
+        position: Position { x: 0, y: 0, z: 0 }, orientation: "down_south", is_rollable: true, name: "bottom",
+        target: "empty", pool: "empty", selection_priority: 0, placement_priority: 0
+    }
+    let jigsaws: Vec<Jigsaw> = Vec.new()
+    jigsaws.push(move jigsaw)
+    Template { size: Position { x: 1, y: 1, z: 1 }, jigsaws: move jigsaws, containers: Vec.new() }
+}
+
+/// Where a block comes among the others of a template.
+fn Position.order(position: Position) -> u64 { position.y << 16 | position.x << 8 | position.z }
+
+fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// A name without the namespace of the game.
+fn short_name(name: str) -> str { std.text.strip_prefix(name, "minecraft:") ?? name.clone() }
+
+fn member(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { BadData } {
+    let .Some(found) = node.get(key) else { fail BadData { what: "a missing `$key`" } }
+    found
+}
+
+/// Newer versions renamed some keys.
+fn either(node: std.json.DocNode, key: str, other_key: str) -> std.json.DocNode from { node } fails { BadData } {
+    if node.get(key) is .Some(found) { return found }
+    member(node, other_key)?
+}
+
+fn item(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { BadData } {
+    let .Some(found) = node.at(index) else { fail BadData { what: "a missing item $index" } }
+    found
+}
+
+fn text(node: std.json.DocNode) -> str fails { BadData } {
+    let .Some(found) = node.as_str() else { fail BadData { what: "a value that should be text" } }
+    found
+}
+
+fn optional_text(node: std.json.DocNode, key: str) -> str {
+    let .Some(value) = node.get(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+fn number(node: std.json.DocNode) -> u64 fails { BadData } {
+    let .Some(found) = node.as_u64() else { fail BadData { what: "a value that should be a positive number" } }
+    found
+}
+
+fn position(node: std.json.DocNode) -> Position fails { BadData } {
+    Position { x: number(item(node, 0)?)?, y: number(item(node, 1)?)?, z: number(item(node, 2)?)? }
+}

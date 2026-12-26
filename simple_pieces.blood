@@ -24,11 +24,11 @@ fn jungle_temple_piece(loot: ChestSeeds, origin: Pos3) -> Piece {
     let piece = Piece { name: "TeJP", pos: origin }
     let r = loot.random(Pos { x: origin.x, z: origin.z })
     r.skip(1511)
-    piece.chests.push(Chest { pos: turned_from(origin, 0, 4, 2), table: "chests/jungle_temple_dispenser", seed: r.next_long() })
-    piece.chests.push(Chest { pos: turned_from(origin, 0, 10, 4), table: "chests/jungle_temple_dispenser", seed: r.next_long() })
-    piece.chests.push(Chest { pos: turned_from(origin, 0, 9, 4), table: "chests/jungle_temple", seed: r.next_long() })
+    piece.chests.push(Chest { pos: turned_from(origin, 0, 4, 2), table: "chests/jungle_temple_dispenser", seed: .Some(r.next_long()) })
+    piece.chests.push(Chest { pos: turned_from(origin, 0, 10, 4), table: "chests/jungle_temple_dispenser", seed: .Some(r.next_long()) })
+    piece.chests.push(Chest { pos: turned_from(origin, 0, 9, 4), table: "chests/jungle_temple", seed: .Some(r.next_long()) })
     r.skip(11)
-    piece.chests.push(Chest { pos: turned_from(origin, 0, 8, 11), table: "chests/jungle_temple", seed: r.next_long() })
+    piece.chests.push(Chest { pos: turned_from(origin, 0, 8, 11), table: "chests/jungle_temple", seed: .Some(r.next_long()) })
     piece
 }
 

@@ -374,14 +374,14 @@ fn structure_cells(kind: StructureKind, version: Version, seed: u64, x: i32, z: 
 // ── Terrain ────────────────────────────────────────────────────────────────────
 
 /// The lowest height of the block that a desert pyramid or a jungle temple stands on.
-priv const SEA_LEVEL: i32 = 63
+const SEA_LEVEL: i32 = 63
 
 /// Whether a structure generates at a block position that `structure_attempt` returned. The noise must
 /// be seeded for the structure's dimension.
 ///
 /// This is `Generator.is_viable_structure` and the terrain that 1.18 and later require of desert
-/// pyramids, jungle temples and mansions. Water that lies above sea level underground is not
-/// considered, and neither are pits without water, which can stop a mansion.
+/// pyramids, jungle temples and mansions. The caves of carvers don't matter, because the game measures
+/// the ground without them.
 pub fn TerrainNoise.is_viable_structure(noise: TerrainNoise, kind: StructureKind, x: i32, z: i32) -> bool {
     if !noise.generator.is_viable_structure(kind, x, z) { return false }
     noise.fits_structure(kind, x, z)
@@ -393,43 +393,42 @@ fn TerrainNoise.fits_structure(noise: TerrainNoise, kind: StructureKind, x: i32,
     if noise.generator.version < Version.V1_18 { return true }
     let corner = Pos { x: (x >> 4) * 16, z: (z >> 4) * 16 }
     match kind {
-        .DesertPyramid => noise.is_above_sea(corner, Pos { x: 21, z: 21 }) && noise.has_surface_biome(kind, corner.x + 8, corner.z + 8)
-        .JungleTemple => noise.is_above_sea(corner, Pos { x: 12, z: 15 }) && noise.has_surface_biome(kind, corner.x + 8, corner.z + 8)
+        .DesertPyramid | .JungleTemple => {
+            let size = if kind == StructureKind.DesertPyramid { Pos { x: 21, z: 21 } } else { Pos { x: 12, z: 15 } }
+            let aquifers = AquiferNoise.new(noise.generator.seed)
+            for pos in corners_of(corner, size) { if noise.occupied_height(aquifers, pos.x, pos.z) < SEA_LEVEL { return false } }
+            let middle = Pos { x: corner.x + 8, z: corner.z + 8 }
+            noise.has_biome_at(kind, middle, noise.occupied_height(aquifers, middle.x, middle.z))
+        }
         .Mansion => {
-            // A mansion needs a height of 60, which the surface of the water has too. So the terrain
-            // only decides at which height the biome is checked.
-            let start = Pos { x: corner.x + 7, z: corner.z + 7 }
+            let aquifers = AquiferNoise.new(noise.generator.seed)
             let r = chunk_random(noise.generator.seed, x >> 4, z >> 4)
-            let turn = r.next_int(4)
-            let size = Pos { x: if turn == 1 || turn == 2 { -5 } else { 5 }, z: if turn >= 2 { -5 } else { 5 } }
-            let lowest = i32.MAX
-            for pos in corners_of(start, size) { lowest = std.num.min(lowest, noise.occupied_height(pos.x, pos.z)) }
-            is_viable_structure_biome(kind, noise.generator.version, noise.generator.biome_at(4, start.x >> 2, lowest >> 2, start.z >> 2))
+            let corners = mansion_corners(x >> 4, z >> 4, r.next_int(4))
+            let first = noise.occupied_height(aquifers, corners[0].x, corners[0].z)
+            let lowest = first
+            for pos in corners[1..4] { lowest = std.num.min(lowest, noise.occupied_height(aquifers, pos.x, pos.z)) }
+            // 1.18 checked the biome at the height of the first corner.
+            let y = if noise.generator.version < Version.V1_19_2 { first } else { lowest }
+            lowest >= MANSION_HEIGHT_MIN && noise.has_biome_at(kind, corners[0], y)
         }
         _ => true
     }
 }
 
 @overflow(wrap)
-priv fn corners_of(start: Pos, size: Pos) -> [Pos; 4] {
+fn corners_of(start: Pos, size: Pos) -> [Pos; 4] {
     [start, Pos { x: start.x, z: start.z + size.z }, Pos { x: start.x + size.x, z: start.z }, Pos { x: start.x + size.x, z: start.z + size.z }]
 }
 
-/// The height of the highest block that is not air. Open water reaches up to one below sea level.
-priv fn TerrainNoise.occupied_height(noise: TerrainNoise, x: i32, z: i32) -> i32 {
-    std.num.max(noise.surface_height(x, z), SEA_LEVEL) - 1
-}
-
-priv fn TerrainNoise.is_above_sea(noise: TerrainNoise, start: Pos, size: Pos) -> bool {
-    for pos in corners_of(start, size) { if noise.occupied_height(pos.x, pos.z) < SEA_LEVEL { return false } }
-    true
+/// The height of the highest block that is not air.
+priv fn TerrainNoise.occupied_height(noise: TerrainNoise, aquifers: AquiferNoise, x: i32, z: i32) -> i32 {
+    noise.ground_height_with(aquifers, x, z) - 1
 }
 
 /// Whether the biome on the ground is one of the structure's. `Generator.is_viable_structure` checks
 /// it far above the ground, where it can differ.
-priv fn TerrainNoise.has_surface_biome(noise: TerrainNoise, kind: StructureKind, x: i32, z: i32) -> bool {
-    let y = noise.occupied_height(x, z)
-    is_viable_structure_biome(kind, noise.generator.version, noise.generator.biome_at(4, x >> 2, y >> 2, z >> 2))
+priv fn TerrainNoise.has_biome_at(noise: TerrainNoise, kind: StructureKind, pos: Pos, y: i32) -> bool {
+    is_viable_structure_biome(kind, noise.generator.version, noise.generator.biome_at(4, pos.x >> 2, y >> 2, pos.z >> 2))
 }
 
 /// The height at which an End city generates, or `None` if the terrain is too low. The generator

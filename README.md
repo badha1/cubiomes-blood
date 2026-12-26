@@ -24,11 +24,15 @@ Below is a list of all the major features in this library:
 - Structure piece and loot generation (loot generation only for 1.13+):
   - Mineshaft generation (b1.8+).
   - Stronghold generation and portal eye count (b1.8+, including eye count).
-  - Village generation (b1.8+ including loot, <1.14).
+  - Village generation (b1.8 to 1.13 and 1.18+, including loot).
   - Fortress generation (1.0+).
   - End city generation (1.9+).
   - Ocean ruin generation (1.13+).
   - Abandoned camp generation (26.3+).
+  - Woodland mansion generation (1.18+ including loot).
+  - Ancient city generation (1.19+ including loot).
+  - Trail ruin generation (1.20+, without what is buried in them).
+  - Trial chamber generation (1.21+ including the loot of chests, barrels, pots and dispensers).
 - Structure loot generation (1.13+, excluding the above list): Bastions (limited), Buried Treasures, Desert Pyramids, Igloos, Jungle Temples, Pillager Outposts, Ruined Portals (OW/NE) and Shipwrecks.
 - Arbitrary loot table support, including support for [random sequences](https://minecraft.wiki/w/Random_sequence_format).
 - Fast Xoroshiro128++ state advancement.
@@ -124,7 +128,9 @@ pub fn main() fails { std.sys.IoError } {
 
 The generation of structures can usually be regarded as a two-stage process: generation attempts and biome checks. For most structures, Minecraft divides the world into a grid of regions (usually 32x32 chunks) and performs one generation attempt in each. `structure_attempt` gives the position of such an attempt, and `Generator.is_viable_structure` tests whether a structure will actually generate there. The latter is more expensive (microseconds instead of nanoseconds).
 
-From 1.18 on, desert pyramids, jungle temples and woodland mansions also depend on the height of the terrain. In a sample of 26.4 seeds, only about half of the desert pyramids and two thirds of the jungle temples with the right biome also had the right terrain. `TerrainNoise.is_viable_structure` checks the terrain too. It takes about 70 microseconds, so call it after `Generator.is_viable_structure`. It does not consider water that lies above sea level underground, or dry pits, which can stop a mansion. The C version only has a rough estimate; see its issue [#19](https://github.com/xpple/cubiomes/issues/19). End cities and Nether fossils have checks of their own: `Generator.end_city_height` and `BlendedNoise.fossil_height`.
+From 1.18 on, desert pyramids, jungle temples and woodland mansions also depend on the height of the terrain. In a sample of 26.4 seeds, only about half of the desert pyramids and two thirds of the jungle temples with the right biome also had the right terrain. `TerrainNoise.is_viable_structure` checks the terrain too. It gives the same answer as the game, underground water included, and takes about 0.3 milliseconds, so call it after `Generator.is_viable_structure`. The C version only has a rough estimate; see its issue [#19](https://github.com/xpple/cubiomes/issues/19). End cities and Nether fossils have checks of their own: `Generator.end_city_height` and `BlendedNoise.fossil_height`.
+
+`structure_pieces` lists the rooms, houses and corridors of a structure, with their chests and the seeds of their loot. From 1.18 on, villages, mansions and trail ruins follow the height of the ground, so they need `TerrainNoise.structure_pieces`; a village takes about 10 milliseconds. `TerrainNoise.ground_height` gives that height for any block column. The loot seed of a chest is `None` where it depends on trees or other features that the game places before it, as for about one in seven village chests.
 
 ```blood
 /// Finds a seed with a Pillager Outpost in the chunk at the origin.
@@ -287,9 +293,10 @@ Some files in `tables` are generated. These commands write them again:
 | --- | --- | --- |
 | `loot_sources.blood` | The JSON files in `loot/loot_tables` | `blood run loot_tables.main -- loot/loot_tables tables/loot_sources.blood` |
 | `btree*.blood` | A dump of the game's biome tree from [this mixin](docs/MultiNoiseBiomeSourceMixin.java) | `blood run biome_tree.main -- dump.txt 262 26.2 tables/btree262.blood` |
+| `structure_layouts.blood` | `data/minecraft/structure` (`structures` before 1.21) and `data/minecraft/worldgen` from the game's server file, in one directory per version, such as `layouts/26_4` | `blood run structure_layouts.main -- layouts tables/structure_layouts.blood` |
 | `xoroshiro_jumps.blood` | None | `blood run xoroshiro_jumps.main -- tables/xoroshiro_jumps.blood` |
 
-The results are the same as those of the C version. After a change to the calculations, check that they still are, and measure the difference in speed:
+The results are the same as those of the C version, except where that differs from the game: the loot of desert pyramids and igloos in 1.19.2, and some enchantments and compasses in loot. The comparison knows these differences. What the C version lacks was compared with the game itself. After a change to the calculations, check that the results are still the same, and measure the difference in speed:
 
 ```
 $ tools/harness/compare.sh

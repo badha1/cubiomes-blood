@@ -19,7 +19,7 @@ fn show(mut o: std.bytes.Bytes, w: str, m: u64, k: u64, i: i32, pieces: [cubiome
                 mix_str(mut t, p.chests[c].table)
                 mix_i32(mut t, p.chests[c].pos.x)
                 mix_i32(mut t, p.chests[c].pos.z)
-                mix(mut t, p.chests[c].seed)
+                mix(mut t, p.chests[c].seed ?? 0)
                 total = add_wrapping(total, t)
             }
             mix(mut h, total)
@@ -72,6 +72,8 @@ fn pieces_kind(mut o: std.bytes.Bytes, m: u64, k: u64) {
         if !has_config(k, v) { return }
         kind = KINDS[k]
     }
+    // The C version doesn't know their pieces.
+    if kind == .AncientCity || kind == .TrialChambers { return }
     let is_simulated = kind == .Fortress || kind == .Mineshaft || kind == .EndCity || kind == .Stronghold
     for b in 0..(if is_simulated || kind == .Bastion { 1u64 } else { PIECE_BIOMES.len() }) { for i in 0..40i32 {
         let seed = i.to_u64() * GOLDEN_SEED * (i % 3).to_u64() + i.to_u64()

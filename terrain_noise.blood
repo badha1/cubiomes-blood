@@ -132,15 +132,21 @@ priv fn slide_zero(y: i32, top_from: f64, top_to: f64, top: f64, bottom_from: f6
 /// The final density of a column of the Overworld from 1.18 on, see `CaveNoise.sample_final_density`.
 @overflow(wrap)
 priv fn shaped_density(blended: BlendedNoise, caves: CaveNoise, column: TerrainColumn, x: i32, y: i32, z: i32) -> f64 {
+    let density = caved_density(blended, caves, column, x, y, z)
+    min_noodle(caves, x, y, z, squeeze(slide_overworld(density, y)))
+}
+
+/// The density of a column of the Overworld from 1.18 on with all caves but the noodles.
+@inline @overflow(wrap)
+priv fn caved_density(blended: BlendedNoise, caves: CaveNoise, column: TerrainColumn, x: i32, y: i32, z: i32) -> f64 {
     let sloped_cheese = gradient_density(column.factor, column.depth + depth_gradient(y) + column.offset)
     // The noise is above -1.5. The cheese caves are the same for all values above 2.35.
     if sloped_cheese < 3.9 { sloped_cheese += blended.sample(x, y, z) }
-    let density = if sloped_cheese < 1.5625 {
+    if sloped_cheese < 1.5625 {
         min_entrances(caves, x, y, z, 5.0, sloped_cheese)
     } else {
         min_underground(caves, x, y, z, sloped_cheese)
     }
-    min_noodle(caves, x, y, z, squeeze(slide_overworld(density, y)))
 }
 
 /// Compares the final density of a column of the Overworld from 1.18 on with 0, if that takes
@@ -338,7 +344,7 @@ pub fn TerrainNoise.sample_column(noise: TerrainNoise, mut column: [f64], cell_x
 /// Fills in the columns of an area in cells. The one at (x, z) in it has the index
 /// `x * area.height + z`.
 @overflow(wrap)
-priv fn TerrainNoise.prepare_columns(noise: TerrainNoise, mut columns: [TerrainColumn], area: Area) {
+fn TerrainNoise.prepare_columns(noise: TerrainNoise, mut columns: [TerrainColumn], area: Area) {
     let height = area.height.to_u64()
     if noise.generator.dimension == Dimension.Nether {
         for i in 0..columns.len() { columns[i] = TerrainColumn { x: area.x + (i / height).to_i32(), z: area.z + (i % height).to_i32() } }
@@ -411,6 +417,9 @@ priv fn TerrainNoise.corner_side(noise: TerrainNoise, column: TerrainColumn, lev
 
 /// The height of the air above the highest solid block at a block position, or `TerrainNoise.y_min` if
 /// there is none. `TerrainNoise.generate_region` is faster for more than a few positions.
+///
+/// Neither knows the water and lava of aquifers. From 1.18 on, `TerrainNoise.ground_height` gives the
+/// height that the game itself uses to place structures in the Overworld.
 @overflow(wrap)
 pub fn TerrainNoise.surface_height(noise: TerrainNoise, x: i32, z: i32) -> i32 {
     let width = noise.cell_width()

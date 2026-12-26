@@ -73,7 +73,7 @@ priv fn Piece.add_camp_chests(mut piece: Piece, loot: ChestSeeds, pos: Pos, lett
             'c' => "chests/abandoned_camp_common_chest"
             _ => "chests/abandoned_camp_secret_chest"
         }
-        piece.chests.push(Chest { pos, table, seed: r.next_long() })
+        piece.chests.push(Chest { pos, table, seed: .Some(r.next_long()) })
     }
 }
 

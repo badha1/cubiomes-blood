@@ -8,13 +8,17 @@ pub struct Chest {
     pub pos: Pos
     /// The name of the loot table without its namespace, such as "chests/igloo_chest".
     pub table: str
-    pub seed: u64
+    /// `None` if it cannot be told: trees and piles in the same chunk of a village or an ancient city
+    /// draw random numbers before, and how many depends on the blocks around them.
+    pub seed: Option<u64>
 }
 
 /// What a piece is. Pieces that are placed from a template are told apart by their name only.
 @derive(Copy, Eq)
 pub enum PieceKind {
     Template
+    /// A tree, a pile of hay or another of the game's features, in jigsaw structures.
+    Feature
     // End cities.
     BaseFloor, BaseRoof, BridgeEnd, BridgeGentleStairs, BridgePiece, BridgeSteepStairs, FatTowerBase, FatTowerMiddle, FatTowerTop
     SecondFloor1, SecondFloor2, SecondRoof, EndShip, ThirdFloor1, ThirdFloor2, ThirdRoof, TowerBase, TowerPiece, TowerTop
@@ -56,6 +60,8 @@ pub struct Piece {
     ///
     /// Mineshaft corridors: bit 0 is rails, bit 1 cobwebs with a spider spawner, and bit 2 is set
     /// once that spawner has been placed.
+    ///
+    /// Mansions: 1 if the template is mirrored along z before it is turned, 2 if along x.
     pub details: i32 = 0
     pub chests: Vec<Chest> = Vec.new()
 }
@@ -64,8 +70,8 @@ pub struct Piece {
 /// type and version.
 ///
 /// `biome` is the biome at the structure, which selects the variant. For outposts and bastions only
-/// the pieces that always have a chest are listed. Villages need a generator: see
-/// `Generator.village_pieces`.
+/// the pieces that always have a chest are listed. Villages, mansions and trail ruins need the height
+/// of the ground: see `TerrainNoise.structure_pieces`, and `Generator.village_pieces` before 1.14.
 pub fn structure_pieces(kind: StructureKind, version: Version, seed: u64, x: i32, z: i32, biome: i32) -> Option<Vec<Piece>> {
     let chunk_x = x >> 4
     let chunk_z = z >> 4
@@ -84,6 +90,10 @@ pub fn structure_pieces(kind: StructureKind, version: Version, seed: u64, x: i32
     if kind == StructureKind.EndCity {
         return .Some(end_city_pieces_with_chests(ChestSeeds { version, seed, salt: structure_salt(kind, version, biome)? }, chunk_x, chunk_z))
     }
+    if kind == StructureKind.AncientCity || kind == StructureKind.TrialChambers {
+        // These don't follow the ground.
+        return jigsaw_pieces(kind, ChestSeeds { version, seed, salt: structure_salt(kind, version, biome)? }, chunk_x, chunk_z, biome, { _, _ => 0 })
+    }
     let variant = StructureVariant.of(kind, version, seed, x, z, biome)?
     let loot = ChestSeeds { version, seed, salt: structure_salt(kind, version, variant.biome)? }
     match kind {
@@ -98,6 +108,22 @@ pub fn structure_pieces(kind: StructureKind, version: Version, seed: u64, x: i32
         .AbandonedCamp => abandoned_camp_pieces(loot, variant, chunk_x, chunk_z)
         _ => .None
     }
+}
+
+/// The pieces of a structure like those of `structure_pieces`, but also for the structures that
+/// follow the ground: villages and mansions from 1.18 on, and trail ruins.
+///
+/// The height of the ground is that of the terrain without caves and other carvers, as in the game.
+pub fn TerrainNoise.structure_pieces(noise: TerrainNoise, kind: StructureKind, x: i32, z: i32, biome: i32) -> Option<Vec<Piece>> {
+    let version = noise.generator.version
+    let seed = noise.generator.seed
+    if kind != StructureKind.Village && kind != StructureKind.TrailRuins && kind != StructureKind.Mansion { return structure_pieces(kind, version, seed, x, z, biome) }
+    let loot = ChestSeeds { version, seed, salt: structure_salt(kind, version, biome)? }
+    let aquifers = AquiferNoise.new(seed)
+    if kind == StructureKind.Mansion {
+        return mansion_pieces(loot, x >> 4, z >> 4, { block_x, block_z => noise.ground_height_with(aquifers, block_x, block_z) })
+    }
+    jigsaw_pieces(kind, loot, x >> 4, z >> 4, biome, { block_x, block_z => noise.ground_height_with(aquifers, block_x, block_z) })
 }
 
 // ── Boxes ──────────────────────────────────────────────────────────────────────
@@ -345,7 +371,7 @@ fn Piece.add_chests(mut piece: Piece, loot: ChestSeeds, chests: [(Pos, str)], dr
         let r = loot.random(pos)
         if draws.has_ground { let _ = r.next_int(3) }
         for _ in 0..before + (if draws.has_template { total } else { 0 }) { let _ = r.next_long() }
-        piece.chests.push(Chest { pos, table: chests[i].1.clone(), seed: r.next_long() })
+        piece.chests.push(Chest { pos, table: chests[i].1.clone(), seed: .Some(r.next_long()) })
     }
 }
 
@@ -359,7 +385,7 @@ fn turned_from(origin: Pos3, rotation: i32, x: i32, z: i32) -> Pos {
 /// The game's name for a piece that is not known by its template alone.
 pub fn PieceKind.name(kind: PieceKind) -> str {
     match kind {
-        .Template => ""
+        .Template | .Feature => ""
         .BaseFloor => "base_floor"
         .BaseRoof => "base_roof"
         .BridgeEnd => "bridge_end"
