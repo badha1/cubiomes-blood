@@ -118,6 +118,111 @@ priv fn StrongholdFinder.advance(mut finder: StrongholdFinder) {
     finder.index += 1
 }
 
+// ── Strongholds in an area ─────────────────────────────────────────────────────
+
+/// How far a staircase can be from the approximate position, along each axis.
+priv const STRONGHOLD_SHIFT_MAX: i32 = 128
+
+/// The least and the greatest distance of the strongholds of a ring from the origin, in blocks. It
+/// is that of the approximate positions.
+priv fn ring_distances(version: Version, ring: i32) -> (f64, f64) {
+    if version < Version.V1_9 { return (1.25 * 512.0, 2.25 * 512.0) }
+    let middle = (4.0 + 6.0 * ring.to_f64()) * 512.0
+    (middle - 1.25 * 512.0, middle + 1.25 * 512.0)
+}
+
+priv fn ring_count(version: Version) -> i32 { if version < Version.V1_9 { 1 } else { 8 } }
+
+/// The number of rings from the origin outwards that can have strongholds in an area.
+priv fn rings_reaching(version: Version, area: Area) -> i32 {
+    let (nearest, farthest) = distances_to(area.grown(STRONGHOLD_SHIFT_MAX + 16))
+    let count: i32 = 0
+    for ring in 0..ring_count(version) {
+        let (low, high) = ring_distances(version, ring)
+        if low <= farthest && high >= nearest { count = ring + 1 }
+    }
+    count
+}
+
+/// The least and the greatest distance of the positions of an area from the origin.
+priv fn distances_to(area: Area) -> (f64, f64) {
+    let x_min = area.x.to_f64()
+    let z_min = area.z.to_f64()
+    let x_max = x_min + area.width.to_f64()
+    let z_max = z_min + area.height.to_f64()
+    let near_x = std.num.max(std.num.max(x_min, -x_max), 0.0)
+    let near_z = std.num.max(std.num.max(z_min, -z_max), 0.0)
+    let far_x = std.num.max(x_max, -x_min)
+    let far_z = std.num.max(z_max, -z_min)
+    ((near_x * near_x + near_z * near_z).sqrt(), (far_x * far_x + far_z * far_z).sqrt())
+}
+
+priv fn Area.grown(area: Area, distance: i32) -> Area {
+    Area { x: area.x - distance, z: area.z - distance, width: area.width + 2 * distance, height: area.height + 2 * distance }
+}
+
+priv fn Area.has_pos(area: Area, pos: Pos) -> bool {
+    if pos.x < area.x || pos.x >= area.x + area.width { return false }
+    pos.z >= area.z && pos.z < area.z + area.height
+}
+
+/// Whether any world of a version can have so many strongholds with their staircase in an area.
+fn is_stronghold_area(version: Version, area: Area, count: u64) -> bool {
+    count <= stronghold_count(version).to_u64() && rings_reaching(version, area) > 0
+}
+
+/// Whether the worlds with these lower 48 bits of the seed can have so many strongholds in an area.
+/// It never rules out a world that has them.
+fn can_have_strongholds(version: Version, layout: u64, area: Area, count: u64) -> bool {
+    let grown = area.grown(STRONGHOLD_SHIFT_MAX)
+    let rings = rings_reaching(version, area)
+    let finder = StrongholdFinder.new(version, layout)
+    let found: u64 = 0
+    if version > Version.V1_19_2 {
+        while finder.index < stronghold_count(version) && finder.ring < rings {
+            if grown.has_pos(finder.approximate) { found += 1 }
+            if found == count { return true }
+            let _ = finder.next_approximate()
+        }
+        return false
+    }
+    // Only the angles of the first ring are known, because the biomes decide on the rest.
+    if rings > 1 { return true }
+    if grown.has_pos(finder.approximate) { found += 1 }
+    let (low, high) = ring_distances(version, 0)
+    for i in 1..3i32 {
+        let angle = finder.angle + 2.0 * std.f64.PI * i.to_f64() / 3.0
+        let distance = low
+        let is_near = false
+        // The steps are small enough for the margin to cover what is between them.
+        while distance <= high && !is_near {
+            is_near = area.grown(STRONGHOLD_SHIFT_MAX + 32).has_pos(stronghold_center(angle, distance / 16.0))
+            distance += 16.0
+        }
+        if is_near { found += 1 }
+    }
+    found >= count
+}
+
+/// Whether so many strongholds have their staircase in an area. The generator needs to be for the
+/// Overworld.
+fn Generator.has_strongholds(generator: Generator, area: Area, count: u64) -> bool {
+    let version = generator.version
+    let grown = area.grown(STRONGHOLD_SHIFT_MAX)
+    let rings = rings_reaching(version, area)
+    let finder = StrongholdFinder.new(version, generator.seed)
+    let found: u64 = 0
+    while finder.index < stronghold_count(version) && finder.ring < rings {
+        if version > Version.V1_19_2 && !grown.has_pos(finder.approximate) {
+            let _ = finder.next_approximate()
+            continue
+        }
+        if area.has_pos(finder.next(generator)) { found += 1 }
+        if found == count { return true }
+    }
+    false
+}
+
 // ── Spawn ──────────────────────────────────────────────────────────────────────
 
 /// The biomes in which the game looks for a spawn up to 1.17.

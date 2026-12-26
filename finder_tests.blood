@@ -88,10 +88,27 @@ test "the seed finder refuses what no seed can have" {
         (Version.V1_18, StructureKind.TrailRuins, 1u64, false)
         (Version.V1_20, StructureKind.TrailRuins, 1u64, true)
         (Version.V1_20, StructureKind.TrailRuins, 2u64, false)
+        // The first ring of strongholds is farther from the origin.
         (Version.V1_20, StructureKind.Stronghold, 1u64, false)
     ] {
         let query = SeedQuery { version, structures: [StructurePlace { kind, area, count }] }
         assert SeedFinder.new(query, 0).is_some() == is_possible
+    }
+}
+
+test "layouts with strongholds are never ruled out" {
+    for version in [Version.V1_8, Version.V26_4] {
+        let generator = Generator.new(version, GeneratorOptions {})
+        generator.set_seed(.Overworld, 1u64 << 48 | 77)
+        let finder = StrongholdFinder.new(version, generator.seed)
+        let pos = finder.next(generator)
+        let area = Area.around(pos.x, pos.z, 8)
+        assert can_have_strongholds(version, 77, area, 1)
+        let ruled_out: u64 = 0
+        for layout in 0..20u64 { if !can_have_strongholds(version, layout, area, 1) { ruled_out += 1 } }
+        assert ruled_out > 0
+        assert generator.has_strongholds(area, 1)
+        assert !generator.has_strongholds(Area { x: pos.x + 1, z: pos.z, width: 8, height: 8 }, 1)
     }
 }
 

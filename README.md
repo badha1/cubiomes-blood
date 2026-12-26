@@ -158,7 +158,7 @@ pub fn main() fails { std.sys.IoError } {
 
 `SeedFinder` searches for seeds with structures and biomes at places of your choice. It runs the cheapest checks first: the positions of the attempts, then the biomes, and the terrain last. It works through the seeds in batches, so a program can show progress or stop at any time. The more unusual the combination, the longer it takes, and `SeedFinder.new` returns `None` if the version lacks a structure or biome.
 
-By default it returns one seed for each combination of structure positions; `seeds_per_layout` allows more. From 1.18 on it checks every fourth cell of a biome area along each axis, so it can miss small patches of a biome. Set `spacing` to 1 to check every cell. It can't search for strongholds.
+By default it returns one seed for each combination of structure positions; `seeds_per_layout` allows more. From 1.18 on it checks every fourth cell of a biome area along each axis, so it can miss small patches of a biome. Set `spacing` to 1 to check every cell. Strongholds are found by their staircase, and take longer than other structures.
 
 ```blood
 /// Prints seeds with a village and an outpost near a Cherry Grove at the origin.

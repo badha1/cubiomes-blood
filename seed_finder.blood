@@ -9,7 +9,8 @@ namespace cubiomes
 @derive(Copy)
 pub struct StructurePlace {
     pub kind: StructureKind
-    /// The area in blocks. A structure counts if the position of its attempt is inside.
+    /// The area in blocks. A structure counts if the position of its attempt is inside, and a
+    /// stronghold if its staircase is.
     pub area: Area
     pub count: u64 = 1
 }
@@ -32,6 +33,8 @@ pub struct SeedQuery {
 pub struct SeedFinder {
     priv query: SeedQuery
     priv places: Vec<SearchedPlace>
+    /// The places of strongholds, which have no regions.
+    priv strongholds: Vec<StructurePlace>
     /// The layouts found by the last scan, and the first one whose seeds aren't tested yet.
     priv layouts: Vec<u64> = []
     priv layout_next: u64 = 0
@@ -65,15 +68,27 @@ priv const FEW_CELLS_MAX: u64 = 16
 
 /// Prepares a search. It goes through the layouts from `layout_start` on, so that another start gives
 /// other seeds. Returns `None` if no seed can match, for example because the version doesn't have a
-/// structure or a biome. Strongholds and End islands can't be searched for.
+/// structure or a biome. End islands can't be searched for.
+///
+/// Strongholds are much slower to find than other structures, since the game puts them near a biome
+/// that it searches for. Up to 1.19.2 those biomes also decide on the places of later strongholds.
 pub fn SeedFinder.new(move query: SeedQuery, layout_start: u64) -> Option<SeedFinder>
     requires query.version >= Version.B1_8 requires layout_start < SEED_48_END requires query.seeds_per_layout > 0 {
     let places: Vec<SearchedPlace> = []
-    for place in query.structures { places.push(searched_place(query.version, place)?) }
+    let strongholds: Vec<StructurePlace> = []
+    for place in query.structures {
+        if place.kind != StructureKind.Stronghold {
+            places.push(searched_place(query.version, place)?)
+            continue
+        }
+        assert place.count > 0
+        if !is_stronghold_area(query.version, place.area, place.count) { return .None }
+        strongholds.push(place)
+    }
     // The fewer regions there are, the sooner a layout without the attempts is ruled out.
     places.sort_by_key({ searched => searched.region_count() })
     for place in query.biomes { if !has_searched_biome(query.version, place) { return .None } }
-    .Some(SeedFinder { query, places, scan_next: layout_start })
+    .Some(SeedFinder { query, places, strongholds, scan_next: layout_start })
 }
 
 /// Tests the next seeds and returns those that match, often none. That usually takes less than a few
@@ -92,7 +107,7 @@ pub fn SeedFinder.next_batch(mut finder: SeedFinder) -> Vec<u64> needs { std.tas
 
     let found: Vec<u64> = []
     let layout_count: u64 = 0
-    let results = test_blocks(finder.query, finder.places, first_seeds)
+    let results = test_blocks(finder.query, finder.places, finder.strongholds, first_seeds)
     for i in 0..results.len() {
         if i % (UPPER_COUNT / UPPERS_PER_BLOCK) == 0 { layout_count = 0 }
         for seed in results[i] {
@@ -114,7 +129,7 @@ pub fn SeedFinder.is_finished(finder: SeedFinder) -> bool {
 priv fn searched_place(version: Version, place: StructurePlace) -> Option<SearchedPlace>
     requires place.area.width > 0 requires place.area.height > 0 requires place.count > 0 {
     match place.kind {
-        .Feature | .Stronghold | .EndIsland => { return .None }
+        .Feature | .EndIsland => { return .None }
         _ => {}
     }
     let config = StructureConfig.of(place.kind, version)?
@@ -185,26 +200,27 @@ priv fn SeedFinder.scan_layouts(mut finder: SeedFinder) needs { std.tasks.Tasks 
     }
     finder.layouts = []
     finder.layout_next = 0
-    for layouts in scan_blocks(finder.query.version, finder.places, blocks, block_len) {
+    for layouts in scan_blocks(finder.query.version, finder.places, finder.strongholds, blocks, block_len) {
         for layout in layouts { if layout < end { finder.layouts.push(layout) } }
     }
     finder.scan_next = end
     if finder.layouts.is_empty() { finder.scan_len = std.num.min(finder.scan_len * 4, SCAN_LEN_MAX) }
 }
 
-priv fn scan_blocks(version: Version, places: [SearchedPlace], blocks: Vec<u64>, block_len: u64) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+priv fn scan_blocks(version: Version, places: [SearchedPlace], strongholds: [StructurePlace], blocks: Vec<u64>, block_len: u64) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
     std.tasks.par_map_dynamic(blocks, 1) { first =>
         let found: Vec<u64> = []
-        for layout in first..first + block_len { if has_layout(version, places, layout) { found.push(layout) } }
+        for layout in first..first + block_len { if has_layout(version, places, strongholds, layout) { found.push(layout) } }
         found
     }
 }
 
-priv fn has_layout(version: Version, places: [SearchedPlace], layout: u64) -> bool {
+priv fn has_layout(version: Version, places: [SearchedPlace], strongholds: [StructurePlace], layout: u64) -> bool {
     for searched in places {
         if searched.needs_whole_seed(version) { continue }
         if !searched.has_enough_attempts(version, layout) { return false }
     }
+    for place in strongholds { if !can_have_strongholds(version, layout, place.area, place.count) { return false } }
     true
 }
 
@@ -215,6 +231,7 @@ priv struct SeedTester {
     places: Vec<SearchedPlace>
     /// The attempts of each place.
     attempts: Vec<Vec<Pos>>
+    strongholds: Vec<StructurePlace>
     overworld: TerrainNoise
     nether: Generator
     end: Generator
@@ -227,10 +244,10 @@ priv struct SeedTester {
     areas: Vec<(Area, BiomeFilter)>
 }
 
-priv fn test_blocks(query: SeedQuery, places: [SearchedPlace], first_seeds: Vec<u64>) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+priv fn test_blocks(query: SeedQuery, places: [SearchedPlace], strongholds: [StructurePlace], first_seeds: Vec<u64>) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
     std.tasks.par_map_dynamic(first_seeds, 1) { first =>
         let found: Vec<u64> = []
-        let tester = SeedTester.new(query, places, first & (SEED_48_END - 1))
+        let tester = SeedTester.new(query, places, strongholds, first & (SEED_48_END - 1))
         for i in 0..UPPERS_PER_BLOCK {
             let seed = first + (i << 48)
             if !tester.accepts(seed) { continue }
@@ -241,11 +258,11 @@ priv fn test_blocks(query: SeedQuery, places: [SearchedPlace], first_seeds: Vec<
     }
 }
 
-priv fn SeedTester.new(query: SeedQuery, places: [SearchedPlace], layout: u64) -> SeedTester {
+priv fn SeedTester.new(query: SeedQuery, places: [SearchedPlace], strongholds: [StructurePlace], layout: u64) -> SeedTester {
     let version = query.version
     let options = GeneratorOptions { large_biomes: query.large_biomes }
     let tester = SeedTester {
-        places: places.to_vec(), attempts: []
+        places: places.to_vec(), attempts: [], strongholds: strongholds.to_vec()
         overworld: TerrainNoise.new(version, options), nether: Generator.new(version, options), end: Generator.new(version, options)
         climate: ClimateFilter.empty(), climate_large: ClimateFilter.empty(), areas: []
     }
@@ -318,7 +335,7 @@ priv fn SeedTester.accepts(mut tester: SeedTester, seed: u64) -> bool {
             if !tester.has_viable_structures(tester.overworld.generator) { return false }
         }
     }
-    tester.has_biomes() && tester.has_terrain(seed)
+    tester.has_biomes() && tester.has_terrain(seed) && tester.has_strongholds()
 }
 
 priv fn SeedTester.has_dimension(tester: SeedTester, dimension: Dimension) -> bool {
@@ -350,6 +367,11 @@ priv fn SeedTester.has_biomes(tester: SeedTester) -> bool {
         let range = Range { scale: 4, x: area.x, z: area.z, size_x: area.width, size_z: area.height }
         if !tester.overworld.generator.has_biomes(range, filter) { return false }
     }
+    true
+}
+
+priv fn SeedTester.has_strongholds(tester: SeedTester) -> bool {
+    for place in tester.strongholds { if !tester.overworld.generator.has_strongholds(place.area, place.count) { return false } }
     true
 }
 
