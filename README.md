@@ -54,7 +54,13 @@ $ blood run examples.biome_at.main
 Seed 262 has Mushroom Fields at block position (0, 0).
 ```
 
-To use the library in a package of your own, add it with `blood pkg add github:karlaugustnybo/cubiomes-blood@v0.1.0`.
+To use the library in a package of your own, add it like this:
+
+```shell
+$ blood pkg add github:karlaugustnybo/cubiomes-blood@v0.1.0 --name cubiomes --caps Fs --caps Scheduler
+```
+
+The library needs these capabilities for the functions that run on all cores, and to save the progress of a seed search.
 
 ### Biome Generator
 
