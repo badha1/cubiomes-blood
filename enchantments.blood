@@ -127,15 +127,16 @@ pub fn Enchantment.is_treasure(enchantment: Enchantment) -> bool {
     }
 }
 
-/// Whether an item can't have both enchantments. An enchantment excludes itself. Since 1.21, all the
-/// enchantments that raise damage against some or all targets exclude each other.
+/// Whether an item can't have both enchantments. An enchantment excludes itself. Since 1.20.5, all the
+/// enchantments that raise damage against some or all targets exclude each other, and since 1.21, silk
+/// touch excludes only fortune.
 pub fn Enchantment.excludes(first: Enchantment, second: Enchantment, version: Version) -> bool {
     if first == second { return true }
-    if version >= Version.V1_21_1 && first.raises_damage() && second.raises_damage() { return true }
-    first.excludes_ordered(second) || second.excludes_ordered(first)
+    if version >= Version.V1_20 && first.raises_damage() && second.raises_damage() { return true }
+    first.excludes_ordered(second, version) || second.excludes_ordered(first, version)
 }
 
-priv fn Enchantment.excludes_ordered(first: Enchantment, second: Enchantment) -> bool {
+priv fn Enchantment.excludes_ordered(first: Enchantment, second: Enchantment, version: Version) -> bool {
     match first {
         .Protection | .FireProtection | .BlastProtection | .ProjectileProtection => match second {
             .Protection | .FireProtection | .BlastProtection | .ProjectileProtection => true
@@ -146,7 +147,8 @@ priv fn Enchantment.excludes_ordered(first: Enchantment, second: Enchantment) ->
             _ => false
         }
         .SilkTouch => match second {
-            .Fortune | .LuckOfTheSea | .Looting => true
+            .Fortune => true
+            .LuckOfTheSea | .Looting => version < Version.V1_21_1
             _ => false
         }
         .Riptide => match second {
@@ -230,7 +232,7 @@ fn enchantability(item: str) -> i32 {
     let name = without_namespace(item)
     let is_armor = ItemClass.of(name).is_armor()
     if name.starts_with("leather_") && is_armor { return 15 }
-    let is_equipment = is_armor || ItemClass.of(name).is_tool() || ItemClass.of(name) == ItemClass.Sword
+    let is_equipment = is_armor || ItemClass.of(name).is_tool() || ItemClass.of(name).is_blade()
     if !is_equipment { return 1 }
     if name.starts_with("iron_") { return if is_armor { 9 } else { 14 } }
     if name.starts_with("golden_") { return if is_armor { 25 } else { 22 } }

@@ -7,8 +7,6 @@ pub struct LootSource {
     pub name: str
     /// The first version that uses the table.
     pub since: Version
-    /// The version whose rules the enchantments follow.
-    pub rules: Version
     pub json: str
 }
 
@@ -37,8 +35,8 @@ priv struct LootParser {
 /// The tables that it refers to must be among the sources as well. `None` if the version has no such table.
 pub fn LootTable.parse(name: str, version: Version, sources: [LootSource]) -> Option<LootTable>
 fails { std.json.Bad, UnsupportedLoot } {
-    let .Some(index) = find_source(name, version, sources) else { return .None }
-    let parser = LootParser { version: sources[index].rules }
+    if find_source(name, version, sources) is .None { return .None }
+    let parser = LootParser { version }
     let _ = parser.parse_table(name, version, sources, 0)?
     .Some(LootTable { version: parser.version, item_names: parser.item_names, tables: parser.tables })
 }
@@ -251,7 +249,11 @@ fails { std.json.Bad, UnsupportedLoot } {
         }
         let name = without_namespace(kind.as_str()?)
         match name {
-            "set_count" => functions.push(.SetCount(IntRange.parse(function.field("count")?)?))
+            "set_count" => {
+                functions.push(.SetCount(IntRange.parse(function.field("count")?)?))
+                // Up to 1.20.4 the count couldn't be higher than that of a full stack.
+                if parser.version < Version.V1_20 && !is_stackable(item) { functions.push(.LimitCount(1)) }
+            }
             "set_stew_effect" => functions.push(parse_stew_effects(function)?)
             "set_potion" => {
                 let id = function.field("id")?.as_str()?
@@ -262,13 +264,31 @@ fails { std.json.Bad, UnsupportedLoot } {
             "set_enchantments" => functions.push(parse_set_enchantments(function)?)
             "enchant_randomly" => functions.push(parser.parse_enchant_randomly(function, item)?)
             "enchant_with_levels" => functions.push(parser.parse_enchant_with_levels(function, item)?)
-            "set_damage" => if is_random(function.field("damage")?)? { functions.push(.SkipRandom) }
+            // The game leaves out items that can't be damaged, such as a compass.
+            "set_damage" => if is_damageable(item) && is_random(function.field("damage")?)? { functions.push(.SkipRandom) }
             "set_ominous_bottle_amplifier" => if is_random(function.field("amplifier")?)? { functions.push(.SkipRandom) }
             "set_instrument" => functions.push(.SkipRandom)
             // These change properties that `ItemStack` doesn't have, and take no random numbers.
             "exploration_map" | "set_name" | "filtered" => {}
             _ => fail UnsupportedLoot { reason: "function $name" }
         }
+    }
+}
+
+/// Whether an item of the loot tables that comes in random counts can be stacked.
+priv fn is_stackable(item: str) -> bool {
+    match without_namespace(item) {
+        "potion" | "suspicious_stew" | "water_bucket" => false
+        _ => true
+    }
+}
+
+/// Whether an item of the loot tables wears out.
+priv fn is_damageable(item: str) -> bool {
+    match ItemClass.of(item) {
+        .Other => without_namespace(item) == "shield"
+        .Book => false
+        _ => true
     }
 }
 

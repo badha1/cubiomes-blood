@@ -43,6 +43,28 @@ test "stronghold chests of 26.3 hold what they do in the game" {
     }
 }
 
+test "loot follows the rules of its version" {
+    for (version, name, index, expected) in [
+        (Version.V1_18, "chests/village/village_weaponsmith", 3u64, "apple x2, bread x2, iron_helmet x1, iron_ingot x2, iron_leggings x2, saddle x1")
+        (Version.V1_19_2, "chests/ancient_city", 6u64, "book x3, book+mending 1 x1, coal x9, compass x2, diamond_horse_armor x1, echo_shard x2, sculk x14, soul_torch x2")
+        (Version.V1_19_2, "chests/desert_pyramid", 17u64, "bone x21, book+efficiency 4 x1, golden_horse_armor x1, rotten_flesh x1, sand x3")
+        (Version.V1_19, "chests/desert_pyramid", 17u64, "bone x21, book+efficiency 4 x1, golden_horse_armor x1, rotten_flesh x1, sand x3")
+        (Version.V1_20, "chests/stronghold_library", 6u64, "book x5, book+protection 4+smite 4 x1, eye_armor_trim_smithing_template x1, paper x3")
+        (Version.V1_21_1, "chests/trial_chambers/corridor", 43u64, "ender_pearl x1, iron_axe+silk_touch 1 x1, stone_axe x1")
+        (Version.V1_21_6, "chests/woodland_mansion", 34u64, "book+smite 2 x1, bucket x1, gunpowder x6, iron_ingot x1, redstone x2, resin_clump x3, rotten_flesh x10")
+        (Version.V26_4, "chests/ancient_city", 3u64, "amethyst_shard x1, book x15, book+swift_sneak 1 x1, book+swift_sneak 2 x1, candle x1, echo_shard x3, lead x1, potion x1, sculk_sensor x3")
+        (Version.V26_4, "chests/stronghold_library", 6u64, "book x5, book+depth_strider 3+sharpness 4 x1, eye_armor_trim_smithing_template x1, paper x3")
+        (Version.V26_4, "chests/ancient_city", 4u64, "amethyst_shard x11, book x3, coal x9, experience_bottle x3, glow_berries x4, iron_leggings+protection 3+unbreaking 3 x1, leather x3, soul_torch x7")
+    ] {
+        let .Some(table) = LootTable.builtin(name, version) else { assert false; continue }
+        assert loot_text(table, loot_seed(index)) == expected
+    }
+}
+
+/// The seeds for which the game printed its loot.
+@overflow(wrap)
+fn loot_seed(index: u64) -> u64 { index * 0x9E3779B97F4A7C15 + 12345 }
+
 test "every built-in loot table can be read and generates loot" {
     for source in LOOT_SOURCES {
         for version in [source.since, Version.NEWEST] {
@@ -62,7 +84,7 @@ test "every built-in loot table can be read and generates loot" {
 
 /// Why a loot table can't be read, or `None` if it can.
 fn loot_refusal(json: str) -> Option<str> {
-    let source = LootSource { name: "test", since: Version.V1_13, rules: Version.V1_13, json: json.clone() }
+    let source = LootSource { name: "test", since: Version.V1_13, json: json.clone() }
     let table = LootTable.parse("test", Version.V1_13, [source]) catch {
         std.json.Bad { .. } => { return .Some("not the expected JSON") }
         UnsupportedLoot { reason } => { return .Some(reason) }
@@ -90,14 +112,17 @@ test "the blacksmith of 1.8.9 has a sword, a chestplate and iron" {
     assert blacksmith_chest(Version.V1_8, seed, no_pieces).is_none()
 }
 
-test "an outpost of 1.21.9 has a book with Fortune" {
+test "the book in an outpost depends on the enchantments of the version" {
     let pieces = structure_pieces(StructureKind.Outpost, Version.V1_21_9, (-7594343816690189614i64).to_u64(), 1344, -9872, Biome.NONE) ?? []
     assert pieces.len() == 1
     assert pieces[0].chests.len() == 1
     let chest = pieces[0].chests[0]
     assert chest.table == "chests/pillager_outpost"
-    let .Some(table) = LootTable.builtin(chest.table, Version.V1_21_9) else { assert false; return }
-    assert std.text.contains(loot_text(table, chest.seed), "book+fortune 1 x1")
+    // 1.21.11 added an enchantment, so that the same draw picks another one.
+    for (version, book) in [(Version.V1_21_9, "book+blast_protection 4 x1"), (Version.V1_21_11, "book+fortune 1 x1")] {
+        let .Some(table) = LootTable.builtin(chest.table, version) else { assert false; continue }
+        assert std.text.contains(loot_text(table, chest.seed), book)
+    }
 }
 
 /// Checks which pieces have which chests, in order.

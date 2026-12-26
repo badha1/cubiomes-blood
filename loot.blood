@@ -62,6 +62,7 @@ enum LootFunction {
     Enchant(Vec<EnchantmentLevel>)
     EnchantRandomly(Vec<Enchantment>)
     EnchantWithLevels(LevelledEnchanting)
+    LimitCount(i32)
     /// A property that `ItemStack` doesn't have, such as damage, but whose choice takes a random number.
     SkipRandom
 }
@@ -171,6 +172,7 @@ priv fn LootEntry.make_stack(entry: LootEntry, item: u64, mut r: RandomSource) -
     for function in entry.functions {
         match function {
             .SetCount(count) => stack.count = count.choose(mut r)
+            .LimitCount(count_max) => if stack.count > count_max { stack.count = count_max }
             .SetEffect(effect) => stack.effect = .Some(effect)
             .ChooseEffect(effects) => {
                 let (effect, duration) = effects[r.next_int(effects.len().to_i32()).to_u64()]
