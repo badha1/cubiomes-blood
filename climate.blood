@@ -13,9 +13,9 @@ pub enum Climate { Temperature, Humidity, Continentalness, Erosion, Shift, Weird
 /// How to seed the noise of one climate parameter. `lo` and `hi` are the halves of the MD5 hash of
 /// its name, such as "minecraft:temperature" or "minecraft:temperature_large".
 @derive(Copy)
-priv struct ClimateSeed { lo: u64, hi: u64, octave_min: i32 }
+struct ClimateSeed { lo: u64, hi: u64, octave_min: i32 }
 
-priv fn climate_seed(climate: Climate, large: bool) -> ClimateSeed {
+fn climate_seed(climate: Climate, large: bool) -> ClimateSeed {
     match climate {
         .Shift => ClimateSeed { lo: 0x080518cf6af25384, hi: 0x3f3dfb40a54febd5, octave_min: -3 }
         .Weirdness => ClimateSeed { lo: 0xefc8ef4d36102b34, hi: 0x1beeeb324a0f24ea, octave_min: -7 }
@@ -42,30 +42,32 @@ priv fn climate_seed(climate: Climate, large: bool) -> ClimateSeed {
     }
 }
 
-priv const AMPLITUDES_SHIFT: [f64; 4] = [1.0, 1.0, 1.0, 0.0]
-priv const AMPLITUDES_TEMPERATURE: [f64; 6] = [1.5, 0.0, 1.0, 0.0, 0.0, 0.0]
-priv const AMPLITUDES_HUMIDITY: [f64; 6] = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
-priv const AMPLITUDES_CONTINENTALNESS: [f64; 9] = [1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]
-priv const AMPLITUDES_EROSION: [f64; 5] = [1.0, 1.0, 0.0, 1.0, 1.0]
-priv const AMPLITUDES_WEIRDNESS: [f64; 6] = [1.0, 2.0, 1.0, 0.0, 0.0, 0.0]
+/// The amplitudes of the octaves of a climate parameter. Only the first `len` count.
+@derive(Copy)
+struct ClimateAmplitudes { values: [f64; 9], len: u64 }
+
+fn climate_amplitudes(climate: Climate) -> ClimateAmplitudes {
+    match climate {
+        .Shift => ClimateAmplitudes { values: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], len: 4 }
+        .Temperature => ClimateAmplitudes { values: [1.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], len: 6 }
+        .Humidity => ClimateAmplitudes { values: [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], len: 6 }
+        .Continentalness => ClimateAmplitudes { values: [1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0], len: 9 }
+        .Erosion => ClimateAmplitudes { values: [1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], len: 5 }
+        .Weirdness => ClimateAmplitudes { values: [1.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], len: 6 }
+    }
+}
 
 /// Seeds the noise of one parameter. `positional` holds the first two numbers of the world seed's
 /// generator.
 priv fn climate_init(mut noise: DoublePerlinNoise, positional: Xoroshiro, large: bool, climate: Climate, octaves_max: Option<u64>) {
     let seed = climate_seed(climate, large)
     let xr = Xoroshiro { lo: positional.lo ^ seed.lo, hi: positional.hi ^ seed.hi }
-    let _ = match climate {
-        .Shift => noise.init_xoroshiro(mut xr, AMPLITUDES_SHIFT, seed.octave_min, octaves_max)
-        .Temperature => noise.init_xoroshiro(mut xr, AMPLITUDES_TEMPERATURE, seed.octave_min, octaves_max)
-        .Humidity => noise.init_xoroshiro(mut xr, AMPLITUDES_HUMIDITY, seed.octave_min, octaves_max)
-        .Continentalness => noise.init_xoroshiro(mut xr, AMPLITUDES_CONTINENTALNESS, seed.octave_min, octaves_max)
-        .Erosion => noise.init_xoroshiro(mut xr, AMPLITUDES_EROSION, seed.octave_min, octaves_max)
-        .Weirdness => noise.init_xoroshiro(mut xr, AMPLITUDES_WEIRDNESS, seed.octave_min, octaves_max)
-    }
+    let amplitudes = climate_amplitudes(climate)
+    let _ = noise.init_xoroshiro(mut xr, amplitudes.values[0..amplitudes.len], seed.octave_min, octaves_max)
 }
 
 /// The generator that a named noise of a world derives its own seed from.
-priv fn positional_random(world_seed: u64) -> Xoroshiro {
+fn positional_random(world_seed: u64) -> Xoroshiro {
     let xr = Xoroshiro.new(world_seed)
     let lo = xr.next_long()
     Xoroshiro { lo: lo, hi: xr.next_long() }

@@ -153,7 +153,7 @@ priv fn new_noise_grid(noise: DoublePerlinNoise, x: i32, step: i32, len: u64) ->
     }
     for i in 0..noise.octaves_b.octaves.len() {
         let octave = plane_gradients(noise.octaves_b.octaves[i], .Xz)
-        grid.octaves.push(new_grid_octave(noise.octaves_b.octaves[i], octave, 337.0 / 331.0, columns))
+        grid.octaves.push(new_grid_octave(noise.octaves_b.octaves[i], octave, DOUBLE_FREQUENCY, columns))
     }
     grid
 }

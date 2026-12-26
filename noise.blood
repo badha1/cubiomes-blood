@@ -28,6 +28,13 @@ pub struct DoublePerlinNoise {
     pub octaves_b: OctaveNoise = OctaveNoise {}
 }
 
+/// The factor between the frequencies of the two stacks of a `DoublePerlinNoise`.
+const DOUBLE_FREQUENCY: f64 = 337.0 / 331.0
+/// The largest absolute value of Perlin noise with an amplitude of one, rounded up.
+const PERLIN_VALUE_MAX: f64 = 1.0364
+/// The steepest slope of Perlin noise in any direction, with an amplitude and a lacunarity of one.
+const PERLIN_SLOPE_MAX: f64 = 3.75
+
 /// The y offset that Minecraft 1.17 added before rounding a smeared sample.
 pub const PERLIN_Y_SHIFT_1_17: f64 = 0.00000010000000116860974
 
@@ -179,39 +186,56 @@ priv const OCTAVE_HASHES: [[u64; 2]; 17] = [
     [0xd50708086cef4d7c, 0x6e1651ecc7f43309],
 ]
 
+/// The octaves of a noise of Minecraft 1.18 and later, before they are seeded.
+///
+/// Each octave has a generator of its own, so they can be seeded in any order.
+@derive(Copy)
+struct OctaveSeeds { lo: u64, hi: u64, octave_min: i32 }
+
+fn OctaveSeeds.new(mut xr: Xoroshiro, octave_min: i32) -> OctaveSeeds requires octave_min <= 0 && octave_min >= -16 {
+    let lo = xr.next_long()
+    OctaveSeeds { lo, hi: xr.next_long(), octave_min }
+}
+
+/// Seeds the octave at `index` of the amplitudes into `noise`.
+fn OctaveSeeds.init(seeds: OctaveSeeds, mut noise: PerlinNoise, amplitudes: [f64], index: u64) requires index < amplitudes.len {
+    let hash = OCTAVE_HASHES[(16 + seeds.octave_min).to_u64() + index]
+    let xr = Xoroshiro { lo: seeds.lo ^ hash[0], hi: seeds.hi ^ hash[1] }
+    noise.init_xoroshiro(mut xr)
+    noise.amplitude = octave_amplitude(amplitudes, index)
+    noise.lacunarity = octave_lacunarity(seeds.octave_min, index)
+}
+
+/// The amplitude of an octave after the persistence, which halves from octave to octave.
+fn octave_amplitude(amplitudes: [f64], index: u64) -> f64 requires amplitudes.len <= 16 requires index < amplitudes.len {
+    let len = amplitudes.len
+    amplitudes[index] * ((1u64 << (len - 1 - index)).to_f64() / ((1u64 << len) - 1).to_f64())
+}
+
+fn octave_lacunarity(octave_min: i32, index: u64) -> f64 { (1u64 << index).to_f64() / (1u64 << (-octave_min).to_u64()).to_f64() }
+
 /// Initializes the octave noise of Minecraft 1.18 and later. Octaves with a zero amplitude are left
 /// out, and at most `count_max` octaves are kept. Returns the number of octaves.
 pub fn OctaveNoise.init_xoroshiro(mut noise: OctaveNoise, mut xr: Xoroshiro, amplitudes: [f64], octave_min: i32, count_max: u64) -> u64 {
     assert octave_min <= 0 && octave_min >= -16
     let len = amplitudes.len()
     assert len >= 1 && len <= 16
-    let lacunarity = 1.0 / (1u64 << (-octave_min).to_u64()).to_f64()
-    let persistence = (1u64 << (len - 1)).to_f64() / ((1u64 << len) - 1).to_f64()
-    let lo = xr.next_long()
-    let hi = xr.next_long()
-    let nonzero: u64 = 0
-    for amplitude in amplitudes {
-        if amplitude != 0.0 { nonzero += 1 }
-    }
-    let count = if nonzero < count_max { nonzero } else { count_max }
+    let seeds = OctaveSeeds.new(mut xr, octave_min)
+    let count = std.num.min(nonzero_count(amplitudes), count_max)
     noise.resize(count)
-    let hash_offset = (16 + octave_min).to_u64()
     let n: u64 = 0
     for i in 0..len {
         if n == count { break }
-        if amplitudes[i] != 0.0 {
-            let octave_random = Xoroshiro {
-                lo: lo ^ OCTAVE_HASHES[hash_offset + i][0]
-                hi: hi ^ OCTAVE_HASHES[hash_offset + i][1]
-            }
-            noise.octaves[n].init_xoroshiro(mut octave_random)
-            noise.octaves[n].amplitude = amplitudes[i] * persistence
-            noise.octaves[n].lacunarity = lacunarity
-            n += 1
-        }
-        lacunarity *= 2.0
-        persistence *= 0.5
+        if amplitudes[i] == 0.0 { continue }
+        seeds.init(mut noise.octaves[n], amplitudes, i)
+        n += 1
     }
+    count
+}
+
+fn nonzero_count(amplitudes: [f64]) -> u64 {
+    let count: u64 = 0
+    for amplitude in amplitudes { if amplitude != 0.0 { count += 1 } }
     count
 }
 
@@ -234,7 +258,12 @@ pub fn DoublePerlinNoise.init_xoroshiro(mut noise: DoublePerlinNoise, mut xr: Xo
     let count_a = noise.octaves_a.init_xoroshiro(mut xr, amplitudes, octave_min, limit_a)
     let count_b = noise.octaves_b.init_xoroshiro(mut xr, amplitudes, octave_min, limit_b)
 
-    // The amplitude depends on the span between the first and last nonzero octaves.
+    noise.amplitude = double_amplitude(amplitudes)
+    count_a + count_b
+}
+
+/// The factor of both stacks. It depends on the span between the first and last nonzero octaves.
+fn double_amplitude(amplitudes: [f64]) -> f64 {
     let first = amplitudes.len()
     let last: u64 = 0
     for i in 0..amplitudes.len() {
@@ -245,8 +274,7 @@ pub fn DoublePerlinNoise.init_xoroshiro(mut noise: DoublePerlinNoise, mut xr: Xo
     }
     assert first < amplitudes.len()
     let span = last - first + 1
-    noise.amplitude = (5 * span).to_f64() / (3 * (span + 1)).to_f64()
-    count_a + count_b
+    (5 * span).to_f64() / (3 * (span + 1)).to_f64()
 }
 
 // ── Sampling ───────────────────────────────────────────────────────────────────
@@ -472,7 +500,7 @@ pub fn OctaveNoise.sample_beta_terrain(noise: OctaveNoise, x: f64, z: f64, half_
 }
 
 pub fn DoublePerlinNoise.sample(noise: DoublePerlinNoise, x: f64, y: f64, z: f64) -> f64 {
-    let f = 337.0 / 331.0
+    let f = DOUBLE_FREQUENCY
     let v = noise.octaves_a.sample(x, y, z)
     v += noise.octaves_b.sample(x * f, y * f, z * f)
     v * noise.amplitude

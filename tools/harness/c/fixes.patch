@@ -1,6 +1,7 @@
 Fixes for errors in the C library that the Blood port doesn't have: reads and writes outside of
-arrays, a depth that overflows, a null check of the wrong pointer, state that isn't restored, and two
-damaged nodes of the 26.2 biome tree. Without them the results of C depend on what is in memory.
+arrays, a depth that overflows, a null check of the wrong pointer, state that isn't restored, two
+damaged nodes of the 26.2 biome tree, and climate limits that leave out parts of two cave biomes.
+Without them the results of C are wrong or depend on what is in memory.
 
 diff --git a/features/stronghold.c b/features/stronghold.c
 index b3e5f62..4bcc295 100644
@@ -16,7 +17,7 @@ index b3e5f62..4bcc295 100644
              int maxY = p->bb1.y;
              for (int i = 0; i < count; i++) {
 diff --git a/finders.c b/finders.c
-index a5c0fbf..8a359de 100644
+index a5c0fbf..34acdc2 100644
 --- a/finders.c
 +++ b/finders.c
 @@ -2108,8 +2108,6 @@ L_feature:
@@ -104,6 +105,26 @@ index a5c0fbf..8a359de 100644
                          }
                      }
                      continue;
+@@ -6320,7 +6326,8 @@ static const int g_biome_para_range_215_diff[][13] = {
+ {-1,0,0,0,0,0,0,0,0,0,0,0,0}};
+ 
+ static const int g_biome_para_range_262_diff[][13] = {
+-{sulfur_caves            ,  IMIN, IMAX,  IMIN, IMAX,  IMIN, IMAX,  IMIN, IMAX,  2000, 9000,  IMIN,-9500},
++// PATCH: the biome reaches up to 5000 beyond its own climates.
++{sulfur_caves            ,  IMIN, IMAX,  IMIN, IMAX, -7500, 7500, -1100, IMAX,  IMIN, IMAX,  IMIN,-3500},
+ {-1,0,0,0,0,0,0,0,0,0,0,0,0}};
+ 
+ static const int g_biome_para_range_263_diff[][13] = {
+@@ -6328,7 +6335,8 @@ static const int g_biome_para_range_263_diff[][13] = {
+ {-1,0,0,0,0,0,0,0,0,0,0,0,0}};
+ 
+ static const int g_biome_para_range_264_diff[][13] = {
+-{ice_caves               ,  IMIN, IMAX,  IMIN, IMAX,  IMIN, IMAX,  IMIN, IMAX,  IMIN, IMAX,     0, IMAX},
++// PATCH: the climates that the biome can reach.
++{ice_caves               ,  IMIN,-2400,  IMIN, IMAX,  IMIN, 3700,  IMIN, IMAX,  IMIN, IMAX,     0, IMAX},
+ {-1,0,0,0,0,0,0,0,0,0,0,0,0}
+ };
+ 
 diff --git a/finders.h b/finders.h
 index 6855c25..3f7c6b6 100644
 --- a/finders.h
@@ -141,6 +162,26 @@ index b097135..6e370ce 100644
  
              double m1 = indexedLerp(idx[a2],   d1,   d2,   d3);
              double l2 = indexedLerp(idx[b2],   d1-1, d2,   d3);
+diff --git a/quadbase.c b/quadbase.c
+index 9f927ce..9940d02 100644
+--- a/quadbase.c
++++ b/quadbase.c
+@@ -353,7 +353,14 @@ static DWORD WINAPI searchAll48Thread(LPVOID data)
+         for (cnt = 0; info->lowBits[cnt]; cnt++);
+ 
+         mid = info->start & hmask;
+-        for (idx = 0; (seed = mid | info->lowBits[idx]) < info->start; idx++);
++        // PATCH: all of the lower bits may come before the start.
++        for (idx = 0; idx < cnt && (mid | info->lowBits[idx]) < info->start; idx++);
++        if (idx == cnt)
++        {
++            idx = 0;
++            mid += hstep;
++        }
++        seed = mid | info->lowBits[idx];
+ 
+         while (seed <= end)
+         {
 diff --git a/tables/btree262.h b/tables/btree262.h
 index f487dbc..889f56b 100644
 --- a/tables/btree262.h

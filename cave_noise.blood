@@ -197,10 +197,6 @@ pub fn CaveNoise.sample_underground(noise: CaveNoise, x: i32, y: i32, z: i32, ro
 // These tell on which side of a threshold the functions above are, and stop as soon as that is
 // certain. The first octaves are the strongest, and most caves are far away.
 
-/// The largest absolute value of a Perlin map: the weights of the corners sum to 1, and the weighted
-/// distance along each of the two axes of a gradient is at most 0.5.
-priv const PERLIN_MAX: f64 = 1.0
-
 /// A margin for rounding errors, far above those of the sums.
 priv const CAVE_MARGIN: f64 = 0.00000001
 
@@ -219,18 +215,18 @@ priv fn side_of_min(a: Side, b: Side) -> Side {
 
 /// Compares `DoublePerlinNoise.sample` with a threshold.
 priv fn double_perlin_side(noise: DoublePerlinNoise, x: f64, y: f64, z: f64, threshold: f64) -> Side {
-    let f = 337.0 / 331.0
+    let f = DOUBLE_FREQUENCY
     let limit = threshold / noise.amplitude
     let count = noise.octaves_a.octaves.len()
     let rest = 0.0
-    for i in 0..count { rest += 2.0 * noise.octaves_a.octaves[i].amplitude * PERLIN_MAX }
+    for i in 0..count { rest += 2.0 * noise.octaves_a.octaves[i].amplitude * PERLIN_VALUE_MAX }
     let sum = 0.0
     for i in 0..count {
         let scale = noise.octaves_a.octaves[i].lacunarity
         let amplitude = noise.octaves_a.octaves[i].amplitude
         sum += amplitude * noise.octaves_a.octaves[i].sample(x * scale, y * scale, z * scale, 0.0, 0.0)
         sum += amplitude * noise.octaves_b.octaves[i].sample(x * f * scale, y * f * scale, z * f * scale, 0.0, 0.0)
-        rest -= 2.0 * amplitude * PERLIN_MAX
+        rest -= 2.0 * amplitude * PERLIN_VALUE_MAX
         if sum - rest > limit + CAVE_MARGIN { return .Above }
         if sum + rest < limit - CAVE_MARGIN { return .Below }
     }

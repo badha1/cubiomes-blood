@@ -43,7 +43,7 @@ pub fn DoublePerlinNoise.value_range(noise: DoublePerlinNoise, area: Area, visit
     }
 
     // The second round has starts at a distance of the smallest noise period.
-    let step_fine = (1.0 / (PERLIN_GRADIENT_MAX * lacunarity_max + FLOAT_EPSILON)).to_i32() + 1
+    let step_fine = (1.0 / (PERLIN_SLOPE_MAX * lacunarity_max + FLOAT_EPSILON)).to_i32() + 1
     let refined = noise.refine_minimum(area, CLIMATE_SCALE, step_fine, low, visit)?
     low = refined.0
     // The highest start of the first search is a better bound for the second one.
@@ -53,8 +53,6 @@ pub fn DoublePerlinNoise.value_range(noise: DoublePerlinNoise, area: Area, visit
 
 /// The rounding margin for steps, which is that of an `f32`.
 priv const FLOAT_EPSILON: f64 = 0.00000011920928955078125
-/// The steepest slope of Perlin noise with an amplitude and a lacunarity of one.
-priv const PERLIN_GRADIENT_MAX: f64 = 3.75
 
 @overflow(wrap)
 priv fn DoublePerlinNoise.value_range_exact(noise: DoublePerlinNoise, area: Area, visit: (i32, i32, f64) -> bool) -> Option<(f64, f64)> {
@@ -78,7 +76,7 @@ priv fn DoublePerlinNoise.change_max(noise: DoublePerlinNoise, step: i32) -> f64
         change += std.num.min(step.to_f64() * octave.lacunarity, 1.0) * octave.amplitude
     }
     for octave in noise.octaves_b.octaves {
-        change += std.num.min(step.to_f64() * octave.lacunarity * (337.0 / 331.0), 1.0) * octave.amplitude
+        change += std.num.min(step.to_f64() * octave.lacunarity * DOUBLE_FREQUENCY, 1.0) * octave.amplitude
     }
     (CLIMATE_SCALE * change * noise.amplitude).abs()
 }
@@ -275,14 +273,18 @@ pub fn ClimateLimits.possible_biomes(limits: ClimateLimits, version: Version) ->
 @derive(Copy)
 priv struct BiomeLimits { since: Version, biome: i32, ranges: [(i32, i32); 6] }
 
-priv const MIN: i32 = -2147483648
-priv const MAX: i32 = 2147483647
+const MIN: i32 = -2147483648
+const MAX: i32 = 2147483647
 
 /// The newest versions come first, so the first match is the one to use.
+///
+/// A cave biome also generates outside its own climates, where it is nearer than the biomes of the
+/// surface above and below. That is up to 5000 away, halfway between the depths 0 and 10000. Far
+/// outside the common weirdness it can be at any depth.
 priv const BIOME_LIMITS: [BiomeLimits; 68] = [
-    BiomeLimits { since: .V26_4, biome: Biome.ICE_CAVES, ranges: [(MIN, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX), (0, MAX)] },
+    BiomeLimits { since: .V26_4, biome: Biome.ICE_CAVES, ranges: [(MIN, -2400), (MIN, MAX), (MIN, 3700), (MIN, MAX), (MIN, MAX), (0, MAX)] },
     BiomeLimits { since: .V26_3, biome: Biome.DAPPLED_FOREST, ranges: [(-4500, -1500), (MIN, -3500), (-1900, MAX), (MIN, MAX), (MIN, MAX), (-500, MAX)] },
-    BiomeLimits { since: .V26_2, biome: Biome.SULFUR_CAVES, ranges: [(MIN, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX), (2000, 9000), (MIN, -9500)] },
+    BiomeLimits { since: .V26_2, biome: Biome.SULFUR_CAVES, ranges: [(MIN, MAX), (MIN, MAX), (-7500, 7500), (-1100, MAX), (MIN, MAX), (MIN, -3500)] },
     BiomeLimits { since: .V1_21_5, biome: Biome.PALE_GARDEN, ranges: [(-1500, 2000), (3000, MAX), (300, MAX), (-7799, 500), (MIN, MAX), (MIN, MAX)] },
     BiomeLimits { since: .V1_21_4, biome: Biome.PALE_GARDEN, ranges: [(-1500, 2000), (3000, MAX), (300, MAX), (-7799, 500), (MIN, MAX), (2666, MAX)] },
     BiomeLimits { since: .V1_20, biome: Biome.SWAMP, ranges: [(-4500, 2000), (MIN, MAX), (-1100, MAX), (5500, MAX), (MIN, MAX), (MIN, MAX)] },

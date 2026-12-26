@@ -18,8 +18,8 @@ priv fn sample_versioned(noise: PerlinNoise, shifted: bool, x: f64, y: f64, z: f
 /// More than the largest absolute value of a Perlin map with a smeared y axis.
 ///
 /// A corner adds at most the distance to it along two axes, times its weight. The weights sum to 1.
-/// The distance along y is at most 1, and the weighted distance along another axis at most 0.5.
-priv const SMEARED_PERLIN_MAX: f64 = 1.5
+/// The distance along y is at most 1. Weighted, the larger of the other two distances is at most 0.5353.
+priv const SMEARED_PERLIN_MAX: f64 = 1.5353
 
 /// A margin for rounding errors in comparisons, far above the errors of the sums.
 priv const SUM_MARGIN: f64 = 0.0001

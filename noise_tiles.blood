@@ -243,7 +243,7 @@ priv fn sample_tile(mut corners: TileCorners, mut values: [f64; 1024], positions
         corners.add_octave(mut values, positions, count, noise.octaves_a.octaves[i], plane, 1.0)
     }
     for i in 0..noise.octaves_b.octaves.len() {
-        corners.add_octave(mut values, positions, count, noise.octaves_b.octaves[i], plane, 337.0 / 331.0)
+        corners.add_octave(mut values, positions, count, noise.octaves_b.octaves[i], plane, DOUBLE_FREQUENCY)
     }
     for i in 0..count { values[i] *= noise.amplitude }
 }
