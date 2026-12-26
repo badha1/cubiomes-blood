@@ -45,7 +45,7 @@ There are no API stability guarantees, because new Minecraft versions regularly 
 
 ## Getting Started
 
-You need [Blood](https://github.com/anomalyco/blood) on macOS 15 or later (Apple silicon) or on Linux. `workspace.blood` pins the compiler version, and Blood downloads that version if you don't have it.
+You need [Blood](https://github.com/anomalyco/blood) on macOS 15 or later (Apple silicon) or on Linux (x86-64). `workspace.blood` pins the compiler version, and Blood downloads that version if you don't have it.
 
 The programs below are in [`examples`](examples). Run one from the root of this repository:
 

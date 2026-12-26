@@ -2,5 +2,5 @@
 Package {
     name: "examples"
     caps: [.Env, .Fs, .Stdio, .Scheduler]
-    deps: [Dep { name: "cubiomes" }]
+    deps: [Dep { name: "cubiomes", caps: [.Fs, .Scheduler] }]
 }

@@ -2,6 +2,7 @@
 Package {
     name: "biome_tree"
     entry: "biome_tree.main"
-    caps: [.Env, .Fs, .Stdio]
-    deps: [Dep { name: "cubiomes" }]
+    // The library needs `.Scheduler`; this tool doesn't use it.
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    deps: [Dep { name: "cubiomes", caps: [.Fs, .Scheduler] }]
 }
