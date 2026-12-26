@@ -396,20 +396,28 @@ fn TerrainNoise.fits_structure(noise: TerrainNoise, kind: StructureKind, x: i32,
         .DesertPyramid | .JungleTemple => {
             let size = if kind == StructureKind.DesertPyramid { Pos { x: 21, z: 21 } } else { Pos { x: 12, z: 15 } }
             let aquifers = AquiferNoise.new(noise.generator.seed)
-            for pos in corners_of(corner, size) { if noise.occupied_height(aquifers, pos.x, pos.z) < SEA_LEVEL { return false } }
+            for pos in corners_of(corner, size) { if !noise.is_ground_above(mut aquifers, pos.x, SEA_LEVEL, pos.z) { return false } }
             let middle = Pos { x: corner.x + 8, z: corner.z + 8 }
-            noise.has_biome_at(kind, middle, noise.occupied_height(aquifers, middle.x, middle.z))
+            noise.has_biome_at(kind, middle, noise.occupied_height(mut aquifers, middle.x, middle.z))
         }
         .Mansion => {
             let aquifers = AquiferNoise.new(noise.generator.seed)
             let r = chunk_random(noise.generator.seed, x >> 4, z >> 4)
             let corners = mansion_corners(x >> 4, z >> 4, r.next_int(4))
-            let first = noise.occupied_height(aquifers, corners[0].x, corners[0].z)
-            let lowest = first
-            for pos in corners[1..4] { lowest = std.num.min(lowest, noise.occupied_height(aquifers, pos.x, pos.z)) }
-            // 1.18 checked the biome at the height of the first corner.
-            let y = if noise.generator.version < Version.V1_19_2 { first } else { lowest }
-            lowest >= MANSION_HEIGHT_MIN && noise.has_biome_at(kind, corners[0], y)
+            let first = noise.occupied_height(mut aquifers, corners[0].x, corners[0].z)
+            if first < MANSION_HEIGHT_MIN { return false }
+            for pos in corners[1..4] { if !noise.is_ground_above(mut aquifers, pos.x, MANSION_HEIGHT_MIN, pos.z) { return false } }
+            let has_biome = noise.has_biome_at(kind, corners[0], first)
+            // 1.18 checks the biome at the height of the first corner, and later versions at that of
+            // the lowest. The biome is mostly the same at all heights that this can be.
+            if noise.generator.version < Version.V1_19_2 { return has_biome }
+            for cell_y in MANSION_HEIGHT_MIN >> 2..first >> 2 {
+                if noise.has_biome_at(kind, corners[0], cell_y * 4) == has_biome { continue }
+                let lowest = first
+                for pos in corners[1..4] { lowest = std.num.min(lowest, noise.occupied_height(mut aquifers, pos.x, pos.z)) }
+                return noise.has_biome_at(kind, corners[0], lowest)
+            }
+            has_biome
         }
         _ => true
     }
@@ -421,8 +429,8 @@ fn corners_of(start: Pos, size: Pos) -> [Pos; 4] {
 }
 
 /// The height of the highest block that is not air.
-priv fn TerrainNoise.occupied_height(noise: TerrainNoise, aquifers: AquiferNoise, x: i32, z: i32) -> i32 {
-    noise.ground_height_with(aquifers, x, z) - 1
+priv fn TerrainNoise.occupied_height(noise: TerrainNoise, mut aquifers: AquiferNoise, x: i32, z: i32) -> i32 {
+    noise.ground_height_with(mut aquifers, x, z) - 1
 }
 
 /// Whether the biome on the ground is one of the structure's. `Generator.is_viable_structure` checks

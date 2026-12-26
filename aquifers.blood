@@ -12,6 +12,35 @@ struct AquiferNoise {
     priv barrier: DoublePerlinNoise = DoublePerlinNoise {}
     priv floodedness: DoublePerlinNoise = DoublePerlinNoise {}
     priv spread: DoublePerlinNoise = DoublePerlinNoise {}
+    priv levels: SurfaceLevels = SurfaceLevels.new()
+}
+
+/// Remembers preliminary surface levels. A block column needs dozens of them, most of which its
+/// neighbours need too. They only hold for one world.
+priv struct SurfaceLevels { entries: Vec<SurfaceLevel> }
+
+@derive(Copy)
+priv struct SurfaceLevel { x: i32, z: i32, level: i32 }
+
+/// The width of the area without collisions, in steps of 4 blocks.
+priv const SURFACE_LEVELS_WIDTH: i32 = 32
+
+priv fn SurfaceLevels.new() -> SurfaceLevels {
+    // The positions are multiples of 4, so no entry has this one yet.
+    let empty = SurfaceLevel { x: i32.MAX, z: i32.MAX, level: 0 }
+    SurfaceLevels { entries: Vec.filled((SURFACE_LEVELS_WIDTH * SURFACE_LEVELS_WIDTH).to_u64(), empty) }
+}
+
+/// `TerrainNoise.preliminary_surface_level` at a position whose coordinates are multiples of 4.
+@overflow(wrap)
+priv fn SurfaceLevels.at(mut levels: SurfaceLevels, noise: TerrainNoise, x: i32, z: i32) -> i32 {
+    let mask = SURFACE_LEVELS_WIDTH - 1
+    let index = ((x >> 2 & mask) * SURFACE_LEVELS_WIDTH + (z >> 2 & mask)).to_u64()
+    let entry = levels.entries[index]
+    if entry.x == x && entry.z == z { return entry.level }
+    let level = noise.preliminary_surface_level(x, z)
+    levels.entries[index] = SurfaceLevel { x, z, level }
+    level
 }
 
 fn AquiferNoise.new(world_seed: u64) -> AquiferNoise {
@@ -55,16 +84,29 @@ priv const SURFACE_CHUNKS: [(i32, i32); 12] = [(-2, -1), (-1, -1), (0, -1), (1, 
 @overflow(wrap)
 pub fn TerrainNoise.ground_height(noise: TerrainNoise, x: i32, z: i32) -> i32 requires noise.caves.is_some() {
     let aquifers = AquiferNoise.new(noise.generator.seed)
-    noise.ground_height_with(aquifers, x, z)
+    noise.ground_height_with(mut aquifers, x, z)
 }
 
 /// `TerrainNoise.ground_height` with prepared aquifers, for many positions in one world.
 @overflow(wrap)
-fn TerrainNoise.ground_height_with(noise: TerrainNoise, aquifers: AquiferNoise, x: i32, z: i32) -> i32 {
+fn TerrainNoise.ground_height_with(noise: TerrainNoise, mut aquifers: AquiferNoise, x: i32, z: i32) -> i32 {
     let corners = noise.density_columns(x, z)
-    let part_x = (x & 3).to_f64() / 4.0
-    let part_z = (z & 3).to_f64() / 4.0
-    let aquifer_top = noise.aquifer_top(x, z)
+    noise.ground_height_between(mut aquifers, mut corners, x, z)
+}
+
+/// Whether the ground or a fluid reaches a height, so that `TerrainNoise.ground_height_with` is above it.
+@overflow(wrap)
+fn TerrainNoise.is_ground_above(noise: TerrainNoise, mut aquifers: AquiferNoise, x: i32, y: i32, z: i32) -> bool {
+    let corners = noise.density_columns(x, z)
+    // Most often there is stone at that height, whatever is above it.
+    if corners.is_solid(noise, y, 0.0) { return true }
+    noise.ground_height_between(mut aquifers, mut corners, x, z) > y
+}
+
+/// The height of the ground in a block column between the given columns of corners.
+@overflow(wrap)
+priv fn TerrainNoise.ground_height_between(noise: TerrainNoise, mut aquifers: AquiferNoise, mut corners: DensityColumns, x: i32, z: i32) -> i32 {
+    let aquifer_top = noise.aquifer_top(mut aquifers.levels, x, z)
     let column = AquiferColumn { cell_x: (x - 5) >> 4, cell_z: (z - 5) >> 4, row_max: floor_div(aquifer_top + 1, CENTER_SPACING_Y) + 1, centers: Vec.new() }
     let level = CELL_COUNT_Y
     while level > 0 {
@@ -73,22 +115,18 @@ fn TerrainNoise.ground_height_with(noise: TerrainNoise, aquifers: AquiferNoise, 
         let is_air = corners.is_air(level)
         // Without water or barriers, nothing in this cell can be solid.
         if is_air && y_min > aquifer_top && y_min >= SEA_LEVEL { continue }
-        let density: Option<CellColumn> = .None
-        if !is_air { density = .Some(corners.cell_column(noise, level, part_x, part_z)) }
         for step in 1..9i32 {
             let y = y_min + 8 - step
-            if density is .Some(values) { if values.at(y - y_min) > 0.0 { return y + 1 } }
+            if !is_air && corners.is_solid(noise, y, 0.0) { return y + 1 }
             if y > aquifer_top {
                 if y < SEA_LEVEL { return y + 1 }
                 continue
             }
-            match noise.aquifer_at(aquifers, mut column, Pos3 { x, y, z }) {
+            match noise.aquifer_at(mut aquifers, mut column, Pos3 { x, y, z }) {
                 .Air => {}
                 .Water => { return y + 1 }
                 .Barriers(barriers) => {
-                    if density is .None { density = .Some(corners.cell_column(noise, level, part_x, part_z)) }
-                    if density is .Some(values) { if values.at(y - y_min) + barriers.strongest > 0.0 { return y + 1 } }
-                    if barriers.is_water { return y + 1 }
+                    if barriers.is_water || corners.is_solid(noise, y, barriers.strongest) { return y + 1 }
                 }
             }
         }
@@ -101,22 +139,44 @@ fn TerrainNoise.ground_height_with(noise: TerrainNoise, aquifers: AquiferNoise, 
 /// The number of terrain cells above each other.
 priv const CELL_COUNT_Y: u64 = 48
 
-/// The four columns of corners around a block column.
-priv struct DensityColumns { columns: [TerrainColumn; 4], corners: Vec<Option<DensityCorner>> }
+/// The columns of corners around a block column, and what is known of the density in it.
+///
+/// The columns have the index `x * 2 + z`. A block column that lies on a side of the cells only depends
+/// on the columns of that side, which then stand in for the others.
+priv struct DensityColumns {
+    columns: [TerrainColumn; 4]
+    /// The bits of the column indices that matter.
+    mask: u64
+    part_x: f64
+    part_z: f64
+    /// The parts of the density at the heights of the corners. The game interpolates them on their own.
+    /// Most are never needed.
+    terrain: Vec<Option<f64>>
+    noodle_toggles: Vec<Option<f64>>
+    noodles: Vec<Option<NoodleShape>>
+}
 
-/// The parts of the density at a corner that are interpolated on their own.
+/// What the noodle caves look like where their toggle is not negative.
 @derive(Copy)
-priv struct DensityCorner { terrain: f64, noodle: NoodleCorner }
-
-/// The noodle caves at a corner of the terrain cells.
-@derive(Copy)
-priv struct NoodleCorner { toggle: f64, thickness: f64, ridge_a: f64, ridge_b: f64 }
+priv struct NoodleShape { thickness: f64, ridge_a: f64, ridge_b: f64 }
 
 @overflow(wrap)
 priv fn TerrainNoise.density_columns(noise: TerrainNoise, x: i32, z: i32) -> DensityColumns {
-    let columns: [TerrainColumn; 4] = [TerrainColumn { x: 0, z: 0 }; 4]
-    noise.prepare_columns(mut columns, Area { x: x >> 2, z: z >> 2, width: 2, height: 2 })
-    DensityColumns { columns, corners: Vec.filled(4 * (CELL_COUNT_Y + 1), .None) }
+    let mask = (if x & 3 == 0 { 0u64 } else { 2 }) + (if z & 3 == 0 { 0 } else { 1 })
+    let area = Area { x: x >> 2, z: z >> 2, width: if x & 3 == 0 { 1 } else { 2 }, height: if z & 3 == 0 { 1 } else { 2 } }
+    let needed: [TerrainColumn; 4] = [TerrainColumn { x: 0, z: 0 }; 4]
+    noise.prepare_columns(mut needed[0..(area.width * area.height).to_u64()], area)
+    let columns = needed
+    for index in 0..4u64 { columns[index] = needed[if area.height == 1 { (index & mask) >> 1 } else { index & mask }] }
+    DensityColumns {
+        columns
+        mask
+        part_x: (x & 3).to_f64() / 4.0
+        part_z: (z & 3).to_f64() / 4.0
+        terrain: Vec.filled(CELL_COUNT_Y + 1, .None)
+        noodle_toggles: Vec.filled(CELL_COUNT_Y + 1, .None)
+        noodles: Vec.filled(CELL_COUNT_Y + 1, .None)
+    }
 }
 
 /// Whether the density in a cell is negative for every value of the noises. The caves only make it
@@ -133,89 +193,88 @@ priv fn DensityColumns.is_air(corners: DensityColumns, level: u64) -> bool {
     true
 }
 
+/// Whether the final density at a height is above 0 once the strength of a barrier is added to it.
 @overflow(wrap)
-priv fn DensityColumns.corner(mut corners: DensityColumns, noise: TerrainNoise, index: u64, level: u64) -> DensityCorner {
-    let at = index * (CELL_COUNT_Y + 1) + level
-    if corners.corners[at] is .Some(corner) { return corner }
-    let column = corners.columns[index]
-    let corner = noise.density_corner(column, WORLD_Y_MIN + level.to_i32() * 8)
-    corners.corners[at] = .Some(corner)
-    corner
-}
-
-@overflow(wrap)
-priv fn TerrainNoise.density_corner(noise: TerrainNoise, column: TerrainColumn, y: i32) -> DensityCorner {
-    let noodle = NoodleCorner { toggle: -1.0, thickness: 0.0, ridge_a: 0.0, ridge_b: 0.0 }
-    if noise.blended is .Some(blended) { if noise.caves is .Some(caves) {
-        let x = column.x * 4
-        let z = column.z * 4
-        return DensityCorner { terrain: slide_overworld(caved_density(blended, caves, column, x, y, z), y), noodle: caves.noodle_corner(x, y, z) }
-    } }
-    // Only the Overworld from 1.18 on has a height of the ground.
-    assert false
-    DensityCorner { terrain: 0.0, noodle }
-}
-
-@overflow(wrap)
-priv fn CaveNoise.noodle_corner(noise: CaveNoise, x: i32, y: i32, z: i32) -> NoodleCorner {
-    if y < -60 || y > 320 { return NoodleCorner { toggle: -1.0, thickness: 0.0, ridge_a: 0.0, ridge_b: 0.0 } }
-    let scale = 2.6666666666666665
-    let scaled_x = x.to_f64() * scale
-    let scaled_y = y.to_f64() * scale
-    let scaled_z = z.to_f64() * scale
-    NoodleCorner {
-        toggle: sample_at(noise.noodle, x, y, z)
-        thickness: map_unit(sample_at(noise.noodle_thickness, x, y, z), -0.05, -0.1)
-        ridge_a: noise.noodle_ridge_a.sample(scaled_x, scaled_y, scaled_z)
-        ridge_b: noise.noodle_ridge_b.sample(scaled_x, scaled_y, scaled_z)
-    }
-}
-
-/// The density of a block column between the bottom and the top of a cell.
-@derive(Copy)
-priv struct CellColumn { bottom: DensityCorner, top: DensityCorner }
-
-priv fn DensityColumns.cell_column(mut corners: DensityColumns, noise: TerrainNoise, level: u64, part_x: f64, part_z: f64) -> CellColumn {
-    CellColumn { bottom: corners.layer(noise, level, part_x, part_z), top: corners.layer(noise, level + 1, part_x, part_z) }
-}
-
-/// A position between the corners of a cell, from 0 to 1.
-@derive(Copy)
-priv struct CellPart { x: f64, z: f64 }
-
-priv fn CellPart.between(part: CellPart, near: f64, near_z: f64, near_x: f64, far: f64) -> f64 {
-    lerp(part.z, lerp(part.x, near, near_x), lerp(part.x, near_z, far))
-}
-
-/// Interpolates between the corners at one height.
-priv fn DensityColumns.layer(mut corners: DensityColumns, noise: TerrainNoise, level: u64, part_x: f64, part_z: f64) -> DensityCorner {
-    let near = corners.corner(noise, 0, level)
-    // The columns have the index x * 2 + z. Most block columns need all of them.
-    let near_z = corners.corner(noise, 1, level)
-    let near_x = corners.corner(noise, 2, level)
-    let far = corners.corner(noise, 3, level)
-    let part = CellPart { x: part_x, z: part_z }
-    DensityCorner {
-        terrain: part.between(near.terrain, near_z.terrain, near_x.terrain, far.terrain)
-        noodle: NoodleCorner {
-            toggle: part.between(near.noodle.toggle, near_z.noodle.toggle, near_x.noodle.toggle, far.noodle.toggle)
-            thickness: part.between(near.noodle.thickness, near_z.noodle.thickness, near_x.noodle.thickness, far.noodle.thickness)
-            ridge_a: part.between(near.noodle.ridge_a, near_z.noodle.ridge_a, near_x.noodle.ridge_a, far.noodle.ridge_a)
-            ridge_b: part.between(near.noodle.ridge_b, near_z.noodle.ridge_b, near_x.noodle.ridge_b, far.noodle.ridge_b)
-        }
-    }
-}
-
-/// The final density at a number of blocks above the bottom of the cell.
-priv fn CellColumn.at(cell: CellColumn, step: i32) -> f64 {
-    let part = step.to_f64() / 8.0
-    let density = squeeze(lerp(part, cell.bottom.terrain, cell.top.terrain))
-    let bottom = cell.bottom.noodle
-    let top = cell.top.noodle
-    if lerp(part, bottom.toggle, top.toggle) < 0.0 { return density }
+priv fn DensityColumns.is_solid(mut corners: DensityColumns, noise: TerrainNoise, y: i32, barrier: f64) -> bool {
+    let level = ((y - WORLD_Y_MIN) >> 3).to_u64()
+    let part = (y & 7).to_f64() / 8.0
+    let density = squeeze(lerp(part, corners.terrain_at(noise, level), corners.terrain_at(noise, level + 1)))
+    // The noodles only take blocks away, so they don't matter here.
+    if density + barrier <= 0.0 { return false }
+    if lerp(part, corners.noodle_toggle_at(noise, level), corners.noodle_toggle_at(noise, level + 1)) < 0.0 { return true }
+    let bottom = corners.noodle_at(noise, level)
+    let top = corners.noodle_at(noise, level + 1)
     let ridge = std.num.max(lerp(part, bottom.ridge_a, top.ridge_a).abs(), lerp(part, bottom.ridge_b, top.ridge_b).abs())
-    std.num.min(density, lerp(part, bottom.thickness, top.thickness) + 1.5 * ridge)
+    lerp(part, bottom.thickness, top.thickness) + 1.5 * ridge + barrier > 0.0
 }
+
+/// Interpolates between the values of the columns that matter. The others may be anything.
+@inline
+priv fn DensityColumns.interpolate(corners: DensityColumns, values: [f64; 4]) -> f64 {
+    let mask = corners.mask
+    lerp(corners.part_z, lerp(corners.part_x, values[0], values[2 & mask]), lerp(corners.part_x, values[1 & mask], values[3 & mask]))
+}
+
+@overflow(wrap)
+priv fn DensityColumns.terrain_at(mut corners: DensityColumns, noise: TerrainNoise, level: u64) -> f64 {
+    if corners.terrain[level] is .Some(density) { return density }
+    let y = WORLD_Y_MIN + level.to_i32() * 8
+    let values: [f64; 4] = [0.0; 4]
+    if noise.blended is .Some(blended) { if noise.caves is .Some(caves) {
+        for index in 0..4u64 {
+            if index & corners.mask != index { continue }
+            let column = corners.columns[index]
+            values[index] = slide_overworld(caved_density(blended, caves, column, column.x * 4, y, column.z * 4), y)
+        }
+    } }
+    let density = corners.interpolate(values)
+    corners.terrain[level] = .Some(density)
+    density
+}
+
+@overflow(wrap)
+priv fn DensityColumns.noodle_toggle_at(mut corners: DensityColumns, noise: TerrainNoise, level: u64) -> f64 {
+    if corners.noodle_toggles[level] is .Some(toggle) { return toggle }
+    let y = WORLD_Y_MIN + level.to_i32() * 8
+    let values: [f64; 4] = [-1.0; 4]
+    if noise.caves is .Some(caves) { if has_noodles(y) {
+        for index in 0..4u64 {
+            if index & corners.mask != index { continue }
+            let column = corners.columns[index]
+            values[index] = sample_at(caves.noodle, column.x * 4, y, column.z * 4)
+        }
+    } }
+    let toggle = corners.interpolate(values)
+    corners.noodle_toggles[level] = .Some(toggle)
+    toggle
+}
+
+@overflow(wrap)
+priv fn DensityColumns.noodle_at(mut corners: DensityColumns, noise: TerrainNoise, level: u64) -> NoodleShape {
+    if corners.noodles[level] is .Some(shape) { return shape }
+    let y = WORLD_Y_MIN + level.to_i32() * 8
+    let thickness: [f64; 4] = [0.0; 4]
+    let ridge_a: [f64; 4] = [0.0; 4]
+    let ridge_b: [f64; 4] = [0.0; 4]
+    if noise.caves is .Some(caves) { if has_noodles(y) {
+        let scale = 2.6666666666666665
+        let scaled_y = y.to_f64() * scale
+        for index in 0..4u64 {
+            if index & corners.mask != index { continue }
+            let x = corners.columns[index].x * 4
+            let z = corners.columns[index].z * 4
+            thickness[index] = map_unit(sample_at(caves.noodle_thickness, x, y, z), -0.05, -0.1)
+            ridge_a[index] = caves.noodle_ridge_a.sample(x.to_f64() * scale, scaled_y, z.to_f64() * scale)
+            ridge_b[index] = caves.noodle_ridge_b.sample(x.to_f64() * scale, scaled_y, z.to_f64() * scale)
+        }
+    } }
+    let shape = NoodleShape { thickness: corners.interpolate(thickness), ridge_a: corners.interpolate(ridge_a), ridge_b: corners.interpolate(ridge_b) }
+    corners.noodles[level] = .Some(shape)
+    shape
+}
+
+/// The game has no noodle caves at the other heights.
+priv fn has_noodles(y: i32) -> bool { y >= -60 && y <= 320 }
 
 // ── Aquifers ───────────────────────────────────────────────────────────────────
 
@@ -232,7 +291,7 @@ priv struct AquiferBarriers { strongest: f64, is_water: bool }
 
 /// The height above which all aquifers around a block column have the level of the sea.
 @overflow(wrap)
-priv fn TerrainNoise.aquifer_top(noise: TerrainNoise, x: i32, z: i32) -> i32 {
+priv fn TerrainNoise.aquifer_top(noise: TerrainNoise, mut levels: SurfaceLevels, x: i32, z: i32) -> i32 {
     let cell_x = (x - 5) >> 4
     let cell_z = (z - 5) >> 4
     let highest = WORLD_Y_MIN
@@ -240,7 +299,7 @@ priv fn TerrainNoise.aquifer_top(noise: TerrainNoise, x: i32, z: i32) -> i32 {
     for i in 0..6i32 { for j in 0..6i32 {
         let sample_x = (cell_x + i / 3) * 16 + i % 3 * 4
         let sample_z = (cell_z + j / 3) * 16 + j % 3 * 4
-        highest = std.num.max(highest, noise.preliminary_surface_level(sample_x, sample_z))
+        highest = std.num.max(highest, levels.at(noise, sample_x, sample_z))
     } }
     // Centers above this row are more than 12 blocks above the surface.
     let row = floor_div(highest + LEVEL_CELL_HEIGHT + CENTER_SPACING_Y, CENTER_SPACING_Y)
@@ -265,7 +324,7 @@ priv fn AquiferColumn.center_index(mut column: AquiferColumn, aquifers: AquiferN
 }
 
 @overflow(wrap)
-priv fn TerrainNoise.aquifer_at(noise: TerrainNoise, aquifers: AquiferNoise, mut column: AquiferColumn, pos: Pos3) -> AquiferBlock {
+priv fn TerrainNoise.aquifer_at(noise: TerrainNoise, mut aquifers: AquiferNoise, mut column: AquiferColumn, pos: Pos3) -> AquiferBlock {
     // The three closest centers. Of those with the same distance, the game takes the last.
     let closest: [u64; 3] = [0; 3]
     let distances: [i32; 3] = [i32.MAX; 3]
@@ -286,13 +345,13 @@ priv fn TerrainNoise.aquifer_at(noise: TerrainNoise, aquifers: AquiferNoise, mut
             distances[place] = distance
         }
     }
-    let level_1 = noise.aquifer_level(aquifers, mut column.centers[closest[0]])
+    let level_1 = noise.aquifer_level(mut aquifers, mut column.centers[closest[0]])
     let is_water = pos.y < level_1
     let similarity_12 = similarity(distances[0], distances[1])
     if similarity_12 <= 0.0 { return if is_water { .Water } else { .Air } }
 
-    let level_2 = noise.aquifer_level(aquifers, mut column.centers[closest[1]])
-    let level_3 = noise.aquifer_level(aquifers, mut column.centers[closest[2]])
+    let level_2 = noise.aquifer_level(mut aquifers, mut column.centers[closest[1]])
+    let level_3 = noise.aquifer_level(mut aquifers, mut column.centers[closest[2]])
     if level_1 == level_2 && level_1 == level_3 { return if is_water { .Water } else { .Air } }
     let barrier = aquifers.barrier.sample(pos.x.to_f64(), pos.y.to_f64() * 0.5, pos.z.to_f64())
     let strongest = similarity_12 * pressure(pos.y, barrier, level_1, level_2)
@@ -326,22 +385,22 @@ priv fn pressure(y: i32, barrier: f64, level_1: i32, level_2: i32) -> f64 {
 ///
 /// The game keeps aquifers dry in the depth of the ancient cities, which is far below any ground.
 @overflow(wrap)
-priv fn TerrainNoise.aquifer_level(noise: TerrainNoise, aquifers: AquiferNoise, mut center: AquiferCenter) -> i32 {
+priv fn TerrainNoise.aquifer_level(noise: TerrainNoise, mut aquifers: AquiferNoise, mut center: AquiferCenter) -> i32 {
     if center.level is .Some(level) { return level }
-    let level = noise.sample_aquifer_level(aquifers, center.pos)
+    let level = noise.sample_aquifer_level(mut aquifers, center.pos)
     center.level = .Some(level)
     level
 }
 
 @overflow(wrap)
-priv fn TerrainNoise.sample_aquifer_level(noise: TerrainNoise, aquifers: AquiferNoise, pos: Pos3) -> i32 {
-    let lowest = noise.preliminary_surface_level(pos.x & -4, pos.z & -4)
+priv fn TerrainNoise.sample_aquifer_level(noise: TerrainNoise, mut aquifers: AquiferNoise, pos: Pos3) -> i32 {
+    let lowest = aquifers.levels.at(noise, pos.x & -4, pos.z & -4)
     if pos.y - CENTER_SPACING_Y > lowest + LEVEL_CELL_HEIGHT { return SEA_LEVEL }
     let is_below_sea = lowest + LEVEL_CELL_HEIGHT < SEA_LEVEL
     let is_open = pos.y + CENTER_SPACING_Y > lowest + LEVEL_CELL_HEIGHT
     if is_open && is_below_sea { return SEA_LEVEL }
     for (chunk_x, chunk_z) in SURFACE_CHUNKS {
-        let level = noise.preliminary_surface_level((pos.x + chunk_x * 16) & -4, (pos.z + chunk_z * 16) & -4)
+        let level = aquifers.levels.at(noise, (pos.x + chunk_x * 16) & -4, (pos.z + chunk_z * 16) & -4)
         let is_open = pos.y + CENTER_SPACING_Y > level + LEVEL_CELL_HEIGHT
         if is_open && level + LEVEL_CELL_HEIGHT < SEA_LEVEL { return SEA_LEVEL }
         lowest = std.num.min(lowest, level)

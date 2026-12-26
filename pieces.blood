@@ -121,9 +121,9 @@ pub fn TerrainNoise.structure_pieces(noise: TerrainNoise, kind: StructureKind, x
     let loot = ChestSeeds { version, seed, salt: structure_salt(kind, version, biome)? }
     let aquifers = AquiferNoise.new(seed)
     if kind == StructureKind.Mansion {
-        return mansion_pieces(loot, x >> 4, z >> 4, { block_x, block_z => noise.ground_height_with(aquifers, block_x, block_z) })
+        return mansion_pieces(loot, x >> 4, z >> 4, { block_x, block_z => noise.ground_height_with(mut aquifers, block_x, block_z) })
     }
-    jigsaw_pieces(kind, loot, x >> 4, z >> 4, biome, { block_x, block_z => noise.ground_height_with(aquifers, block_x, block_z) })
+    jigsaw_pieces(kind, loot, x >> 4, z >> 4, biome, { block_x, block_z => noise.ground_height_with(mut aquifers, block_x, block_z) })
 }
 
 // ── Boxes ──────────────────────────────────────────────────────────────────────
