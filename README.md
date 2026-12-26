@@ -123,7 +123,7 @@ pub fn main() fails { std.sys.IoError } {
 
 The generation of structures can usually be regarded as a two-stage process: generation attempts and biome checks. For most structures, Minecraft divides the world into a grid of regions (usually 32x32 chunks) and performs one generation attempt in each. `structure_attempt` gives the position of such an attempt, and `Generator.is_viable_structure` tests whether a structure will actually generate there. The latter is more expensive (microseconds instead of nanoseconds).
 
-Note: some structures (in particular desert pyramids, jungle temples, and woodland mansions) in 1.18 no longer depend solely on the biomes and can also fail to generate based on the surface height near the generation attempt. Cubiomes does not do these block-level checks, and may therefore yield false positive positions. See also [#19](https://github.com/xpple/cubiomes/issues/19) of the C version.
+From 1.18 on, desert pyramids, jungle temples and woodland mansions also depend on the height of the terrain. In a sample of 26.4 seeds, only about half of the desert pyramids and two thirds of the jungle temples with the right biome also had the right terrain. `TerrainNoise.is_viable_structure` checks the terrain too. It takes about 70 microseconds, so call it after `Generator.is_viable_structure`. It does not consider water that lies above sea level underground, or dry pits, which can stop a mansion. The C version only has a rough estimate; see its issue [#19](https://github.com/xpple/cubiomes/issues/19). End cities and Nether fossils have checks of their own: `Generator.end_city_height` and `BlendedNoise.fossil_height`.
 
 ```blood
 /// Finds a seed with a Pillager Outpost in the chunk at the origin.

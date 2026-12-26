@@ -108,7 +108,7 @@ priv fn major_biome_allows_structure(kind: StructureKind, biome: i32) -> bool {
 /// Whether the biomes let a structure generate at a block position that `structure_attempt`
 /// returned. The generator must be seeded for the structure's dimension.
 ///
-/// This does not cover the terrain; see `Generator.structure_fits_terrain`,
+/// This does not cover the terrain; see `TerrainNoise.is_viable_structure`,
 /// `Generator.end_city_height` and `BlendedNoise.fossil_height`.
 pub fn Generator.is_viable_structure(generator: Generator, kind: StructureKind, x: i32, z: i32) -> bool {
     generator.structure_biome(kind, x, z, .None).is_some()
@@ -224,12 +224,14 @@ priv fn Generator.village_biome_layered(generator: Generator, chunk: Pos, villag
     .Some(biome)
 }
 
+priv const VILLAGE_STYLES: [i32; 5] = [Biome.PLAINS, Biome.DESERT, Biome.SAVANNA, Biome.TAIGA, Biome.SNOWY_TUNDRA]
+
 /// From 1.18 on each type of village makes its own attempt, at the center of its first piece.
 priv fn Generator.village_biome_1_18(generator: Generator, x: i32, z: i32, village: Option<i32>) -> Option<i32> {
-    for style in [Biome.PLAINS, Biome.DESERT, Biome.SAVANNA, Biome.TAIGA, Biome.SNOWY_TUNDRA] {
+    for style in VILLAGE_STYLES {
         if village is .Some(wanted) { if style != wanted { continue } }
-        let center = StructureVariant.of(StructureKind.Village, generator.version, generator.seed, x, z, style)?.center(x, z)
-        let biome = generator.biome_at(4, center.x >> 2, SURFACE_CELL_Y, center.z >> 2)
+        let cell = jigsaw_cell(StructureKind.Village, generator.version, generator.seed, x, z, style)?
+        let biome = generator.biome_at(4, cell.x, cell.y, cell.z)
         if biome == style || (biome == Biome.MEADOW && style == Biome.PLAINS) { return .Some(style) }
     }
     .None
@@ -243,9 +245,8 @@ priv fn Generator.outpost_biome(generator: Generator, chunk: Pos) -> Option<i32>
     if attempt.next_int(5) != 0 { return .None }
     if generator.has_village_near(chunk) { return .None }
     if version >= Version.V1_18 {
-        let r = chunk_random(generator.seed, chunk.x, chunk.z)
-        let step = turned_step(r.next_int(4), 15, 15)
-        return generator.viable_cell(kind, LayerId.RIVER_MIX_4, (chunk.x * 32 + step.x) / 2 >> 2, (chunk.z * 32 + step.z) / 2 >> 2)
+        let cell = outpost_cell(generator.seed, chunk)
+        return generator.viable_cell(kind, LayerId.RIVER_MIX_4, cell.x, cell.z)
     }
     if version >= Version.V1_16_1 {
         return generator.viable_cell(kind, LayerId.RIVER_MIX_4, chunk.x * 4 + 2, chunk.z * 4 + 2)
@@ -277,6 +278,8 @@ priv fn Generator.has_village_near(generator: Generator, chunk: Pos) -> bool {
     false
 }
 
+/// From 1.18 on monuments check their biome at the ocean floor, which is near y = 36.
+priv const MONUMENT_CELL_Y: i32 = 9
 priv const MONUMENT_CENTER_BIOMES: [i32; 5] = [
     Biome.DEEP_FROZEN_OCEAN, Biome.DEEP_COLD_OCEAN, Biome.DEEP_OCEAN, Biome.DEEP_LUKEWARM_OCEAN, Biome.DEEP_WARM_OCEAN,
 ]
@@ -293,8 +296,7 @@ priv fn Generator.monument_biome(generator: Generator, chunk: Pos) -> Option<i32
     let x = chunk.x * 16 + 8
     let z = chunk.z * 16 + 8
     let biome = if version >= Version.V1_18 {
-        // The check is at the ocean floor, which is near y = 36.
-        viable_biome(kind, version, generator.biome_at(4, x >> 2, 9, z >> 2))?
+        viable_biome(kind, version, generator.biome_at(4, x >> 2, MONUMENT_CELL_Y, z >> 2))?
     } else if version == Version.V1_8 {
         // One block of deep ocean was enough in 1.8.
         generator.viable_cell(kind, LayerId.VORONOI_1, x, z)?
@@ -319,42 +321,87 @@ priv fn Generator.mansion_biome(generator: Generator, chunk: Pos) -> Option<i32>
 }
 
 priv fn Generator.jigsaw_biome(generator: Generator, kind: StructureKind, x: i32, z: i32) -> Option<i32> {
-    let variant = StructureVariant.of(kind, generator.version, generator.seed, x, z, Biome.NONE)?
+    let cell = jigsaw_cell(kind, generator.version, generator.seed, x, z, Biome.NONE)?
+    viable_biome(kind, generator.version, generator.biome_at(4, cell.x, cell.y, cell.z))
+}
+
+/// The 1:4 cell in which a structure of jigsaw pieces checks its biome, at the center of its first
+/// piece. `style` is the type of a village.
+@overflow(wrap)
+priv fn jigsaw_cell(kind: StructureKind, version: Version, seed: u64, x: i32, z: i32, style: i32) -> Option<Pos3> {
+    let variant = StructureVariant.of(kind, version, seed, x, z, style)?
     let center = variant.center(x, z)
-    viable_biome(kind, generator.version, generator.biome_at(4, center.x >> 2, variant.offset.y >> 2, center.z >> 2))
+    let y = if kind == StructureKind.Village { SURFACE_CELL_Y } else { variant.offset.y >> 2 }
+    .Some(Pos3 { x: center.x >> 2, y, z: center.z >> 2 })
+}
+
+/// The 1:4 cell in which an outpost checks its biome from 1.18 on.
+@overflow(wrap)
+priv fn outpost_cell(seed: u64, chunk: Pos) -> Pos {
+    let r = chunk_random(seed, chunk.x, chunk.z)
+    let step = turned_step(r.next_int(4), 15, 15)
+    Pos { x: (chunk.x * 32 + step.x) / 2 >> 2, z: (chunk.z * 32 + step.z) / 2 >> 2 }
 }
 
 // ── Terrain ────────────────────────────────────────────────────────────────────
 
-/// Estimates whether the terrain is high enough for a desert pyramid, a jungle temple or a mansion,
-/// which 1.18 and later require. It is true for all other types and versions.
+/// The lowest height of the block that a desert pyramid or a jungle temple stands on.
+priv const SEA_LEVEL: i32 = 63
+
+/// Whether a structure generates at a block position that `structure_attempt` returned. The noise must
+/// be seeded for the structure's dimension.
+///
+/// This is `Generator.is_viable_structure` and the terrain that 1.18 and later require of desert
+/// pyramids, jungle temples and mansions. Water that lies above sea level underground is not
+/// considered, and neither are pits without water, which can stop a mansion.
+pub fn TerrainNoise.is_viable_structure(noise: TerrainNoise, kind: StructureKind, x: i32, z: i32) -> bool {
+    if !noise.generator.is_viable_structure(kind, x, z) { return false }
+    noise.fits_structure(kind, x, z)
+}
+
+/// Whether the terrain lets a structure generate whose biomes are viable.
 @overflow(wrap)
-pub fn Generator.structure_fits_terrain(generator: Generator, kind: StructureKind, x: i32, z: i32) -> bool {
-    if generator.overworld is .Climate(noise) {
-        let corner = Pos { x, z }
-        let size = match kind {
-            .DesertPyramid => Pos { x: 21, z: 21 }
-            .JungleTemple => Pos { x: 12, z: 15 }
-            .Mansion => {
-                corner = Pos { x: (x >> 4) * 16 + 7, z: (z >> 4) * 16 + 7 }
-                // The rotation decides on which side of the corner the mansion is.
-                let r = chunk_random(generator.seed, x >> 4, z >> 4)
-                match r.next_int(4) {
-                    0 => Pos { x: -5, z: 5 }
-                    1 => Pos { x: -5, z: -5 }
-                    2 => Pos { x: 5, z: -5 }
-                    _ => Pos { x: 5, z: 5 }
-                }
-            }
-            _ => { return true }
+fn TerrainNoise.fits_structure(noise: TerrainNoise, kind: StructureKind, x: i32, z: i32) -> bool {
+    if noise.generator.version < Version.V1_18 { return true }
+    let corner = Pos { x: (x >> 4) * 16, z: (z >> 4) * 16 }
+    match kind {
+        .DesertPyramid => noise.is_above_sea(corner, Pos { x: 21, z: 21 }) && noise.has_surface_biome(kind, corner.x + 8, corner.z + 8)
+        .JungleTemple => noise.is_above_sea(corner, Pos { x: 12, z: 15 }) && noise.has_surface_biome(kind, corner.x + 8, corner.z + 8)
+        .Mansion => {
+            // A mansion needs a height of 60, which the surface of the water has too. So the terrain
+            // only decides at which height the biome is checked.
+            let start = Pos { x: corner.x + 7, z: corner.z + 7 }
+            let r = chunk_random(noise.generator.seed, x >> 4, z >> 4)
+            let turn = r.next_int(4)
+            let size = Pos { x: if turn == 1 || turn == 2 { -5 } else { 5 }, z: if turn >= 2 { -5 } else { 5 } }
+            let lowest = i32.MAX
+            for pos in corners_of(start, size) { lowest = std.num.min(lowest, noise.occupied_height(pos.x, pos.z)) }
+            is_viable_structure_biome(kind, noise.generator.version, noise.generator.biome_at(4, start.x >> 2, lowest >> 2, start.z >> 2))
         }
-        for step in [(0i32, 0i32), (size.x, size.z), (0i32, size.z), (size.x, 0i32)] {
-            // A depth of 0.5 is about sea level.
-            let depth = noise.sample_depth((corner.x + step.0).to_f64() / 4.0, (corner.z + step.1).to_f64() / 4.0)
-            if depth < 0.48 { return false }
-        }
+        _ => true
     }
+}
+
+@overflow(wrap)
+priv fn corners_of(start: Pos, size: Pos) -> [Pos; 4] {
+    [start, Pos { x: start.x, z: start.z + size.z }, Pos { x: start.x + size.x, z: start.z }, Pos { x: start.x + size.x, z: start.z + size.z }]
+}
+
+/// The height of the highest block that is not air. Open water reaches up to one below sea level.
+priv fn TerrainNoise.occupied_height(noise: TerrainNoise, x: i32, z: i32) -> i32 {
+    std.num.max(noise.surface_height(x, z), SEA_LEVEL) - 1
+}
+
+priv fn TerrainNoise.is_above_sea(noise: TerrainNoise, start: Pos, size: Pos) -> bool {
+    for pos in corners_of(start, size) { if noise.occupied_height(pos.x, pos.z) < SEA_LEVEL { return false } }
     true
+}
+
+/// Whether the biome on the ground is one of the structure's. `Generator.is_viable_structure` checks
+/// it far above the ground, where it can differ.
+priv fn TerrainNoise.has_surface_biome(noise: TerrainNoise, kind: StructureKind, x: i32, z: i32) -> bool {
+    let y = noise.occupied_height(x, z)
+    is_viable_structure_biome(kind, noise.generator.version, noise.generator.biome_at(4, x >> 2, y >> 2, z >> 2))
 }
 
 /// The height at which an End city generates, or `None` if the terrain is too low. The generator

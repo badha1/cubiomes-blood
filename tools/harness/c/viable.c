@@ -46,16 +46,14 @@ static void viable(int part,int parts){
     if(sc.dim==1&&m<MC_1_0)continue;
     applySeed(&g,sc.dim,seed);
     int R=sc.regionSize==1?(k==End_Island?0:14):7;if(k==Monument||k==Mansion)R=8;
-    H=HI;int n=0,ok=0,tn=0;
+    H=HI;int n=0,ok=0;
     for(int i=-R;i<R;i++)for(int j=-R;j<R;j++){Pos p;
      if(!getStructurePos(k,m,seed,i,j,&p))continue;n++;
      int v=isViableStructurePos(k,&g,p.x,p.z,0);
      if(k==Village){ai(v);for(int q=1;q<=5;q+=1){int w=q==3?35:q==4?12:q;ai(isViableStructurePos(k,&g,p.x,p.z,w));}}else ai(!!v);
      ok+=!!v;
-     int t=isViableStructureTerrain(k,&g,p.x,p.z);
-     if(k==Desert_Pyramid||k==Jungle_Temple||k==Mansion){ai(!!t);tn+=!!t;}
     }
-    printf("W %d %d %d %d %d %d %llu\n",m,s,k,n,ok,tn,(ull)H);
+    printf("W %d %d %d %d %d %llu\n",m,s,k,n,ok,(ull)H);
    }
    if(m>=MC_1_9){applySeed(&g,1,seed);SurfaceNoise sn;initSurfaceNoise(&sn,1,seed,m);H=HI;int n=0;
     for(int i=0;i<900;i++){int x=(i%30-15)*16*20+1000,z=(i/30-15)*16*20-800;int h=isViableEndCityTerrain(&g,&sn,x,z);n+=!!h;ai(h);}

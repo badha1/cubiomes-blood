@@ -127,3 +127,42 @@ test "overworld fossils are where the game has them" {
         assert found == expected
     }
 }
+
+test "the surface height is that of the generated terrain" {
+    for (version, dimension) in [(Version.V26_4, Dimension.Overworld), (Version.V1_16, Dimension.Overworld), (Version.V1_21, Dimension.End)] {
+        let noise = TerrainNoise.new(version, GeneratorOptions {})
+        noise.set_seed(dimension, 262)
+        let blocks: Vec<u8> = []
+        let heights: Vec<i32> = Vec.filled(256, 0)
+        let cell_y_max = if version >= Version.V1_18 && dimension == Dimension.Overworld { 48 } else { 32 }
+        for (chunk_x, chunk_z) in [(0i32, 0i32), (-70, 33)] {
+            noise.generate_region(mut blocks, mut heights, TerrainRegion { chunk_x, chunk_z, cell_y_max }, true)
+            for i in 0..16i32 {
+                let x = i
+                let z = i * 7 % 16
+                assert noise.surface_height(chunk_x * 16 + x, chunk_z * 16 + z) == heights[(x * 16 + z).to_u64()]
+            }
+        }
+    }
+}
+
+test "the terrain stops some structures from 1.18 on" {
+    for (version, has_terrain_check) in [(Version.V26_4, true), (Version.V1_17, false)] {
+        let noise = TerrainNoise.new(version, GeneratorOptions {})
+        let viable: u64 = 0
+        let generated: u64 = 0
+        for seed in 0..2u64 {
+            noise.set_seed(.Overworld, seed)
+            for region_x in -12..12i32 { for region_z in -12..12i32 {
+                for kind in [StructureKind.DesertPyramid, StructureKind.JungleTemple] {
+                    let .Some(pos) = structure_attempt(kind, version, seed, region_x, region_z) else { continue }
+                    if !noise.generator.is_viable_structure(kind, pos.x, pos.z) { continue }
+                    viable += 1
+                    if noise.is_viable_structure(kind, pos.x, pos.z) { generated += 1 }
+                }
+            } }
+        }
+        assert generated > 0
+        assert (generated < viable) == has_terrain_check
+    }
+}

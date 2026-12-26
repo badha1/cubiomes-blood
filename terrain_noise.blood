@@ -35,8 +35,16 @@ priv const AMPLITUDES_JAGGED: [f64; 16] = [1.0; 16]
 
 /// Prepares the noises for a dimension of a world.
 pub fn TerrainNoise.set_seed(mut noise: TerrainNoise, dimension: Dimension, seed: u64) {
-    let version = noise.generator.version
     noise.generator.set_seed(dimension, seed)
+    noise.follow_generator()
+}
+
+/// Prepares the other noises for the dimension and the world of the generator. A search can check the
+/// biomes first, and call this only for the few seeds that are left.
+fn TerrainNoise.follow_generator(mut noise: TerrainNoise) {
+    let version = noise.generator.version
+    let dimension = noise.generator.dimension
+    let seed = noise.generator.seed
     noise.blended = .None
     noise.surface = .None
     noise.caves = .None
@@ -399,6 +407,23 @@ priv fn TerrainNoise.corner_side(noise: TerrainNoise, column: TerrainColumn, lev
         return nether_density_side(blended, x, level * 8, z)
     }
     .Unknown
+}
+
+/// The height of the air above the highest solid block at a block position, or `TerrainNoise.y_min` if
+/// there is none. `TerrainNoise.generate_region` is faster for more than a few positions.
+@overflow(wrap)
+pub fn TerrainNoise.surface_height(noise: TerrainNoise, x: i32, z: i32) -> i32 {
+    let width = noise.cell_width()
+    let area = Area { x: floor_div(x, width), z: floor_div(z, width), width: 2, height: 2 }
+    let corners: [TerrainColumn; 4] = [TerrainColumn { x: 0, z: 0 }; 4]
+    noise.prepare_columns(mut corners, area)
+    let len: u64 = if noise.y_min() < 0 { 49 } else { 33 }
+    let solid: Vec<[u8; 64]> = Vec.filled(len, [0u8; 64])
+    let grid = new_corner_grid(area.len(), len)
+    let columns = CellColumns { start: 0, stride_x: 2, stride_z: 1 }
+    let shape = CellShape { width, height: noise.cell_height(), order_1_18: noise.generator.version >= Version.V1_18 }
+    let found = noise.generate_cells(mut solid, mut grid, corners, columns, 0, shape, true)
+    noise.y_min() + found[((x - area.x * width) * width + z - area.z * width).to_u64()]
 }
 
 /// How `generate_column` turns four density columns into blocks.

@@ -86,7 +86,6 @@ fn viable_kind(mut o: std.bytes.Bytes, g: cubiomes.Generator, m: u64, s: u64, k:
     let h = HASH
     let n: i32 = 0
     let ok: i32 = 0
-    let terrain: i32 = 0
     for i in -r..r { for j in -r..r {
         if cubiomes.structure_attempt(kind, g.version, g.seed, i, j) is .Some(p) {
             n += 1
@@ -96,14 +95,9 @@ fn viable_kind(mut o: std.bytes.Bytes, g: cubiomes.Generator, m: u64, s: u64, k:
                 mix_i32(mut h, found ?? 0)
                 for w in [1i32, 2i32, 35i32, 12i32, 5i32] { mix_i32(mut h, g.structure_biome(kind, p.x, p.z, .Some(w)) ?? 0) }
             } else { mix_i32(mut h, bit(found.is_some())) }
-            if k == 1 || k == 2 || k == 9 {
-                let t = bit(g.structure_fits_terrain(kind, p.x, p.z))
-                mix_i32(mut h, t)
-                terrain += t
-            }
         }
     } }
-    o.push_str("W ${m + 1} $s $k $n $ok $terrain $h\n")
+    o.push_str("W ${m + 1} $s $k $n $ok $h\n")
 }
 fn viable_cities(mut o: std.bytes.Bytes, mut g: cubiomes.Generator, m: u64, s: u64, seed: u64) {
     g.set_seed(.End, seed)

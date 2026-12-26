@@ -190,7 +190,6 @@ fn ops_structures(only: str) needs { std.sys.Stdio } {
             let g = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
             g.set_seed(config.dimension, 5)
             measure(only, "viable.$name", 200) { i => (g.structure_biome(KINDS[k], i.to_i32() * 160, 1600, .None) ?? -9).to_u32().to_u64() }
-            if k == 1 || k == 2 || k == 9 { measure(only, "fits.$name", 50) { i => bit(g.structure_fits_terrain(KINDS[k], i.to_i32() * 1600, 1600)).to_u64() } }
         }
     }
     measure(only, "slime", 200000) { i => bit(cubiomes.is_slime_chunk(5, i.to_i32(), 7)).to_u64() }
@@ -312,7 +311,7 @@ fn runs(only: str, names: [str]) -> bool {
 }
 pub fn time_main(only: str) needs { std.sys.Stdio } {
     let other = ["loot", "blacksmith", "image", "rectangle", "quad", "afk"]
-    let structures = ["pieces", "attempt", "variant", "viable", "fits", "slime", "mineshafts", "city"]
+    let structures = ["pieces", "attempt", "variant", "viable", "slime", "mineshafts", "city"]
     let terrain = ["terrain", "seed", "level", "caves", "fossil", "end", "nether.fossil", "veins"]
     let generate = ["gen", "point", "seed", "heights", "nether.volume"]
     if runs(only, generate) { ops_generate(only) }
