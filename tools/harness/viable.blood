@@ -1,0 +1,142 @@
+namespace harness
+const VARIANT_BIOMES: [i32; 39] = [-1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 21, 24, 29, 30, 35, 37, 44, 46, 48, 129, 132, 149, 155, 168, 170, 171, 173, 174, 177, 178, 179, 180, 181, 182, 184, 185, 186]
+const TABLE_LAYERS: [u8; 16] = [14, 19, 20, 21, 22, 24, 25, 29, 30, 33, 34, 35, 47, 48, 55, 56]
+fn has_config(k: u64, v: cubiomes.Version) -> bool { cubiomes.StructureConfig.of(KINDS[k], v).is_some() }
+@overflow(wrap)
+fn viable_variants(mut o: std.bytes.Bytes) {
+    for m in 0..36u64 { for k in 0..27u64 {
+        if !has_config(k, version_at(m)) { continue }
+        let h = HASH
+        let n: i32 = 0
+        for b in VARIANT_BIOMES { for i in 0..60i32 {
+            let seed = i.to_u64() * GOLDEN_SEED * (i % 3).to_u64() + i.to_u64()
+            let x = (i * 7919 % 4001 - 2000) * 16 * (1 + i % 4 * 20) + (i & 15)
+            let z = (i * 104729 % 3001 - 1500) * 16 * (1 + i % 4 * 20) + (i * 5 & 15)
+            if cubiomes.StructureVariant.of(KINDS[k], version_at(m), seed, x, z, b) is .Some(v) {
+                n += 1
+                for q in [bit(v.is_abandoned), bit(v.is_giant), bit(v.is_underground), bit(v.has_air_pocket), bit(v.has_basement), bit(v.is_cracked), v.size, v.start & 255, v.biome, v.rotation, bit(v.is_mirrored), v.offset.x, v.offset.y, v.offset.z, v.extent.x, v.extent.y, v.extent.z] { mix_i32(mut h, q) }
+            } else { mix_i32(mut h, -1) }
+        } }
+        o.push_str("V ${m + 1} $k $n $h\n")
+    } }
+    for m in 1..36u64 {
+        if version_at(m) >= cubiomes.Version.V1_14 { break }
+        let h = HASH
+        for i in 0..2000i32 {
+            let r = cubiomes.village_houses(version_at(m), i.to_u64() * GOLDEN_SEED, i * 13 - 9000, i * -7 + 500)
+            let q = r.0
+            for c in [q.small_houses, q.churches, q.libraries, q.wood_huts, q.butchers, q.large_farms, q.small_farms, q.blacksmiths, q.large_houses] { mix_i32(mut h, c) }
+            mix(mut h, r.1.state)
+        }
+        o.push_str("H ${m + 1} $h\n")
+    }
+}
+fn viable_tables(mut o: std.bytes.Bytes) {
+    for m in 0..36u64 {
+        let v = version_at(m)
+        for k in 1..27u64 {
+            if k == 23 || k == 17 || !has_config(k, v) { continue }
+            let h = HASH
+            for b in -1..200i32 { mix_i32(mut h, bit(cubiomes.is_viable_structure_biome(KINDS[k], v, b))) }
+            o.push_str("F ${m + 1} $k $h\n")
+        }
+        if m == 0 || v >= cubiomes.Version.V1_18 {
+            let a = cubiomes.available_biomes(v, 56, false)
+            o.push_str("A ${m + 1} ${a.low} ${a.high}\n")
+            continue
+        }
+        for l in TABLE_LAYERS { for f in 0..2i32 {
+            if l >= 21 && l != 48 && !cubiomes.can_biome_generate(v, l, 1, false) { continue }
+            let a = cubiomes.available_biomes(v, l, f == 1)
+            o.push_str("B ${m + 1} $l $f ${a.low} ${a.high}\n")
+            let h = HASH
+            for i in 0..200i32 { for s in 0..2i32 {
+                if s == 1 && (i > 5 || l > 20) { continue }
+                let p = cubiomes.potential_biomes(v, l, if s == 1 { i | 0xf00 } else { i }, f == 1)
+                mix(mut h, p.low)
+                mix(mut h, p.high)
+            } }
+            o.push_str("P ${m + 1} $l $f $h\n")
+        } }
+    }
+}
+@overflow(wrap)
+fn viable_positions(mut o: std.bytes.Bytes, part: u64) {
+    for m in 1..36u64 {
+        if (m + 1) % 8 != part { continue }
+        let v = version_at(m)
+        let g = cubiomes.Generator.new(v, cubiomes.GeneratorOptions {})
+        for s in 0..3u64 {
+            let seed = s * s * GOLDEN_SEED + s * 12345
+            for k in 1..27u64 {
+                if cubiomes.StructureConfig.of(KINDS[k], v) is .Some(c) {
+                    if c.dimension == cubiomes.Dimension.End && m < 2 { continue }
+                    g.set_seed(c.dimension, seed)
+                    viable_kind(mut o, g, m, s, k, c.region_size)
+                }
+            }
+            if v >= cubiomes.Version.V1_9 { viable_cities(mut o, mut g, m, s, seed) }
+            if v >= cubiomes.Version.V1_16_1 { viable_fossils(mut o, v, m, s, seed) }
+        }
+    }
+}
+fn viable_kind(mut o: std.bytes.Bytes, g: cubiomes.Generator, m: u64, s: u64, k: u64, size: i32) {
+    let kind = KINDS[k]
+    let r: i32 = if kind == cubiomes.StructureKind.Monument || kind == cubiomes.StructureKind.Mansion { 8 } else if kind == cubiomes.StructureKind.EndIsland { 0 } else if size == 1 { 14 } else { 7 }
+    let h = HASH
+    let n: i32 = 0
+    let ok: i32 = 0
+    let terrain: i32 = 0
+    for i in -r..r { for j in -r..r {
+        if cubiomes.structure_attempt(kind, g.version, g.seed, i, j) is .Some(p) {
+            n += 1
+            let found = g.structure_biome(kind, p.x, p.z, .None)
+            ok += bit(found.is_some())
+            if kind == cubiomes.StructureKind.Village {
+                mix_i32(mut h, found ?? 0)
+                for w in [1i32, 2i32, 35i32, 12i32, 5i32] { mix_i32(mut h, g.structure_biome(kind, p.x, p.z, .Some(w)) ?? 0) }
+            } else { mix_i32(mut h, bit(found.is_some())) }
+            if k == 1 || k == 2 || k == 9 {
+                let t = bit(g.structure_fits_terrain(kind, p.x, p.z))
+                mix_i32(mut h, t)
+                terrain += t
+            }
+        }
+    } }
+    o.push_str("W ${m + 1} $s $k $n $ok $terrain $h\n")
+}
+fn viable_cities(mut o: std.bytes.Bytes, mut g: cubiomes.Generator, m: u64, s: u64, seed: u64) {
+    g.set_seed(.End, seed)
+    let sn = cubiomes.SurfaceNoise.new(.End, seed, g.version)
+    let h = HASH
+    let n: i32 = 0
+    for i in 0..900i32 {
+        let q = g.end_city_height(sn, (i % 30 - 15) * 320 + 1000, (i / 30 - 15) * 320 - 800) ?? 0
+        if q != 0 { n += 1 }
+        mix_i32(mut h, q)
+    }
+    o.push_str("E ${m + 1} $s $n $h\n")
+}
+fn viable_fossils(mut o: std.bytes.Bytes, v: cubiomes.Version, m: u64, s: u64, seed: u64) {
+    let noise = cubiomes.BlendedNoise.new(seed, .Nether, v)
+    let h = HASH
+    let n: i32 = 0
+    let ghasts: i32 = 0
+    for i in 0..900i32 {
+        let cx = i * 31 - 14000
+        let cz = i * -17 + 7000
+        if cubiomes.StructureVariant.of(.NetherFossil, v, seed, cx * 16, cz * 16, -1) is .Some(f) {
+            if noise.fossil_height(v, cx, cz, f) is .Some(y) {
+                n += 1
+                mix_i32(mut h, y)
+                let q = bit(f.has_dried_ghast(seed, cx, cz, y))
+                mix_i32(mut h, q)
+                ghasts += q
+            } else { mix_i32(mut h, 0) }
+        }
+    }
+    o.push_str("N ${m + 1} $s $n $ghasts $h\n")
+}
+fn viable_main(mut o: std.bytes.Bytes, part: u64) {
+    if part == 0 { viable_variants(mut o) } else if part == 1 { viable_tables(mut o) } else { viable_positions(mut o, part - 2) }
+}

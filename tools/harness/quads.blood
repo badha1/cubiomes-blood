@@ -1,0 +1,111 @@
+namespace harness
+@overflow(wrap)
+fn quads_main(mut o: std.bytes.Bytes, part: u64) {
+    let hut_kind: cubiomes.StructureKind = .SwampHut
+    let .Some(hut) = cubiomes.StructureConfig.of(hut_kind, cubiomes.Version.V1_21_11) else { return }
+    let .Some(check) = cubiomes.QuadBaseCheck.of(hut_kind, hut, 128) else { return }
+    if part == 0 {
+        for l in 0..129u64 { for i in 0..200000u64 {
+            let s = ((i * GOLDEN_SEED >> 36) << 20) | ((cubiomes.QUAD_LOW_20_POINT[l] - hut.salt.to_u64()) & 0xfffff)
+            if check.radius(s) is .Some(r) { o.push_str("$l $s ${r.to_bits()} ${bit(cubiomes.is_classic_quad_base(hut, s))}\n") }
+        } }
+    }
+    if part == 1 || part == 2 {
+        let versions: [cubiomes.Version; 5] = [.V1_12, .V1_15, .V1_17, .V1_21_11, .V26_4]
+        let radii: [i32; 4] = [100, 128, 200, 256]
+        for k in 0..27u64 {
+            if k % 2 != part - 1 || k == 14 || k == 15 || k == 16 || k == 17 || k == 20 || k == 22 || k == 23 { continue }
+            for m in 0..5u64 {
+                if cubiomes.StructureConfig.of(KINDS[k], versions[m]) is .Some(c) {
+                    for q in 0..4u64 {
+                        let n: u64 = 0
+                        let h = HASH
+                        if cubiomes.QuadBaseCheck.of(KINDS[k], c, radii[q]) is .Some(rule) {
+                            for i in 0..300000u64 {
+                                let s = i * GOLDEN_SEED >> 16
+                                if rule.radius(s) is .Some(r) { n += 1; mix(mut h, s); mix(mut h, r.to_bits().to_u64()) }
+                            }
+                        }
+                        o.push_str("$k $m $q $n $h\n")
+                    }
+                }
+            }
+        }
+    }
+    if part == 3 {
+        let low = cubiomes.LowBits { bits: [], bit_count: 20 }
+        for l in cubiomes.QUAD_LOW_20_POINT { low.bits.push(l - hut.salt.to_u64()) }
+        let low_16 = cubiomes.LowBits { bits: [0x3f18 - hut.salt.to_u64(), 0x9a0a - hut.salt.to_u64()], bit_count: 16 }
+        let .Some(wide) = cubiomes.QuadBaseCheck.of(hut_kind, hut, 200) else { return }
+        for s in 0..20u64 {
+            let area = cubiomes.Area { x: -3000 + s.to_i32() * 50, z: -2000, width: 4000, height: 3000 }
+            let found = check.scan(s * GOLDEN_SEED & 0xffffffffffff, low, area, if s % 4 == 3 { 5 } else { 1000 })
+            o.push_str("S $s ${found.len()}\n")
+            for p in found { o.push_str("${p.x} ${p.z}\n") }
+            let more = wide.scan(s * GOLDEN_SEED & 0xffffffffffff, low_16, cubiomes.Area { x: -300, z: -200, width: 400, height: 3000 }, 1000)
+            o.push_str("T $s ${more.len()}\n")
+            for p in more { o.push_str("${p.x} ${p.z}\n") }
+        }
+        for i in 0..1048576u64 {
+            if cubiomes.QuadHutClass.of(i) is .Some(class) {
+                let n: i32 = match class { .Ideal => 1, .Classic => 2, .Normal => 3, .Barely => 4 }
+                o.push_str("c ")
+                push_hex(mut o, i)
+                o.push_str(" $n\n")
+            }
+        }
+    }
+    if part == 6 {
+        let bases: [u64; 10] = [26102803108, 28136865807766, 56326584085156, 84451739656358, 112575450987926, 140592933855398, 168891635556518, 197045345921700, 225239158565540, 253277711706788]
+        let low = cubiomes.LowBits { bits: [], bit_count: 20 }
+        for l in cubiomes.QUAD_LOW_20_POINT { low.bits.push(l - hut.salt.to_u64()) }
+        let salt = hut.salt.to_u64()
+        let low_16 = cubiomes.LowBits { bits: [0x3f18 - salt, 0x9a0a - salt, 0x751a - salt, 0x520a - salt], bit_count: 16 }
+        let .Some(wide) = cubiomes.QuadBaseCheck.of(hut_kind, hut, 200) else { return }
+        for i in 0..10 {
+            let s = cubiomes.move_structure(bases[i], i.to_i32() * 77 - 300, i.to_i32() * 31 - 100)
+            for k in 0..2u64 {
+                let found = if k == 1 {
+                    wide.scan(s, low_16, cubiomes.Area { x: -300, z: -200, width: 700, height: 500 }, 1000)
+                } else {
+                    check.scan(s, low, cubiomes.Area { x: -3000, z: -2000, width: 6000, height: 4000 }, 1000)
+                }
+                o.push_str("Q $i $k ${found.len()}\n")
+                for p in found { o.push_str("${p.x} ${p.z}\n") }
+            }
+        }
+    }
+    if part == 4 {
+        let sizes: [cubiomes.QuadSize; 4] = [
+            cubiomes.QuadSize { x: 8, y: 8, z: 10 }, cubiomes.QuadSize { x: 8, y: 51, z: 10 }
+            cubiomes.QuadSize { x: 72, y: 54, z: 72 }, cubiomes.QuadSize { x: 58, y: 23, z: 58 }
+        ]
+        for i in 0..400i32 {
+            let spread = if i % 4 > 1 { 60 + i % 50 } else { 100 + i % 120 }
+            let h = (i + 1).to_u64() * GOLDEN_SEED
+            let p: [cubiomes.Pos; 4] = [cubiomes.Pos {}; 4]
+            for j in 0..4u64 {
+                h = (h ^ (h >> 29)) * GOLDEN_SEED
+                p[j].x = (h >> 40).to_i32() % 40 + (if j & 1 != 0 { spread } else { 0 }) - 7000 * (i % 3)
+                p[j].z = ((h >> 20) & 0xfffff).to_i32() % 40 + (if j & 2 != 0 { spread } else { 0 }) - 5000
+            }
+            let r = cubiomes.optimal_afk(p, sizes[(i % 4).to_u64()])
+            o.push_str("$i ${r.pos.x} ${r.pos.z} ${r.spaces}\n")
+        }
+    }
+}
+fn push_hex(mut o: std.bytes.Bytes, n: u64) {
+    let started = false
+    for i in 0..16u64 {
+        let d = (n >> (60 - 4 * i)) & 15
+        if d != 0 { started = true }
+        if started { o.push_byte(std.text.byte("0123456789abcdef", d)) }
+    }
+}
+fn quads_search(mut o: std.bytes.Bytes) needs { std.tasks.Tasks } {
+    let kind: cubiomes.StructureKind = .SwampHut
+    let .Some(hut) = cubiomes.StructureConfig.of(kind, cubiomes.Version.V1_21_11) else { return }
+    let .Some(check) = cubiomes.QuadBaseCheck.of(kind, hut, 128) else { return }
+    let low = cubiomes.LowBits.for_salt(cubiomes.QUAD_LOW_20_IDEAL, hut.salt)
+    for s in cubiomes.search_seeds(cubiomes.SeedSpace { low_bits: .Some(low) }, check) { o.push_str("$s\n") }
+}

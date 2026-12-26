@@ -1,0 +1,7 @@
+/// `harness`: compares the library with the C version, and measures how fast it is.
+Package {
+    name: "harness"
+    entry: "harness.main"
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    deps: [Dep { name: "cubiomes", caps: [.Fs, .Scheduler] }]
+}

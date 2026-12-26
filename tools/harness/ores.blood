@@ -1,0 +1,48 @@
+namespace harness
+fn ores_main(mut o: std.bytes.Bytes, part: u64) {
+    for m in 15..=36u64 {
+        let v = version_at(m - 1)
+        if m % 8 != part || v < cubiomes.Version.V1_13 { continue }
+        ores_configs(mut o, m, v)
+        for d in 0..2i32 { for s in 0..4u64 { ores_world(mut o, m, d - 1, s) } }
+    }
+}
+@overflow(wrap)
+fn ores_configs(mut o: std.bytes.Bytes, m: u64, v: cubiomes.Version) {
+    let h = HASH
+    for ore in ORE_LIST { for b in -1..256i32 {
+        if b >= 0 && !cubiomes.Biome.exists(v, b) { continue }
+        if cubiomes.OreConfig.of(ore, v, b) is .Some(c) {
+            mix(mut h, 1)
+            for x in [c.index, c.step, c.size, c.count, block_index(c.block), dimension_index(c.dimension())] { mix_i32(mut h, x) }
+            for x in BLOCK_LIST { if c.replaces.has(x) { mix(mut h, 1) } }
+            mix(mut h, c.discard_chance.to_bits().to_u64())
+        } else { mix(mut h, 0) }
+        if b >= 0 { mix_i32(mut h, bit(cubiomes.is_viable_ore_biome(ore, v, b))) }
+    } }
+    o.push_str("c $m $h\n")
+}
+@overflow(wrap)
+fn ores_world(mut o: std.bytes.Bytes, m: u64, d: i32, s: u64) {
+    let v = version_at(m - 1)
+    let seed = s * GOLDEN_SEED + s * 12345
+    let g = cubiomes.Generator.new(v, cubiomes.GeneratorOptions {})
+    g.set_seed(dimension_at(d), seed)
+    let surface = Option.Some(cubiomes.SurfaceNoise.new(dimension_at(d), seed, v))
+    for i in 0..12i32 {
+        let far = if i > 0 { 1 + i % 4 * 20 } else { 0 }
+        let x = (i * 7919 % 4001 - 2000) * far
+        let z = (i * 104729 % 3001 - 1500) * far
+        let b = g.ore_biome(x, z, i * 9 - 40)
+        for k in 0..ORE_LIST.len() {
+            if cubiomes.OreConfig.of(ORE_LIST[k], v, b) is .Some(c) {
+                if dimension_index(c.dimension()) != d { continue }
+                let l = g.ores(surface, c, x, z)
+                let h = HASH
+                for p in l { mix_i32(mut h, p.x); mix_i32(mut h, p.y); mix_i32(mut h, p.z) }
+                o.push_str("o $m $d $s $i $b $k ${l.len()} $h\n")
+            }
+        }
+    }
+}
+const ORE_LIST: [cubiomes.Ore; 46] = [.Andesite, .Blackstone, .BuriedDiamond, .BuriedLapis, .Clay, .Coal, .Copper, .Deepslate, .DeltasGold, .DeltasQuartz, .Diamond, .Diorite, .Dirt, .Emerald, .ExtraGold, .Gold, .Granite, .Gravel, .Infested, .Iron, .Lapis, .LargeCopper, .LargeDebris, .LargeDiamond, .LowerAndesite, .LowerCoal, .LowerDiorite, .LowerGold, .LowerGranite, .LowerRedstone, .Magma, .MediumDiamond, .MiddleIron, .NetherGold, .NetherGravel, .NetherQuartz, .Redstone, .SmallDebris, .SmallIron, .SoulSand, .Tuff, .UpperAndesite, .UpperCoal, .UpperDiorite, .UpperGranite, .UpperIron]

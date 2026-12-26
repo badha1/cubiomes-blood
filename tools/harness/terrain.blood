@@ -1,0 +1,72 @@
+namespace harness
+const CHUNKS: [[i32; 2]; 4] = [[0, 0], [-38, -64], [23175, 2], [-187504, 181252]]
+@overflow(wrap)
+fn fnv_f64(cells: [f64]) -> u64 {
+    let h: u64 = 1469598103934665603
+    for c in cells { h = (h ^ bits(c)) * 1099511628211 }
+    h
+}
+@overflow(wrap)
+fn fnv_u8(cells: [u8]) -> u64 {
+    let h: u64 = 1469598103934665603
+    for c in cells { h = (h ^ c.to_u64()) * 1099511628211 }
+    h
+}
+fn zeros_u8(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+@overflow(wrap)
+pub fn terrain_main(mut o: std.bytes.Bytes) {
+    for m in 1..36u64 {
+        let v = version_at(m)
+        for d in -1..2i32 {
+            if d == 1 && v < cubiomes.Version.V1_9 { continue }
+            if d == -1 && v < cubiomes.Version.V1_16_1 { continue }
+            for s in 0..2u64 {
+                let t = cubiomes.TerrainNoise.new(v, cubiomes.GeneratorOptions { large_biomes: s == 1 && m > 0 })
+                t.set_seed(dimension_at(d), s * GOLDEN_SEED)
+                let top: i32 = if v >= cubiomes.Version.V1_18 && d == 0 { 48 } else { 32 }
+                for p in 0..4u64 {
+                    let cw = 16 / t.cell_width()
+                    for i in 0..4i32 {
+                        let col: [f64; 49] = [0.0; 49]
+                        let n = (top - i + 1).to_u64()
+                        t.sample_column(mut col[0..n], CHUNKS[p][0] * cw + i * 3, CHUNKS[p][1] * cw - i * 7, i)
+                        o.push_str("C ${m + 1} $d $s $p $i ${fnv_f64(col[0..n])}\n")
+                    }
+                    for f in 0..2i32 {
+                        let r = cubiomes.TerrainRegion { chunk_x: CHUNKS[p][0], chunk_z: CHUNKS[p][1], chunks_x: 1 + f, chunks_z: 2 - f, cell_y_min: f * 3, cell_y_max: top - f * 2 }
+                        let n = (r.chunks_x * r.chunks_z * 256).to_u64()
+                        let b = zeros_u8(n * ((r.cell_y_max - r.cell_y_min) * t.cell_height()).to_u64())
+                        let ys = zeros(n)
+                        t.generate_region(mut b, mut ys, r, f == 1)
+                        o.push_str("R ${m + 1} $d $s $p $f ${fnv_u8(b)} ${fnv(ys)}\n")
+                    }
+                    if top == 48 {
+                        if t.caves is .Some(c) {
+                            for i in 0..60i32 {
+                                let x = CHUNKS[p][0] * 16 + i * i * 3
+                                let z = CHUNKS[p][1] * 16 - i * 29
+                                let y = i * 7 - 70
+                                let r = c.sample_spaghetti_roughness(x, y, z)
+                                let e = c.sample_entrances(x, y, z, r)
+                                o.push_str("N ${m + 1} $s $p $i ${t.preliminary_surface_level(x, z)}")
+                                let a: [f64; 13] = [
+                                    r, e, c.sample_spaghetti_2d_thickness(x, y, z), c.sample_spaghetti_2d(x, y, z), c.sample_spaghetti_3d(x, y, z),
+                                    c.sample_cave_entrance(x, y, z), c.sample_cave_layer(x, y, z),
+                                    t.sample_sloped_cheese(x, y, z, cubiomes.TerrainShape { depth: 0.1, factor: 4.0, jagged: 0.2 }),
+                                    c.sample_cave_cheese(x, y, z, 1.7), c.sample_pillars(x, y, z), c.sample_noodle(x, y, z),
+                                    c.sample_underground(x, y, z, r, e, 2.0), c.sample_final_density(x, y, z, r, e, i.to_f64() * 0.1 - 1.0),
+                                ]
+                                for q in a { o.push_str(" ${bits(q)}") }
+                                o.push_str("\n")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

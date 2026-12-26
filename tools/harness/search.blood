@@ -1,0 +1,173 @@
+namespace harness
+fn mix_f64(mut h: u64, v: f64) { mix(mut h, v.to_bits()) }
+@overflow(wrap)
+fn search_filters(mut o: std.bytes.Bytes, m: u64) {
+    let v = version_at(m)
+    let is_new = v >= cubiomes.Version.V1_18
+    let g = cubiomes.Generator.new(v, cubiomes.GeneratorOptions {})
+    let n: i32 = 0
+    let ok: i32 = 0
+    let approx: i32 = 0
+    let h = HASH
+    let pool: Vec<i32> = Vec.new()
+    for q in 0..192i32 { if cubiomes.Biome.is_overworld(v, q) { pool.push(q) } }
+    for i in 0..4000u64 {
+        let r = i * GOLDEN_SEED + m + 1
+        r = r ^ (r >> 29)
+        r = r * 0xBF58476D1CE4E5B9
+        r = r ^ (r >> 32)
+        let required: Vec<i32> = Vec.new()
+        let excluded: Vec<i32> = Vec.new()
+        let any: Vec<i32> = Vec.new()
+        for q in 0..(r >> 1) % 3 { required.push(pool[(r >> (9 + q * 6)) % pool.len()]) }
+        if (r >> 3) % 4 == 0 { for q in 0..(r >> 5) % 2 + 1 { excluded.push(pool[(r >> (21 + q * 6)) % pool.len()]) } }
+        if (r >> 7) % 3 == 0 { for q in 0..3u64 { any.push(pool[(r >> (33 + q * 6)) % pool.len()]) } }
+        if required.len() + excluded.len() + any.len() == 0 { continue }
+        let sc: u64 = if is_new || m == 0 && (r >> 51) % 5 == 0 { 1 } else { (r >> 51) % 5 }
+        let w = 1 + ((r >> 54) % (if is_new { 12 } else { 40 })).to_i32() * (if sc == 0 { 3 } else { 1 })
+        let z = 1 + ((r >> 59) % 20).to_i32()
+        if is_new && i > 300 { break }
+        if is_new && i % 10 == 0 {
+            w = 20
+            z = 24
+        }
+        let range = cubiomes.Range { scale: SCALES[sc], x: (i * 37 % 2000).to_i32() - 1000, z: (i * 91 % 3000).to_i32() - 1500, size_x: w, size_z: z, y: if is_new { 16 } else { 0 } }
+        let f = cubiomes.BiomeFilter.new(required, excluded, any, false, false)
+        g.set_seed(.Overworld, r * 7)
+        let a = bit(g.has_biomes(range, f))
+        n += 1
+        ok += a
+        mix_i32(mut h, a)
+        if v >= cubiomes.Version.V1_7 && !is_new {
+            if g.overworld is .Layered(stack) {
+                let b = bit(stack.may_have_biomes(r * 7, range.scale, range.area(), f) && a == 1)
+                mix_i32(mut h, b)
+                approx += b
+            }
+        }
+    }
+    o.push_str("Q ${m + 1} $n $ok $approx $h\n")
+}
+@overflow(wrap)
+fn search_centers(mut o: std.bytes.Bytes, m: u64) {
+    let v = version_at(m)
+    let is_new = v >= cubiomes.Version.V1_18
+    let g = cubiomes.Generator.new(v, cubiomes.GeneratorOptions {})
+    let ids = [1i32, 2i32, 4i32, 5i32, 6i32, 14i32, 21i32, 3i32, 7i32, 24i32, 37i32, 177i32, 175i32]
+    for s in 0..2u64 {
+        g.set_seed(.Overworld, s * GOLDEN_SEED + m + 1)
+        for q in 0..13u64 {
+            if !cubiomes.Biome.is_overworld(v, ids[q]) { continue }
+            if is_new && q > 6 && q < 11 && s == 1 { continue }
+            for t in [1i32, 3i32] {
+                let range = cubiomes.Range { scale: 4, x: -70 + s.to_i32() * 31, z: -55, size_x: 150, size_z: 110, y: if is_new { 16 } else { 0 } }
+                let found = g.biome_patches(range, ids[q], (q % 3).to_i32() * 10, t, 200)
+                let h = HASH
+                for p in found {
+                    mix_i32(mut h, p.center.x)
+                    mix_i32(mut h, p.center.z)
+                    mix_i32(mut h, p.size)
+                }
+                o.push_str("T ${m + 1} $s ${ids[q]} $t ${found.len()} $h\n")
+            }
+        }
+    }
+    if v >= cubiomes.Version.V1_7 && !is_new {
+        let stack = cubiomes.LayerStack.new(v, false, false)
+        let h = HASH
+        let ok: i32 = 0
+        for i in 0..3000u64 {
+            let n = i.to_i32()
+            let wanted: [i32; 9] = [0; 9]
+            wanted[i % 5] = n % 3
+            wanted[(i / 5) % 5] = -(n % 2)
+            if i % 7 == 0 { wanted[6 + i % 3] = 1 }
+            stack.set_seed(i * GOLDEN_SEED)
+            let r = bit(stack.has_temperatures(cubiomes.Area { x: n % 9 - 4, z: n % 5 - 2, width: 2 + n % 3, height: 3 }, wanted))
+            ok += r
+            mix_i32(mut h, r)
+        }
+        o.push_str("K ${m + 1} $ok $h\n")
+    }
+}
+@overflow(wrap)
+fn search_climates(mut o: std.bytes.Bytes, m: u64) {
+    let v = version_at(m)
+    let g = cubiomes.Generator.new(v, cubiomes.GeneratorOptions {})
+    let parameters = [cubiomes.Climate.Temperature, cubiomes.Climate.Humidity, cubiomes.Climate.Continentalness, cubiomes.Climate.Erosion, cubiomes.Climate.Weirdness]
+    let sizes = [(5i32, 7i32), (40i32, 40i32), (300i32, 200i32), (1000i32, 1500i32), (1i32, 3000i32)]
+    for s in 0..3u64 {
+        g.set_seed(.Overworld, s * GOLDEN_SEED)
+        if g.overworld is .Climate(noise) {
+            for p in 0..5u64 { for w in 0..5u64 {
+                let h = HASH
+                let n: i32 = 0
+                let area = cubiomes.Area { x: s.to_i32() * 1000 - 700, z: w.to_i32() * 333 - 800, width: sizes[w].0, height: sizes[w].1 }
+                let r = noise.parameter_range(parameters[p], area) { x, z, q =>
+                    mix_i32(mut h, x)
+                    mix_i32(mut h, z)
+                    mix_f64(mut h, q)
+                    n += 1
+                    n > 100000
+                }
+                if r is .Some(e) {
+                    let k = HASH
+                    mix_f64(mut k, e.0)
+                    mix_f64(mut k, e.1)
+                    o.push_str("R ${m + 1} $s $p $w 0 $n $h $k\n")
+                } else { o.push_str("R ${m + 1} $s $p $w 1 $n $h 0\n") }
+            } }
+        }
+        for i in 0..40i32 {
+            let range = cubiomes.Range { scale: 4, x: i * 300 - 5000, z: i * 77, size_x: 30 + i, size_z: 20 + i * 2, y: 16 }
+            let r = cubiomes.JavaRandom.new(i.to_u64())
+            let q = cubiomes.has_coverage(range, mut r, ((i % 10).to_f64() + 0.5) / 10.0, if i % 2 == 1 { 0.95 } else { 0.99 }) { x, y, z =>
+                let id = g.biome_at(4, x, y, z)
+                if id == 21 { cubiomes.SampleResult.Skip } else if id == 185 { cubiomes.SampleResult.Abort } else if id == 1 || id == 4 { cubiomes.SampleResult.Success } else { cubiomes.SampleResult.Failure }
+            }
+            o.push_str("M ${m + 1} $s $i ${bit(q)} ${r.state}\n")
+        }
+    }
+    let h = HASH
+    for i in 0..256i32 {
+        if !cubiomes.Biome.is_overworld(v, i) { continue }
+        if cubiomes.ClimateLimits.of(v, i) is .Some(l) { for j in 0..6u64 {
+            mix_i32(mut h, l.ranges[j].0)
+            mix_i32(mut h, l.ranges[j].1)
+        } }
+    }
+    o.push_str("L ${m + 1} $h\n")
+    for i in 0..60i32 {
+        let l = cubiomes.CLIMATE_EXTREMES
+        for j in 0..6i32 {
+            let a = (i * 7919 + j * 104729) % 20000 - 10000
+            l.ranges[j.to_u64()] = (a, a + (i * 31 + j * 77) % 5000 * (1 + i % 4))
+        }
+        let b = l.possible_biomes(v)
+        o.push_str("U ${m + 1} $i ${b.low} ${b.high}\n")
+    }
+}
+@overflow(wrap)
+fn search_rectangles(mut o: std.bytes.Bytes) {
+    for i in 0..400u64 {
+        let w = 1 + i % 13
+        let z = 1 + i * 7 % 17
+        let r = i * GOLDEN_SEED
+        let cells: Vec<i32> = Vec.new()
+        for _ in 0..w * z {
+            r = r * 6364136223846793005 + 1442695040888963407
+            cells.push(bit(r >> 60 < 6 + i % 9))
+        }
+        let a = cubiomes.largest_rectangle(cells, w.to_i32(), z.to_i32(), 1) ?? cubiomes.Area { x: 0, z: 0, width: 0, height: 0 }
+        o.push_str("X $i ${a.width * a.height} ${a.x} ${a.z} ${a.width} ${a.height}\n")
+    }
+}
+fn search_main(mut o: std.bytes.Bytes, part: u64) {
+    if part == 0 { search_rectangles(mut o) }
+    for m in 0..36u64 {
+        if (m + 1) % 8 != part { continue }
+        search_filters(mut o, m)
+        search_centers(mut o, m)
+        if version_at(m) >= cubiomes.Version.V1_18 { search_climates(mut o, m) }
+    }
+}

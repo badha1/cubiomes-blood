@@ -1,0 +1,84 @@
+namespace harness
+const PIECE_BIOMES: [i32; 40] = [-1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 21, 24, 29, 30, 35, 37, 44, 46, 48, 129, 132, 149, 155, 168, 170, 171, 173, 174, 177, 178, 179, 180, 181, 182, 184, 185, 186, 187]
+fn mix_str(mut h: u64, s: str) { for i in 0..s.len { mix(mut h, std.text.byte(s, i).to_u64()) } }
+fn show(mut o: std.bytes.Bytes, w: str, m: u64, k: u64, i: i32, pieces: [cubiomes.Piece], boxes: i32, named: bool) {
+    let h = HASH
+    let count: u64 = 0
+    let j = 0u64
+    for p in pieces {
+        {
+            if named { mix_str(mut h, p.name) }
+            if k != 19 && k != 26 { for q in [p.pos.x, p.pos.y, p.pos.z] { mix_i32(mut h, q) } }
+            if boxes > 0 { for q in [p.bounds.min.x, p.bounds.min.y, p.bounds.min.z, p.bounds.max.x, p.bounds.max.y, p.bounds.max.z, p.rotation, p.depth] { mix_i32(mut h, q) } }
+            if boxes == 2 && k != 18 && !(k == 27 && j == 0) { mix_i32(mut h, p.details) }
+            let total = 0u64
+            for c in 0..p.chests.len() {
+                if c >= 4 { break }
+                count += 1
+                let t = HASH
+                mix_str(mut t, p.chests[c].table)
+                mix_i32(mut t, p.chests[c].pos.x)
+                mix_i32(mut t, p.chests[c].pos.z)
+                mix(mut t, p.chests[c].seed)
+                total = add_wrapping(total, t)
+            }
+            mix(mut h, total)
+        }
+        j += 1
+    }
+    o.push_str("$w ${m + 1} $k $i ${pieces.len()} $count $h\n")
+}
+@overflow(wrap)
+fn add_wrapping(a: u64, b: u64) -> u64 { a + b }
+@overflow(wrap)
+fn pieces_main(mut o: std.bytes.Bytes, part: u64) {
+    for m in 0..36u64 {
+        if (m + 1) % 8 != part { continue }
+        let v = version_at(m)
+        for i in 0..40i32 {
+            let seed = i.to_u64() * GOLDEN_SEED * (i % 3).to_u64() + i.to_u64()
+            let x = (i * 7919 % 4001 - 2000) * (1 + i % 4 * 20)
+            let z = (i * 104729 % 3001 - 1500) * (1 + i % 4 * 20)
+            if v >= cubiomes.Version.V1_0 { show(mut o, "p", m, 18, i, cubiomes.fortress_pieces(v, seed, x, z), 3, true) }
+            if v >= cubiomes.Version.B1_8 {
+                show(mut o, "p", m, 27, i, cubiomes.stronghold_pieces(v, seed, x, z), 3, true)
+                show(mut o, "p", m, 15, i, cubiomes.mineshaft_pieces(v, seed, x, z), 3, true)
+            }
+            if v >= cubiomes.Version.V1_9 { show(mut o, "p", m, 21, i, cubiomes.end_city_pieces(seed, x, z), 3, true) }
+        }
+        if v >= cubiomes.Version.V1_0 && v < cubiomes.Version.V1_14 { pieces_villages(mut o, m) }
+        for k in 1..28u64 { pieces_kind(mut o, m, k) }
+    }
+}
+@overflow(wrap)
+fn pieces_villages(mut o: std.bytes.Bytes, m: u64) {
+    let v = version_at(m)
+    let g = cubiomes.Generator.new(v, cubiomes.GeneratorOptions {})
+    for s in 0..4u64 {
+        let seed = s * GOLDEN_SEED + s * 12345
+        g.set_seed(.Overworld, seed)
+        for i in -5..5i32 { for j in -5..5i32 {
+            if cubiomes.structure_attempt(.Village, v, seed, i, j) is .Some(p) {
+                if g.village_pieces(p.x >> 4, p.z >> 4) is .Some(pieces) { show(mut o, "v", m, s, i * 10 + j, pieces, 3, true) }
+            }
+        } }
+    }
+}
+@overflow(wrap)
+fn pieces_kind(mut o: std.bytes.Bytes, m: u64, k: u64) {
+    let v = version_at(m)
+    let kind = cubiomes.StructureKind.Stronghold
+    if k < 27 {
+        if !has_config(k, v) { return }
+        kind = KINDS[k]
+    }
+    let is_simulated = kind == .Fortress || kind == .Mineshaft || kind == .EndCity || kind == .Stronghold
+    for b in 0..(if is_simulated || kind == .Bastion { 1u64 } else { PIECE_BIOMES.len() }) { for i in 0..40i32 {
+        let seed = i.to_u64() * GOLDEN_SEED * (i % 3).to_u64() + i.to_u64()
+        let x = (i * 7919 % 4001 - 2000) * 16 * (1 + i % 4 * 20) + (i & 15)
+        let z = (i * 104729 % 3001 - 1500) * 16 * (1 + i % 4 * 20) + (i * 5 & 15)
+        if cubiomes.structure_pieces(kind, v, seed, x, z, PIECE_BIOMES[b]) is .Some(pieces) {
+            show(mut o, "s", m, k, i + b.to_i32() * 100, pieces, if is_simulated { 2 } else { 0 }, kind != .AbandonedCamp)
+        }
+    } }
+}

@@ -1,0 +1,67 @@
+/// Runs one job of the harness.
+///
+/// A comparison job, such as `layers` or `ores3`, prints results that have to be the same as those of
+/// the C program in `c/` with the same name. `compare.sh` runs them all.
+///
+///     blood run harness.main -- ores3
+///
+/// `time` measures the operations whose name contains the filter, or `all`. It prints the best time
+/// per run in nanoseconds and a checksum of the results, which has to stay the same.
+///
+///     blood run harness.main -- time seed.21
+///
+/// The jobs are dense on purpose: each mirrors its C program line by line.
+namespace harness
+
+pub struct UnknownJob { pub name: str }
+
+pub fn main() fails { std.sys.IoError, UnknownJob } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let arguments = std.os.args()
+        if arguments.len() == 2 && arguments[0] == "time" {
+            time_main(arguments[1])
+            return
+        }
+        if arguments.len() != 1 {
+            std.sys.Stdio.eprintln("usage: harness JOB | harness time FILTER")
+            return
+        }
+        let out = std.bytes.Bytes.new()
+        if !run_job(mut out, arguments[0]) { fail UnknownJob { name: arguments[0].clone() } }
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+/// Whether there is a job with this name.
+fn run_job(mut out: std.bytes.Bytes, name: str) -> bool needs { std.tasks.Tasks } {
+    match name {
+        "gen" => gen_main(mut out)
+        "layers" => layers_main(mut out)
+        "names" => names_main(mut out)
+        "noise" => noise_main(mut out)
+        "terrain" => terrain_main(mut out)
+        // The only job that needs the thread pool.
+        "quads5" => quads_search(mut out)
+        _ => { return run_job_part(mut out, name) }
+    }
+    true
+}
+
+fn run_job_part(mut out: std.bytes.Bytes, name: str) -> bool {
+    for part in 0..16u64 {
+        if name == "loot$part" { loot_main(mut out, part); return true }
+        if part < 10 && name == "viable$part" { viable_main(mut out, part); return true }
+        if part < 8 {
+            if name == "carvers$part" { carvers_main(mut out, part); return true }
+            if name == "fossils$part" { fossils_main(mut out, part); return true }
+            if name == "ores$part" { ores_main(mut out, part); return true }
+            if name == "pieces$part" { pieces_main(mut out, part); return true }
+            if name == "search$part" { search_main(mut out, part); return true }
+        }
+        if part < 7 {
+            if name == "finders$part" { finders_main(mut out, part); return true }
+            if name == "quads$part" { quads_main(mut out, part); return true }
+        }
+    }
+    false
+}

@@ -1,0 +1,62 @@
+namespace harness
+const LOOT_NAMES: [str; 31] = ["barrels/abandoned_camp_barrel","chests/abandoned_camp_common_chest","chests/abandoned_camp_secret_chest","chests/abandoned_mineshaft","chests/bastion_bridge","chests/bastion_other","chests/buried_treasure","chests/desert_pyramid","chests/end_city_treasure","chests/igloo_chest","chests/jungle_temple","chests/jungle_temple_dispenser","chests/nether_bridge","chests/pillager_outpost","chests/ruined_portal","chests/shipwreck_map","chests/shipwreck_supply","chests/shipwreck_treasure","chests/stronghold_corridor","chests/stronghold_crossing","chests/stronghold_library","chests/trial_chambers/reward","chests/trial_chambers/reward_common","chests/trial_chambers/reward_ominous","chests/trial_chambers/reward_ominous_common","chests/trial_chambers/reward_ominous_rare","chests/trial_chambers/reward_ominous_unique","chests/trial_chambers/reward_rare","chests/trial_chambers/reward_unique","chests/underwater_ruin_big","chests/underwater_ruin_small"]
+@overflow(wrap)
+fn mix_name(mut h: u64, s: str) { mix_str(mut h, s)
+    mix(mut h, 255) }
+@overflow(wrap)
+fn mix_stack(mut h: u64, name: str, q: cubiomes.ItemStack) {
+    mix_name(mut h, name)
+    mix_i32(mut h, q.count)
+    mix(mut h, q.enchantments.len())
+    for e in q.enchantments { mix_name(mut h, e.enchantment.name())
+        mix_i32(mut h, e.level) }
+    if q.effect is .Some(e) { mix_name(mut h, e.effect.name())
+        mix_i32(mut h, e.duration_ticks) } else { mix(mut h, 7) }
+}
+@overflow(wrap)
+fn loot_main(mut o: std.bytes.Bytes, part: u64) {
+    if part >= 8 { blacksmith_main(mut o, part - 8)
+        return }
+    for m in 14..36u64 {
+        if (m + 1) % 8 != part { continue }
+        for name in LOOT_NAMES {
+            if cubiomes.LootTable.builtin(name, version_at(m)) is .Some(table) {
+                for k in 0..2u64 {
+                    let h = HASH
+                    for s in 0..(if k == 0 { 20000u64 } else { 2000 }) {
+                        let seed = s * 0x9E3779B97F4A7C15 + 12345
+                        let r = cubiomes.RandomSource.new(if k == 0 { .Java } else { .Xoroshiro }, seed)
+                        let stacks = table.generate(mut r)
+                        mix(mut h, stacks.len())
+                        for q in stacks { mix_stack(mut h, table.item_names[q.item], q) }
+                        if s % 1000 == 999 { o.push_str("${m + 1} $name $k $s $h\n") }
+                    }
+                }
+            }
+        }
+    }
+}
+@overflow(wrap)
+fn blacksmith_main(mut o: std.bytes.Bytes, part: u64) {
+    for m in 0..36u64 {
+        let v = version_at(m)
+        if v < .V1_1 || v >= .V1_14 || (m + 1) % 8 != part { continue }
+        let g = cubiomes.Generator.new(v, cubiomes.GeneratorOptions {})
+        for s in 0..1500u64 {
+            let seed = s * 0x9E3779B97F4A7C15 + 12345
+            g.set_seed(.Overworld, seed)
+            let x = (s * 37 % 400).to_i32() - 200
+            let z = (s * 91 % 300).to_i32() - 150
+            let pieces = g.village_pieces(x, z) ?? []
+            if cubiomes.blacksmith_chest(v, seed, pieces) is .Some(slots) {
+                let h = HASH
+                let n = 0u64
+                for i in 0..27u64 { if slots[i] is .Some(q) { n += 1
+                    mix_name(mut h, "minecraft:${q.item.name(v)}")
+                    mix(mut h, i)
+                    mix_i32(mut h, q.count) } }
+                o.push_str("b ${m + 1} $s $n $h\n")
+            }
+        }
+    }
+}

@@ -1,0 +1,193 @@
+namespace harness
+const KINDS: [cubiomes.StructureKind; 28] = [
+    .Feature, .DesertPyramid, .JungleTemple, .SwampHut, .Igloo, .Village, .OceanRuin, .Shipwreck, .Monument, .Mansion, .Outpost,
+    .RuinedPortal, .RuinedPortalNether, .AncientCity, .Treasure, .Mineshaft, .DesertWell, .Geode, .Fortress, .Bastion, .NetherFossil,
+    .EndCity, .EndGateway, .EndIsland, .TrailRuins, .TrialChambers, .AbandonedCamp, .Stronghold,
+]
+const SALTED: [cubiomes.StructureKind; 16] = [
+    .AbandonedCamp, .Treasure, .Bastion, .DesertPyramid, .Igloo, .OceanRuin, .JungleTemple, .Outpost, .Shipwreck, .RuinedPortal,
+    .Stronghold, .Mineshaft, .RuinedPortalNether, .Fortress, .NetherFossil, .EndCity,
+]
+@overflow(wrap)
+fn mix(mut h: u64, v: u64) { h = (h ^ v) * 1099511628211 }
+fn mix_i32(mut h: u64, v: i32) { mix(mut h, v.to_u32().to_u64()) }
+const HASH: u64 = 1469598103934665603
+fn dimension_index(d: cubiomes.Dimension) -> i32 { match d { .Nether => -1
+    .Overworld => 0
+    .End => 1 } }
+@overflow(wrap)
+fn finders_attempts(mut o: std.bytes.Bytes) {
+    for m in 0..36u64 { for k in 0..28u64 {
+        let version = version_at(m)
+        if cubiomes.StructureConfig.of(KINDS[k], version) is .Some(c) {
+            o.push_str("C ${m + 1} $k ${c.salt} ${c.region_size} ${c.chunk_range} ${dimension_index(c.dimension)}\n")
+            if k == 27 { continue }
+            for s in 0..3u64 {
+                let h = HASH
+                let n: i32 = 0
+                for i in -25..25i32 { for j in -25..25i32 {
+                    if cubiomes.structure_attempt(KINDS[k], version, s * s * GOLDEN_SEED + s, i * (s * s * 40 + 1).to_i32(), j) is .Some(p) {
+                        n += 1
+                        mix_i32(mut h, p.x)
+                        mix_i32(mut h, p.z)
+                    }
+                } }
+                o.push_str("P ${m + 1} $k $s $n $h\n")
+            }
+        } else { o.push_str("C ${m + 1} $k -\n") }
+    } }
+    for m in 0..36u64 { for k in 0..16u64 {
+        let h = HASH
+        for b in 0..200i32 {
+            if cubiomes.structure_salt(SALTED[k], version_at(m), b) is .Some(q) {
+                mix_i32(mut h, q.generation_step)
+                mix_i32(mut h, q.decorator_index)
+            } else { mix_i32(mut h, -1) }
+        }
+        o.push_str("S ${m + 1} $k $h\n")
+    } }
+}
+@overflow(wrap)
+fn finders_seeds(mut o: std.bytes.Bytes) {
+    let h: u64 = 0
+    for i in 0..4000i32 { mix_i32(mut h, bit(cubiomes.is_slime_chunk(i.to_u64() * GOLDEN_SEED, i * 37 - 9000, i * -91 + 77))) }
+    o.push_str("slime $h\n")
+    h = 0
+    for i in 0..4000i32 {
+        let s = i.to_u64() * GOLDEN_SEED
+        mix(mut h, cubiomes.shadow_seed(s))
+        mix(mut h, cubiomes.move_structure(s, i - 300, i * 5))
+        mix(mut h, cubiomes.chunk_random(s, i * 3 - 900, -i).state)
+    }
+    o.push_str("seeds $h\n")
+}
+fn mix_island(mut h: u64, e: cubiomes.EndIsland) {
+    mix_i32(mut h, e.x)
+    mix_i32(mut h, e.y)
+    mix_i32(mut h, e.z)
+    mix_i32(mut h, e.radius)
+}
+@overflow(wrap)
+fn finders_end(mut o: std.bytes.Bytes) {
+    for m in 0..36u64 { for s in 0..3u64 {
+        let version = version_at(m)
+        if version < cubiomes.Version.V1_9 { continue }
+        let seed = s * GOLDEN_SEED
+        let h: u64 = 0
+        let n: i32 = 0
+        if version >= cubiomes.Version.V1_13 { for i in 0..2500i32 {
+            let e = cubiomes.end_islands_in(version, seed, i % 50 + 60, i / 50 - 80)
+            let q = bit(e.0.is_some()) + bit(e.1.is_some())
+            n += q
+            mix_i32(mut h, q)
+            if e.1 is .Some(x) { mix_island(mut h, x) }
+            if e.0 is .Some(x) { mix_island(mut h, x) }
+        } }
+        o.push_str("E ${m + 1} $s $n $h\n")
+        let f = cubiomes.inner_gateways(seed)
+        h = 0
+        for p in f {
+            mix_i32(mut h, p.x)
+            mix_i32(mut h, p.z)
+        }
+        o.push_str("F $h\n")
+        if version < cubiomes.Version.V1_13 { continue }
+        let en = cubiomes.EndNoise.new(version)
+        en.set_seed(seed)
+        let sn = cubiomes.SurfaceNoise.new(cubiomes.Dimension.End, seed, version)
+        let scale: i32 = 1
+        while scale <= 8 {
+            let y = zeros_f32(600)
+            en.raise_to_islands(mut y, seed, cubiomes.Area { x: -1600 / scale, z: 2100 / scale - 3, width: 30, height: 20 }, scale)
+            h = 0
+            for c in y { mix_i32(mut h, (c * 8.0).to_i32()) }
+            o.push_str("Y $scale $h\n")
+            scale *= 2
+        }
+        h = 0
+        n = 0
+        for i in 0..300i32 {
+            let e = bit(en.is_chunk_empty(sn, seed, i % 20 + 70, i / 20 - 60))
+            n += e
+            mix_i32(mut h, e)
+        }
+        o.push_str("X $n $h\n")
+        for i in 0..4u64 {
+            let t = en.gateway_target(sn, seed, f[i])
+            let p = en.linked_gateway(sn, seed, f[i])
+            o.push_str("L ${t.chunk.x} ${t.chunk.z} ${t.block.x} ${t.block.z} ${p.x} ${p.z}\n")
+        }
+    } }
+}
+@overflow(wrap)
+fn finders_world(mut o: std.bytes.Bytes, m: u64, s: u64) {
+    let version = version_at(m)
+    let seed = s * GOLDEN_SEED + s
+    let g = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
+    g.set_seed(cubiomes.Dimension.Overworld, seed)
+    let sh = cubiomes.StrongholdFinder.new(version, seed)
+    o.push_str("A ${m + 1} $s ${sh.approximate.x} ${sh.approximate.z}\n")
+    let count: i32 = if s == 0 && (m + 1) % 5 == 0 { 128 } else { 12 }
+    for i in 0..count {
+        let p = sh.next(g)
+        let left = cubiomes.stronghold_count(version) - sh.index + 1
+        o.push_str("H ${m + 1} $i ${p.x} ${p.z} ${sh.approximate.x} ${sh.approximate.z} $left\n")
+        if left <= 1 { break }
+    }
+    if version > cubiomes.Version.V1_19_2 {
+        sh = cubiomes.StrongholdFinder.new(version, seed)
+        let h: u64 = 0
+        for _ in 0..128 {
+            let p = sh.next_approximate()
+            mix_i32(mut h, p.x)
+            mix_i32(mut h, p.z)
+        }
+        o.push_str("N $h\n")
+    }
+    let e = g.estimate_spawn()
+    let p = g.spawn()
+    o.push_str("W ${m + 1} $s ${e.pos.x} ${e.pos.z} ${p.x} ${p.z}\n")
+    let r = cubiomes.JavaRandom.new(seed)
+    let land = cubiomes.BiomeSet.of([1, 4, 7])
+    let b = g.locate_biome(500 * s.to_i32(), 30, -900, 200, land, mut r)
+    o.push_str("B ${b.pos.x} ${b.pos.z} ${b.passes}\n")
+    land.add(0)
+    land.add(24)
+    let h: u64 = 0
+    for i in 0..40i32 { mix_i32(mut h, bit(g.are_biomes_viable(i * 91 - 1500, 63, i * -57, 10 + i % 30, land, i % 2 == 1))) }
+    o.push_str("V $h\n")
+}
+@overflow(wrap)
+fn finders_veins(mut o: std.bytes.Bytes, m: u64) {
+    for s in 0..3u64 {
+        let veins = cubiomes.OreVeinNoise.new(version_at(m), s * GOLDEN_SEED)
+        let h: u64 = 0
+        let n: [i32; 40] = [0; 40]
+        for i in 0..60000i32 {
+            let b: i32 = if veins.block_at(i % 200 * 3 - 900, i % 113 - 62, i / 97 * 5) is .Some(b) { block_index(b) } else { -1 }
+            n[(b + 1).to_u64()] += 1
+            mix_i32(mut h, b)
+        }
+        o.push_str("O ${m + 1} $h")
+        for i in 1..40u64 { if n[i] != 0 { o.push_str(" ${i - 1}:${n[i]}") } }
+        o.push_str("\n")
+    }
+}
+const BLOCK_LIST: [cubiomes.Block; 30] = [.AncientDebris, .Andesite, .Basalt, .Blackstone, .Clay, .CoalOre, .CopperOre, .Deepslate, .DiamondOre, .Diorite, .Dirt, .EmeraldOre, .GoldOre, .Granite, .Gravel, .InfestedStone, .IronOre, .LapisOre, .MagmaBlock, .Netherrack, .NetherGoldOre, .NetherQuartzOre, .RawCopperBlock, .RawIronBlock, .RedstoneOre, .SoulSand, .Stone, .Tuff, .Calcite, .PackedIce]
+fn block_index(b: cubiomes.Block) -> i32 {
+    for i in 0..30u64 { if BLOCK_LIST[i] == b { return i.to_i32() } }
+    -1
+}
+fn finders_main(mut o: std.bytes.Bytes, part: u64) {
+    if part == 0 {
+        finders_attempts(mut o)
+        finders_seeds(mut o)
+        finders_end(mut o)
+        return
+    }
+    for m in 1..36u64 {
+        if 1 + (m + 1) % 6 != part { continue }
+        for s in 0..3u64 { finders_world(mut o, m, s) }
+        if version_at(m) >= cubiomes.Version.V1_18 { finders_veins(mut o, m) }
+    }
+}

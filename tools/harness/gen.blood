@@ -1,0 +1,153 @@
+namespace harness
+const BLOCKS: [[i32; 2]; 5] = [[0, 0], [-608, -1024], [370800, 32], [-3000064, 2900032], [1056, -2016]]
+const SIZES: [[i32; 3]; 3] = [[17, 9, 1], [1, 1, 1], [8, 12, 5]]
+const SCALES: [i32; 5] = [1, 4, 16, 64, 256]
+const GOLDEN_SEED: u64 = 0x9E3779B97F4A7C15
+fn version_at(m: u64) -> cubiomes.Version { if m < 34 { VERSIONS[m] } else if m == 34 { cubiomes.Version.V26_3 } else { cubiomes.Version.V26_4 } }
+fn dimension_at(d: i32) -> cubiomes.Dimension { if d < 0 { .Nether } else if d == 0 { .Overworld } else { .End } }
+fn bits(x: f64) -> u64 { if x.is_nan() { 1 } else { x.to_bits() } }
+@overflow(wrap)
+fn fnv_f32(cells: [f32]) -> u64 {
+    let h: u64 = 1469598103934665603
+    for c in cells { h = (h ^ c.to_bits().to_u64()) * 1099511628211 }
+    h
+}
+fn zeros_f32(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+@overflow(wrap)
+fn gen_all(mut o: std.bytes.Bytes) {
+    for m in 0..36u64 {
+        for f in 0..8i32 {
+            let version = version_at(m)
+            if f & 2 != 0 && m > 0 { continue }
+            if f & 4 != 0 && (version < cubiomes.Version.V1_13 || version > cubiomes.Version.V1_17) { continue }
+            let g = cubiomes.Generator.new(version, cubiomes.GeneratorOptions { large_biomes: f & 1 != 0, beta_oceans: f & 2 == 0, force_ocean_variants: f & 4 != 0 })
+            for d in -1..2i32 {
+                if d != 0 && f != 0 { continue }
+                if d == 1 && version < cubiomes.Version.V1_0 { continue }
+                for s in 0..3u64 {
+                    let seed = s * s * GOLDEN_SEED
+                    g.set_seed(dimension_at(d), seed)
+                    for k in 0..5u64 {
+                        for a in 0..5u64 {
+                            for q in 0..3u64 {
+                                let r = cubiomes.Range { scale: SCALES[k], x: cubiomes.floor_div(BLOCKS[a][0], SCALES[k]), z: cubiomes.floor_div(BLOCKS[a][1], SCALES[k]), size_x: SIZES[q][0], size_z: SIZES[q][1], y: a.to_i32() * 7 - 9, size_y: SIZES[q][2] }
+                                if m == 0 && q == 0 && k == 0 { r.size_x = 20 }
+                                let b = g.buffer(r)
+                                let _ = g.generate(mut b, r)
+                                o.push_str("G ${m + 1} $f $d $s $k $a $q ${fnv(b[0..r.len()])}\n")
+                            }
+                        }
+                    }
+                    if f < 2 && d != -1 {
+                        for a in 0..5u64 {
+                            let y = zeros_f32(63)
+                            let id = zeros(63)
+                            let ok = g.approximate_heights(.Some(cubiomes.SurfaceNoise.new(dimension_at(d), seed, version)), mut y, mut id, cubiomes.Area { x: cubiomes.floor_div(BLOCKS[a][0], 4), z: cubiomes.floor_div(BLOCKS[a][1], 4), width: 9, height: 7 })
+                            o.push_str("H ${m + 1} $f $d $s $a ${bit(ok)} ${fnv_f32(y)} ${fnv(id)}\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+fn version_index(v: cubiomes.Version) -> u64 {
+    for m in 0..36u64 { if version_at(m) == v { return m } }
+    0
+}
+@overflow(wrap)
+fn gen_noises(mut o: std.bytes.Bytes) {
+    let m = version_index(.V1_9)
+    while m < 36 {
+        let v = version_at(m)
+        for s in 0..3u64 {
+            let en = cubiomes.EndNoise.new(v)
+            en.set_seed(s * 77)
+            let sn = cubiomes.SurfaceNoise.new(.End, s * 77, v)
+            for i in 0..40i32 { o.push_str("${cubiomes.end_surface_height(v, s * 77, i * 57 - 900, i * i * 31 - 1500)}\n") }
+            for i in 0..4i32 {
+                for k in 0..5u64 {
+                    let y = zeros_f32(24 * 17)
+                    let scale = 1i32 << i
+                    en.generate_heights(sn, mut y, cubiomes.Area { x: cubiomes.floor_div(BLOCKS[k][0], scale), z: cubiomes.floor_div(BLOCKS[k][1], scale) - 5, width: 24, height: 17 }, scale, k.to_i32() * 20)
+                    o.push_str("${fnv_f32(y)}\n")
+                }
+            }
+        }
+        m += 2
+    }
+    for s in 0..20u64 {
+        let m = version_index(.V1_16)
+        while m <= version_index(.V1_21_11) {
+            for d in -1..2i32 {
+                let bn = cubiomes.BlendedNoise.new(s * 12345, dimension_at(d), version_at(m))
+                let sn = cubiomes.SurfaceNoise.new(if d == 0 { .Overworld } else { .End }, s * 12345, version_at(m))
+                for i in 0..30i32 {
+                    let x = i * i * 37 - 500 * s.to_i32()
+                    let y = i * 9 - 64
+                    let z = -i * 201 + s.to_i32()
+                    o.push_str("${bits(bn.sample(x, y, z))}\n${bits(sn.sample(x, y, z))}\n${bits(sn.sample_between(x, y, z, -20.0, 20.0))}\n")
+                }
+            }
+            m += 6
+        }
+    }
+}
+@overflow(wrap)
+fn gen_climate(mut o: std.bytes.Bytes) {
+    for m in version_index(.V1_18)..36u64 {
+        for l in 0..2i32 {
+            let v = version_at(m)
+            let bn = cubiomes.BiomeNoise.new(v)
+            bn.set_seed((m + 1) * 999983, l != 0)
+            let dat: u64 = 0
+            for i in 0..400i32 {
+                let x = i * i * 7 - 20000
+                let y = i % 96 - 16
+                let z = 9000 - i * i * 11
+                let np = bn.sample_climate(x, y, z, cubiomes.ClimateOptions { skip_shift: i & 1 != 0, skip_depth: i & 2 != 0 })
+                let id = cubiomes.climate_to_biome(v, np)
+                let id2 = cubiomes.climate_to_biome_from(v, np, mut dat)
+                let p = bn.terrain_parameters(x, z)
+                o.push_str("$id $id2 ${np[0]} ${np[1]} ${np[2]} ${np[3]} ${np[4]} ${np[5]} $dat ${fnv_f32(p)}\n")
+            }
+            for i in 0..60i32 {
+                let q: u64 = 0
+                if i & 1 != 0 { q = dat }
+                let section = bn.chunk_section(i * i - 900, i % 20 - 4, -i * 31, mut q)
+                if i & 1 != 0 { dat = q }
+                o.push_str("${fnv(section)} $q\n")
+            }
+            let kinds: [cubiomes.Climate; 6] = [.Temperature, .Humidity, .Continentalness, .Erosion, .Shift, .Weirdness]
+            for t in 0..6u64 {
+                for n in -1..4i32 {
+                    let limit: Option<u64> = if n <= 0 { .None } else { .Some(n.to_u64()) }
+                    if t == 4 {
+                        bn.set_seed_parameter((m + 1) * 31, l != 0, .Continentalness, limit)
+                        bn.set_seed_parameter((m + 1) * 31, l != 0, .Erosion, limit)
+                        bn.set_seed_parameter((m + 1) * 31, l != 0, .Weirdness, limit)
+                    } else {
+                        bn.set_seed_parameter((m + 1) * 31, l != 0, kinds[t], limit)
+                    }
+                    for i in 0..10i32 {
+                        let x = i.to_f64() * 77.7 - 300.0
+                        let z = i.to_f64() * -1234.5
+                        o.push_str("${bits(if t == 4 { bn.sample_depth(x, z) } else { bn.sample_parameter(kinds[t], x, z) })}\n")
+                    }
+                }
+            }
+        }
+    }
+    for i in -2..260i32 {
+        if cubiomes.Biome.terrain(i) is .Some(t) { o.push_str("1 ${bits(t.depth)} ${bits(t.scale)} ${t.grass}\n") } else { o.push_str("0 0 0 0\n") }
+    }
+}
+pub fn gen_main(mut o: std.bytes.Bytes) {
+    gen_all(mut o)
+    gen_noises(mut o)
+    gen_climate(mut o)
+}

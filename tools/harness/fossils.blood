@@ -1,0 +1,19 @@
+namespace harness
+@overflow(wrap)
+fn fossils_main(mut o: std.bytes.Bytes, part: u64) {
+    for m in 15..=36u64 {
+        let v = version_at(m - 1)
+        if m % 8 != part || v < cubiomes.Version.V1_13 { continue }
+        for s in 0..2u64 {
+            let n = cubiomes.TerrainNoise.new(v, cubiomes.GeneratorOptions {})
+            n.set_seed(.Overworld, s * GOLDEN_SEED + 12345)
+            for t in 0..2i32 { for x in -120..120i32 { for z in -120..120i32 {
+                let kind: cubiomes.FossilKind = if t == 0 { .Diamond } else { .Coal }
+                if n.overworld_fossil(kind, x, z) is .Some(f) {
+                    o.push_str("$m $s $t $x $z | ${f.pos.x} ${f.pos.y} ${f.pos.z}")
+                    if f.shape is .Some(h) { o.push_str(" ${h.rotation} ${h.template} ${h.size.x} ${h.size.y} ${h.size.z} ${h.ore_count}\n") } else { o.push_str(" 0 0 0 0 0 -1\n") }
+                }
+            } } }
+        }
+    }
+}

@@ -1,0 +1,32 @@
+namespace harness
+const CARVERS: [cubiomes.Carver; 7] = [.Canyon, .UnderwaterCanyon, .Cave, .ExtraUndergroundCave, .OceanCave, .UnderwaterCave, .NetherCave]
+@overflow(wrap)
+fn carvers_main(mut o: std.bytes.Bytes, part: u64) {
+    for m in 15..=36u64 {
+        let v = version_at(m - 1)
+        if m % 8 != part || v < cubiomes.Version.V1_13 { continue }
+        let g = cubiomes.Generator.new(v, cubiomes.GeneratorOptions {})
+        for s in 0..3u64 {
+            let seed = s * GOLDEN_SEED + 12345
+            g.set_seed(.Overworld, seed)
+            for i in 0..30i32 {
+                let far = if i > 0 { 1 + i % 4 * 20 } else { 0 }
+                let x = (i * 7919 % 4001 - 2000) * far
+                let z = (i * 104729 % 3001 - 1500) * far
+                let range = cubiomes.Range { scale: 16, x: x - 8, z: z - 8, size_x: 17, size_z: 17 }
+                let b = g.buffer(range)
+                g.generate(mut b, range)
+                let center = g.biome_at(4, x << 2, 0, z << 2)
+                for k in 0..7u64 {
+                    if cubiomes.CarverConfig.of(CARVERS[k], v, center) is .Some(c) {
+                        let started = bit(c.start(seed, x, z).is_some())
+                        let l = c.carve(v, seed, x, z, b[0..289])
+                        let h = HASH
+                        for p in l { mix_i32(mut h, p.x); mix_i32(mut h, p.y); mix_i32(mut h, p.z) }
+                        o.push_str("$m $s $i $k $started ${l.len()} $h\n")
+                    }
+                }
+            }
+        }
+    }
+}

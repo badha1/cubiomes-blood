@@ -1,0 +1,350 @@
+namespace harness
+/// Runs an operation `count` times, three times over, and prints the best time per run and a checksum.
+@overflow(wrap)
+fn measure(only: str, name: str, count: u64, run: (u64) -> u64) needs { std.sys.Stdio } {
+    if only != "all" && !std.text.contains(name, only) { return }
+    let best: u64 = 0xffffffffffffffff
+    let h: u64 = 0
+    for _ in 0..3u64 {
+        h = HASH
+        let start = std.perf.now_ns()
+        for i in 0..count { mix(mut h, run(i)) }
+        best = std.num.min(best, std.perf.now_ns() - start)
+    }
+    std.sys.Stdio.eprintln("$name ${best.to_f64() / count.to_f64()} $h")
+}
+struct Area1 { version: cubiomes.Version, name: str, d: i32, scale: i32, n: i32, m: i32, runs: u64 }
+@overflow(wrap)
+fn ops_generate(only: str) needs { std.sys.Stdio } {
+    let cases = [
+        Area1 { version: .V1_18, name: "18", d: 0, scale: 4, n: 128, m: 1, runs: 4 },
+        Area1 { version: .V26_4, name: "264", d: 0, scale: 4, n: 128, m: 1, runs: 4 },
+        Area1 { version: .V1_21_11, name: "21", d: 0, scale: 4, n: 5, m: 1, runs: 400 },
+        Area1 { version: .V1_21_11, name: "21", d: 0, scale: 4, n: 32, m: 40, runs: 3 },
+        Area1 { version: .V1_21_11, name: "21", d: 0, scale: 16, n: 128, m: 1, runs: 4 },
+        Area1 { version: .V1_21_11, name: "21", d: 0, scale: 64, n: 128, m: 1, runs: 4 },
+        Area1 { version: .V1_21_11, name: "21", d: 0, scale: 256, n: 128, m: 1, runs: 4 },
+        Area1 { version: .V1_21_11, name: "21", d: 0, scale: 1, n: 256, m: 1, runs: 4 },
+        Area1 { version: .V1_21_11, name: "21", d: 0, scale: 1, n: 64, m: 32, runs: 4 },
+        Area1 { version: .V1_16, name: "16", d: -1, scale: 4, n: 256, m: 1, runs: 10 },
+        Area1 { version: .V1_16, name: "16", d: -1, scale: 1, n: 256, m: 1, runs: 10 },
+        Area1 { version: .V1_21_11, name: "21", d: -1, scale: 16, n: 256, m: 1, runs: 10 },
+        Area1 { version: .V1_21_11, name: "21", d: 1, scale: 1, n: 256, m: 1, runs: 10 },
+        Area1 { version: .V1_21_11, name: "21", d: 1, scale: 4, n: 256, m: 1, runs: 10 },
+        Area1 { version: .V1_21_11, name: "21", d: 1, scale: 16, n: 256, m: 1, runs: 10 },
+        Area1 { version: .V1_21_11, name: "21", d: 1, scale: 64, n: 128, m: 1, runs: 10 },
+        Area1 { version: .B1_7, name: "b17", d: 0, scale: 4, n: 64, m: 1, runs: 10 },
+        Area1 { version: .B1_7, name: "b17", d: 0, scale: 1, n: 128, m: 1, runs: 5 },
+        Area1 { version: .V1_6, name: "6", d: 0, scale: 4, n: 256, m: 1, runs: 5 },
+        Area1 { version: .V1_12, name: "12", d: 0, scale: 1, n: 512, m: 1, runs: 3 },
+        Area1 { version: .V1_12, name: "12", d: 0, scale: 4, n: 256, m: 1, runs: 5 },
+        Area1 { version: .V1_12, name: "12", d: 0, scale: 4, n: 16, m: 1, runs: 400 },
+        Area1 { version: .V1_12, name: "12", d: 0, scale: 16, n: 256, m: 1, runs: 5 },
+        Area1 { version: .V1_12, name: "12", d: 0, scale: 64, n: 256, m: 1, runs: 5 },
+        Area1 { version: .V1_12, name: "12", d: 0, scale: 256, n: 256, m: 1, runs: 5 },
+        Area1 { version: .V1_17, name: "17", d: 0, scale: 1, n: 512, m: 1, runs: 3 },
+        Area1 { version: .V1_17, name: "17", d: 0, scale: 4, n: 256, m: 1, runs: 5 },
+        Area1 { version: .V1_17, name: "17", d: 0, scale: 256, n: 256, m: 1, runs: 5 },
+    ]
+    for c in cases {
+        let g = cubiomes.Generator.new(c.version, cubiomes.GeneratorOptions {})
+        let r = cubiomes.Range { scale: c.scale, x: 0, z: 0, size_x: c.n, size_z: c.n, y: 15, size_y: c.m }
+        g.set_seed(dimension_at(c.d), 7)
+        let b = g.buffer(r)
+        measure(only, "gen.${c.name}.dim${c.d}.scale${c.scale}.${c.n}x${c.m}", c.runs) { i =>
+            r.x = i.to_i32() * 700 + 100
+            r.z = i.to_i32() * -300
+            let _ = g.generate(mut b, r)
+            fold(b[0..r.len()])
+        }
+        if c.scale <= 4 && c.n != 32 {
+            measure(only, "point.${c.name}.dim${c.d}.scale${c.scale}.${c.n}", 3000) { i =>
+                let n = i.to_i32()
+                g.biome_at(c.scale, n * 77 - 9000, 15, n * -131).to_u32().to_u64()
+            }
+        }
+    }
+    for c in cases {
+        if c.scale != 4 { continue }
+        let g = cubiomes.Generator.new(c.version, cubiomes.GeneratorOptions {})
+        measure(only, "seed.${c.name}.dim${c.d}.${c.n}", 1000) { i => g.set_seed(dimension_at(c.d), i)
+            i }
+        g.set_seed(dimension_at(c.d), 7)
+        if c.version < .V1_0 || c.n > 256 { continue }
+        let sn = Option.Some(cubiomes.SurfaceNoise.new(dimension_at(c.d), 7, c.version))
+        let y = zeros_f32(4096)
+        let ids = zeros(4096)
+        measure(only, "heights.${c.name}.dim${c.d}.${c.n}", 4) { i =>
+            let _ = g.approximate_heights(sn, mut y, mut ids, cubiomes.Area { x: i.to_i32() * 400, z: 300, width: 64, height: 64 })
+            fold(ids) ^ fnv_f32(y)
+        }
+    }
+    let nether = cubiomes.NetherNoise {}
+    nether.set_seed(9)
+    let cells = zeros(64 * 64 * 32)
+    measure(only, "nether.volume", 4) { i =>
+        nether.generate_volume(mut cells, cubiomes.Range { scale: 4, x: i.to_i32() * 999, z: 0, size_x: 64, size_z: 64, size_y: 32 })
+        fold(cells)
+    }
+}
+@overflow(wrap)
+fn ops_terrain(only: str) needs { std.sys.Stdio } {
+    let versions: [cubiomes.Version; 6] = [.V1_12, .V1_16, .V1_18, .V26_4, .V1_21_11, .V1_21_11]
+    let dims: [i32; 6] = [0, 0, 0, 0, -1, 1]
+    let tops: [i32; 6] = [32, 32, 48, 48, 16, 32]
+    for k in 0..6u64 {
+        let t = cubiomes.TerrainNoise.new(versions[k], cubiomes.GeneratorOptions {})
+        t.set_seed(dimension_at(dims[k]), 5)
+        let ys = zeros(16 * 256)
+        let blocks = zeros_u8(16 * 256 * 384)
+        for full in 0..2u64 {
+            measure(only, "terrain.${version_index(versions[k]) + 1}.dim${dims[k]}.full$full", 3) { i =>
+                t.generate_region(mut blocks, mut ys, cubiomes.TerrainRegion { chunk_x: 70 + i.to_i32() * 9, chunk_z: 0, chunks_x: 4, chunks_z: 4, cell_y_max: tops[k] }, full == 0)
+                fold(ys)
+            }
+        }
+        if t.caves is .Some(c) {
+            measure(only, "level.${version_index(versions[k]) + 1}", 200) { i => t.preliminary_surface_level(i.to_i32() * 31, i.to_i32() * -77).to_u32().to_u64() }
+            measure(only, "caves.${version_index(versions[k]) + 1}", 3000) { i =>
+                let x = i.to_i32() * 3
+                let y = i.to_i32() % 200 - 60
+                let r = c.sample_spaghetti_roughness(x, y, 5)
+                bits(c.sample_final_density(x, y, 5, r, c.sample_entrances(x, y, 5, r), 0.3))
+            }
+        }
+        measure(only, "seed.terrain.${version_index(versions[k]) + 1}.dim${dims[k]}", 300) { i => t.set_seed(dimension_at(dims[k]), i)
+            i }
+        t.set_seed(dimension_at(dims[k]), 5)
+        if dims[k] == 0 && versions[k] >= cubiomes.Version.V1_18 {
+            measure(only, "fossil.${version_index(versions[k]) + 1}", 20000) { i =>
+                if t.overworld_fossil(.Coal, i.to_i32() % 200, i.to_i32() / 200) is .Some(f) { f.pos.y.to_u32().to_u64() } else { 0 }
+            }
+        }
+    }
+    measure(only, "end.surface", 1000) { i => cubiomes.end_surface_height(.V1_16, 77, i.to_i32() * 57 - 900, i.to_i32() * 31 - 1500).to_u32().to_u64() }
+    let en = cubiomes.EndNoise.new(.V1_16)
+    en.set_seed(5)
+    let sn = cubiomes.SurfaceNoise.new(.End, 5, .V1_16)
+    for scale in 0..3i32 {
+        let y = zeros_f32(4096)
+        measure(only, "end.heights.${1i32 << scale}", 10) { i =>
+            en.generate_heights(sn, mut y, cubiomes.Area { x: i.to_i32() * 99 + 700, z: -555, width: 64, height: 64 }, 1i32 << scale, 0)
+            fnv_f32(y)
+        }
+        measure(only, "end.islands.${1i32 << scale}", 10) { i =>
+            for q in 0..4096u64 { y[q] = 0.0 }
+            en.raise_to_islands(mut y, 5, cubiomes.Area { x: i.to_i32() * 99 + 1700, z: -555, width: 64, height: 64 }, 1i32 << scale)
+            fnv_f32(y)
+        }
+    }
+    measure(only, "end.empty", 1000) { i => bit(en.is_chunk_empty(sn, 5, i.to_i32() % 20 + 70, i.to_i32() / 20 - 60)).to_u64() }
+    let inner = cubiomes.inner_gateways(5)
+    measure(only, "end.gateway", 20) { i =>
+        let p = en.linked_gateway(sn, 5, inner[i])
+        (p.x * 31 + p.z).to_u32().to_u64()
+    }
+    measure(only, "end.gateways", 3000) { i => cubiomes.inner_gateways(i)[3].x.to_u32().to_u64() }
+    let bn = cubiomes.BlendedNoise.new(3, .Nether, .V1_16)
+    measure(only, "nether.fossil", 3000) { i =>
+        let cx = i.to_i32() * 31
+        if cubiomes.StructureVariant.of(.NetherFossil, .V1_16, 3, cx * 16, 16, -1) is .Some(f) { (bn.fossil_height(.V1_16, cx, 1, f) ?? 0).to_u32().to_u64() } else { 0 }
+    }
+    let veins = cubiomes.OreVeinNoise.new(.V1_21_11, 5)
+    measure(only, "veins", 100000) { i =>
+        let n = i.to_i32()
+        if veins.block_at(n % 200 * 3, n % 113 - 62, n / 97 * 5) is .Some(b) { block_index(b).to_u32().to_u64() } else { 1 }
+    }
+    measure(only, "seed.veins", 300) { i => cubiomes.OreVeinNoise.new(.V1_21_11, i)
+        i }
+}
+@overflow(wrap)
+fn hash_pieces(pieces: [cubiomes.Piece]) -> u64 {
+    let h = HASH
+    for j in 0..pieces.len() {
+        mix_i32(mut h, pieces[j].pos.x)
+        mix_i32(mut h, pieces[j].pos.y)
+        mix(mut h, pieces[j].chests.len())
+    }
+    h
+}
+@overflow(wrap)
+fn ops_structures(only: str) needs { std.sys.Stdio } {
+    measure(only, "pieces.fortress", 300) { i => hash_pieces(cubiomes.fortress_pieces(.V1_16, i, 5, 7)) }
+    measure(only, "pieces.stronghold", 300) { i => hash_pieces(cubiomes.stronghold_pieces(.V1_16, i, 5, 7)) }
+    measure(only, "pieces.mineshaft", 300) { i => hash_pieces(cubiomes.mineshaft_pieces(.V1_16, i, 5, 7)) }
+    measure(only, "pieces.city", 300) { i => hash_pieces(cubiomes.end_city_pieces(i, 5, 7)) }
+    let village = cubiomes.Generator.new(.V1_12, cubiomes.GeneratorOptions {})
+    village.set_seed(.Overworld, 0)
+    measure(only, "pieces.village", 600) { i => hash_pieces(village.village_pieces(i.to_i32() * 7, 3) ?? []) }
+    for k in 1..27u64 {
+        if KINDS[k] == .EndCity || KINDS[k] == .Fortress || KINDS[k] == .Mineshaft { continue }
+        measure(only, "pieces.kind$k", 2000) { i => hash_pieces(cubiomes.structure_pieces(KINDS[k], .V26_4, i, 5 * 16, 7 * 16, 1) ?? []) }
+    }
+    for k in 1..27u64 {
+        for version in [cubiomes.Version.V1_12, cubiomes.Version.V1_21_11] {
+            if !has_config(k, version) || k == 17 { continue }
+            let name = "${version_index(version) + 1}.kind$k"
+            let .Some(config) = cubiomes.StructureConfig.of(KINDS[k], version) else { continue }
+            measure(only, "attempt.$name", 20000) { i => if cubiomes.structure_attempt(KINDS[k], version, 5, i.to_i32(), 7) is .Some(p) { (p.x * 31 + p.z).to_u32().to_u64() } else { 0 } }
+            measure(only, "variant.$name", 5000) { i => if cubiomes.StructureVariant.of(KINDS[k], version, i, 80, 112, 1) is .Some(v) { (v.rotation * 31 + v.start + v.size * 7).to_u32().to_u64() } else { 0 } }
+            let g = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
+            g.set_seed(config.dimension, 5)
+            measure(only, "viable.$name", 200) { i => (g.structure_biome(KINDS[k], i.to_i32() * 160, 1600, .None) ?? -9).to_u32().to_u64() }
+            if k == 1 || k == 2 || k == 9 { measure(only, "fits.$name", 50) { i => bit(g.structure_fits_terrain(KINDS[k], i.to_i32() * 1600, 1600)).to_u64() } }
+        }
+    }
+    measure(only, "slime", 200000) { i => bit(cubiomes.is_slime_chunk(5, i.to_i32(), 7)).to_u64() }
+    let shafts: Vec<cubiomes.Pos> = Vec.new()
+    measure(only, "mineshafts", 20) { i =>
+        shafts = Vec.new()
+        cubiomes.mineshafts_in(.V1_16, i, cubiomes.Pos { x: 0, z: 0 }, cubiomes.Pos { x: 99, z: 99 }, mut shafts)
+        shafts.len()
+    }
+    let g = cubiomes.Generator.new(.V1_21_11, cubiomes.GeneratorOptions {})
+    g.set_seed(.End, 5)
+    let sn = cubiomes.SurfaceNoise.new(.End, 5, .V1_21_11)
+    measure(only, "city.height", 900) { i => (g.end_city_height(sn, (i.to_i32() % 30 - 15) * 320 + 1000, (i.to_i32() / 30 - 15) * 320 - 800) ?? 0).to_u32().to_u64() }
+}
+@overflow(wrap)
+fn ops_worlds(only: str) needs { std.sys.Stdio } {
+    for version in [cubiomes.Version.V1_12, cubiomes.Version.V1_17, cubiomes.Version.V1_21_11] {
+        let m = version_index(version) + 1
+        let g = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
+        g.set_seed(.Overworld, 5)
+        measure(only, "strongholds.$m", 2) { _ =>
+            let sh = cubiomes.StrongholdFinder.new(version, 5)
+            let h = HASH
+            for _ in 0..12 { mix_i32(mut h, sh.next(g).x) }
+            h
+        }
+        measure(only, "spawn.$m", 2) { _ => g.spawn().x.to_u32().to_u64() }
+        measure(only, "spawn.estimate.$m", 2) { _ => g.estimate_spawn().pos.x.to_u32().to_u64() }
+        let land = cubiomes.BiomeSet.of([1, 4, 7])
+        measure(only, "locate.$m", 4) { i =>
+            let r = cubiomes.JavaRandom.new(i)
+            g.locate_biome(i.to_i32() * 900, 30, -900, 200, land, mut r).pos.x.to_u32().to_u64()
+        }
+        measure(only, "biomes_viable.$m", 400) { i => bit(g.are_biomes_viable(i.to_i32() * 91, 63, 5, 30, cubiomes.BiomeSet { low: 0xffffffffffffffff, high: 0xffffffffffffffff }, false)).to_u64() }
+        let f = cubiomes.BiomeFilter.new([4, 21], [], [], false, false)
+        measure(only, "has_biomes.$m", 20) { i => bit(g.has_biomes(cubiomes.Range { scale: 4, x: i.to_i32() * 900, z: 0, size_x: 100, size_z: 100, y: 16 }, f)).to_u64() }
+        measure(only, "patches.$m", 2) { i => g.biome_patches(cubiomes.Range { scale: 4, x: i.to_i32() * 900, z: 0, size_x: 150, size_z: 100, y: 16 }, 4, 10, 1, 200).len() }
+        if g.overworld is .Layered(stack) {
+            let seeded = cubiomes.LayerStack.new(version, false, false)
+            measure(only, "may_have.$m", 500) { i => bit(stack.may_have_biomes(i, 4, cubiomes.Area { x: 0, z: 0, width: 100, height: 100 }, f)).to_u64() }
+            measure(only, "temperatures.$m", 2000) { i =>
+                seeded.set_seed(i)
+                bit(seeded.has_temperatures(cubiomes.Area { x: 1, z: 2, width: 4, height: 3 }, [1, 0, -1, 0, 0, 0, 0, 0, 0])).to_u64()
+            }
+            measure(only, "available.$m", 200) { _ => cubiomes.available_biomes(version, 56, false).low }
+            measure(only, "potential.$m", 200) { i => cubiomes.potential_biomes(version, 21, i.to_i32() % 40, false).low }
+        }
+        if g.overworld is .Climate(noise) {
+            measure(only, "parameter_range.$m", 2) { i =>
+                let q = noise.parameter_range(.Temperature, cubiomes.Area { x: i.to_i32() * 777, z: 0, width: 300, height: 200 }) { _, _, _ => false } ?? (0.0, 0.0)
+                bits(q.0) ^ bits(q.1)
+            }
+            measure(only, "possible_biomes.$m", 200) { i =>
+                let l = cubiomes.CLIMATE_EXTREMES
+                l.ranges[0] = (i.to_i32() * 40 - 5000, i.to_i32() * 40 - 4000)
+                l.possible_biomes(version).low
+            }
+            measure(only, "sample_climate.$m", 3000) { i => noise.sample_climate(i.to_i32() * 77, 15, 3, cubiomes.ClimateOptions {})[4].to_u64() }
+            measure(only, "climate_to_biome.$m", 3000) { i => 
+                let n = i.to_i64()
+                cubiomes.climate_to_biome(version, [n * 71 % 9000 - 4500, n * 37 % 7000 - 3500, n * 93 % 12000 - 5000, n * 57 % 9000 - 4500, 0, n * 7 % 9000 - 4500]).to_u32().to_u64() }
+            measure(only, "chunk_section.$m", 100) { i =>
+                let q: u64 = 0
+                fold(noise.chunk_section(i.to_i32() * 9, 3, 5, mut q))
+            }
+        }
+        let surface = Option.Some(cubiomes.SurfaceNoise.new(.Overworld, 5, version))
+        measure(only, "ore_biome.$m", 200) { i => g.ore_biome(i.to_i32() * 7, 3, 20).to_u32().to_u64() }
+        for k in 0..ORE_LIST.len() {
+            if cubiomes.OreConfig.of(ORE_LIST[k], version, 1) is .Some(c) {
+                measure(only, "ores.$m.$k", 200) { i =>
+                    let l = g.ores(surface, c, i.to_i32() * 7, 3)
+                    if l.len() == 0 { 0 } else { (l[l.len() - 1].x * 31 + l[0].y).to_u32().to_u64() + l.len() }
+                }
+            }
+        }
+        let biomes = zeros(289)
+        for q in 0..289u64 { biomes[q] = 1 }
+        for k in 0..7u64 {
+            if cubiomes.CarverConfig.of(CARVERS[k], version, 1) is .Some(c) {
+                measure(only, "carve.$m.$k", 40) { i => c.carve(version, 5, i.to_i32() * 7, 3, biomes).len() }
+            }
+        }
+    }
+}
+@overflow(wrap)
+fn ops_other(only: str) needs { std.sys.Stdio } {
+    for name in ["chests/stronghold_library", "chests/desert_pyramid", "chests/end_city_treasure", "chests/buried_treasure", "chests/trial_chambers/reward"] {
+        measure(only, "loot.parse.$name", 20) { _ => if cubiomes.LootTable.builtin(name, .V1_21_11) is .Some(t) { t.item_names.len() } else { 0 } }
+        if cubiomes.LootTable.builtin(name, .V1_21_11) is .Some(t) {
+            measure(only, "loot.chest.$name", 20000) { i =>
+                let l = t.chest_loot(i)
+                if l.len() == 0 { 0 } else { l[l.len() - 1].item * 100 + l.len() }
+            }
+        }
+    }
+    let g = cubiomes.Generator.new(.V1_12, cubiomes.GeneratorOptions {})
+    g.set_seed(.Overworld, 5)
+    let houses = g.village_pieces(3, 3) ?? []
+    measure(only, "blacksmith", 5000) { i => bit(cubiomes.blacksmith_chest(.V1_12, i, houses).is_some()).to_u64() }
+    let map = cubiomes.BiomeColors.default()
+    let cells = zeros(65536)
+    for q in 0..65536u64 { cells[q] = (q % 40).to_i32() }
+    measure(only, "image", 5) { _ => fold_u8(map.image(cells, 256, 256, 4, false).to_ppm()) }
+    measure(only, "rectangle", 20) { _ => (cubiomes.largest_rectangle(cells, 256, 256, 1) ?? cubiomes.Area { x: 0, z: 0, width: 0, height: 0 }).x.to_u32().to_u64() }
+    if cubiomes.StructureConfig.of(.SwampHut, .V1_21_11) is .Some(hut) {
+        if cubiomes.QuadBaseCheck.of(.SwampHut, hut, 128) is .Some(check) {
+            measure(only, "quad.radius", 200000) { i => if check.radius(i * 0x9E3779B97F4A7C15 >> 16) is .Some(r) { r.to_bits().to_u64() } else { 0 } }
+            let low = cubiomes.LowBits.for_salt(cubiomes.QUAD_LOW_20_IDEAL, hut.salt)
+            measure(only, "quad.scan", 4) { i => check.scan(i, low, cubiomes.Area { x: -1000, z: -1000, width: 2000, height: 2000 }, 100).len() }
+            measure(only, "afk", 200) { i => cubiomes.optimal_afk([cubiomes.Pos { x: 0, z: 0 }, cubiomes.Pos { x: 100 + i.to_i32() % 9, z: 0 }, cubiomes.Pos { x: 0, z: 90 }, cubiomes.Pos { x: 99, z: 91 }], cubiomes.QuadSize { x: 8, y: 8, z: 10 }).pos.x.to_u32().to_u64() }
+        }
+    }
+}
+fn runs(only: str, names: [str]) -> bool {
+    if only == "all" { return true }
+    for name in names { if only.starts_with(name) { return true } }
+    false
+}
+pub fn time_main(only: str) needs { std.sys.Stdio } {
+    let other = ["loot", "blacksmith", "image", "rectangle", "quad", "afk"]
+    let structures = ["pieces", "attempt", "variant", "viable", "fits", "slime", "mineshafts", "city"]
+    let terrain = ["terrain", "seed", "level", "caves", "fossil", "end", "nether.fossil", "veins"]
+    let generate = ["gen", "point", "seed", "heights", "nether.volume"]
+    if runs(only, generate) { ops_generate(only) }
+    if runs(only, terrain) { ops_terrain(only) }
+    if runs(only, structures) { ops_structures(only) }
+    if runs(only, other) { ops_other(only) }
+    if !runs(only, generate) && !runs(only, terrain) && !runs(only, structures) && !runs(only, other) || only == "all" { ops_worlds(only) }
+}
+
+/// A cheap checksum, so that the measurements are about the library.
+@overflow(wrap)
+fn fold(cells: [i32]) -> u64 {
+    let h = std.simd.i32x4.splat(1)
+    let at: u64 = 0
+    while at + 4 <= cells.len() { h = h * std.simd.i32x4.splat(1540483477) + std.simd.i32x4.load_slice(cells, at)
+        at += 4 }
+    finish(h, cells[at..])
+}
+@overflow(wrap)
+fn finish(h: simd<i32, 4>, rest: [i32]) -> u64 {
+    let r: u64 = 7
+    for i in 0..4u64 { r = r * 1099511628211 + std.simd.i32x4.lane(h, i).to_u32().to_u64() }
+    for i in 0..rest.len() { r = r * 1099511628211 + rest[i].to_u32().to_u64() }
+    r
+}
+@overflow(wrap)
+fn fold_u8(cells: [u8]) -> u64 {
+    let h = std.simd.i32x4.splat(1)
+    let at: u64 = 0
+    while at + 16 <= cells.len() { h = h * std.simd.i32x4.splat(1540483477) + std.simd.i32x4.load(cells, at)
+        at += 16 }
+    let r = finish(h, [])
+    for i in at..cells.len() { r = r * 1099511628211 + cells[i].to_u64() }
+    r
+}

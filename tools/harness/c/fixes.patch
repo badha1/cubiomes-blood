@@ -1,0 +1,158 @@
+Fixes for errors in the C library that the Blood port doesn't have: reads and writes outside of
+arrays, a depth that overflows, a null check of the wrong pointer, state that isn't restored, and two
+damaged nodes of the 26.2 biome tree. Without them the results of C depend on what is in memory.
+
+diff --git a/features/stronghold.c b/features/stronghold.c
+index b3e5f62..4bcc295 100644
+--- a/features/stronghold.c
++++ b/features/stronghold.c
+@@ -446,7 +446,7 @@ int getStrongholdPieces(Piece *list, int n, int mc, uint64_t seed, int chunkX, i
+ 
+         // necessary for <=1.12.2 to simulate random calls
+         // optional for >1.12.2, could add flag for accurate heights
+-        if (mc <= MC_1_12_2 && !env.portal) {
++        if (mc <= MC_1_12_2 && !*env.portal) {
+             int minY = p->bb0.y;
+             int maxY = p->bb1.y;
+             for (int i = 0; i < count; i++) {
+diff --git a/finders.c b/finders.c
+index a5c0fbf..8a359de 100644
+--- a/finders.c
++++ b/finders.c
+@@ -2108,8 +2108,6 @@ L_feature:
+             id = getBiomeAt(g, 0, sampleX, 0, sampleZ);
+             if (id < 0 || !isViableFeatureBiome(g->mc, structureType, id))
+                 goto L_not_viable;
+-            if (flags && (uint32_t) id != flags)
+-                goto L_not_viable;
+             if (g->mc <= MC_1_9)
+             {   // before MC_1_10 villages did not spread into invalid biomes,
+                 // which could cause them to fail to generate on the first
+@@ -2120,6 +2118,9 @@ L_feature:
+                 if (id < 0 || !isViableFeatureBiome(g->mc, structureType, id))
+                     goto L_not_viable;
+             }
++            // PATCH: moved after the second check.
++            if (flags && (uint32_t) id != flags)
++                goto L_not_viable;
+             viable = id; // biome for viablility, useful for further analysis
+             goto L_viable;
+         }
+@@ -2239,6 +2240,11 @@ L_feature:
+             if (!isDeepOcean(id))
+                 goto L_not_viable;
+         }
++        if (g->mc <= MC_1_17)
++        {   // PATCH: the wider area may lack deep ocean.
++            g->ls.layers[L_BIOME_256] = lbiome;
++            g->ls.layers[L_SHORE_16] = lshore;
++        }
+         if (areBiomesViable(g, sampleX, 63, sampleZ, 29, g_monument_biomes1, 0, approx))
+             goto L_viable;
+         goto L_not_viable;
+@@ -5251,7 +5257,7 @@ static
+ int floodFillGen(struct locate_info_t *info, int i, int j, Pos *p)
+ {
+     typedef struct { int i, j, d; } entry_t;
+-    entry_t *queue = (entry_t*) malloc(info->r.sx*info->r.sz * sizeof(*queue));
++    entry_t *queue = (entry_t*) malloc(4*info->r.sx*info->r.sz * sizeof(*queue));
+     int qn = 1;
+     queue->i = i;
+     queue->j = j;
+@@ -5387,7 +5393,7 @@ int getBiomeCenters(Pos *pos, int *siz, int nmax, Generator *g, Range r,
+         //applySeed(g, 0, g->seed);
+ 
+         Range tr = { r.scale, 0, 0, ts, ts, 0, 1 };
+-        int *cache = allocCache(g, r);
++        int *cache = allocCache(g, tr);
+ 
+         for (tj = 0; tj < th; tj++)
+         {
+@@ -6145,7 +6151,7 @@ int getParaRange(const DoublePerlinNoise *para, double *pmin, double *pmax,
+             for (ii = 0; ii <= ww; ii++)
+             {
+                 i = ii * step; if (i >= w) i = w-1;
+-                if (skip[jj*ww+ii]) continue;
++                if (skip[jj*(ww+1)+ii]) continue;
+ 
+                 v = factor * sampleDoublePerlin(para, x+i, 0, z+j);
+                 if (func)
+@@ -6170,7 +6176,7 @@ int getParaRange(const DoublePerlinNoise *para, double *pmin, double *pmax,
+                         for (a = -r+1; a < r; a++)
+                         {
+                             if (a+ii < 0 || a+ii >= ww) continue;
+-                            skip[(b+jj)*ww + (a+ii)] = 1;
++                            skip[(b+jj)*(ww+1) + (a+ii)] = 1;
+                         }
+                     }
+                     continue;
+@@ -6193,7 +6199,7 @@ int getParaRange(const DoublePerlinNoise *para, double *pmin, double *pmax,
+             for (ii = 0; ii <= ww; ii++)
+             {
+                 i = ii * step; if (i >= w) i = w-1;
+-                if (skip[jj*ww+ii]) continue;
++                if (skip[jj*(ww+1)+ii]) continue;
+ 
+                 v = -factor * sampleDoublePerlin(para, x+i, 0, z+j);
+                 if (func)
+@@ -6216,7 +6222,7 @@ int getParaRange(const DoublePerlinNoise *para, double *pmin, double *pmax,
+                         for (a = -r+1; a < r; a++)
+                         {
+                             if (a+ii < 0 || a+ii >= ww) continue;
+-                            skip[(b+jj)*ww + (a+ii)] = 1;
++                            skip[(b+jj)*(ww+1) + (a+ii)] = 1;
+                         }
+                     }
+                     continue;
+diff --git a/finders.h b/finders.h
+index 6855c25..3f7c6b6 100644
+--- a/finders.h
++++ b/finders.h
+@@ -161,7 +161,7 @@ STRUCT(Piece)
+     const char *name;         ///< structure piece name
+     Pos3 pos, bb0, bb1;       ///< position and bounding box limits
+     uint8_t rot;              ///< rotation
+-    int8_t depth;
++    int depth;
+     int8_t type;
+     int chestCount;
+     Pos chestPoses[4];        ///< assume a maximum of four chests
+diff --git a/noise.c b/noise.c
+index b097135..6e370ce 100644
+--- a/noise.c
++++ b/noise.c
+@@ -240,13 +240,13 @@ void samplePerlinBeta17Terrain(const PerlinNoise *noise, double *v,
+         if (yi == 0 || i2 != genFlag)
+         {
+             genFlag = i2;
+-            int a1 = idx[i1]   + i2;
+-            int b1 = idx[i1+1] + i2;
++            int a1 = (idx[i1]   + i2)&255;
++            int b1 = (idx[i1+1] + i2)&255;
+ 
+-            int a2 = idx[a1]   + i3;
+-            int a3 = idx[a1+1] + i3;
+-            int b2 = idx[b1]   + i3;
+-            int b3 = idx[b1+1] + i3;
++            int a2 = (idx[a1]   + i3)&255;
++            int a3 = (idx[a1+1] + i3)&255;
++            int b2 = (idx[b1]   + i3)&255;
++            int b3 = (idx[b1+1] + i3)&255;
+ 
+             double m1 = indexedLerp(idx[a2],   d1,   d2,   d3);
+             double l2 = indexedLerp(idx[b2],   d1-1, d2,   d3);
+diff --git a/tables/btree262.h b/tables/btree262.h
+index f487dbc..889f56b 100644
+--- a/tables/btree262.h
++++ b/tables/btree262.h
+@@ -2194,8 +2194,8 @@ static const uint64_t btree262_nodes[] =
+     0xFF1E6A8C815D720D,0xFF1E6A8C8155720D,0xFF1E6A8C8169600D,0xFF1A6A8C8355720D,
+     0xFF1E6A8C835F600D,0x214F6A8C8259490D,0xFF1E6A8C8155600D,0xFF0C6A8C815D480D,
+     0xFF1A6A8C8355600D,0xFF1A6A8C8355480D,0xFF0C6A8C8169480D,0xFF0C6A8C835F480D,
+-    0x26266A8C8259140D,0xFF0C6A8C8155480D,0xFF8C6A8C815D100D,0xFF8C6A8C8155100D,
+-    0xFF1A6A8C8355100D,0xFF8C6A8C8169100D,0xFF8C6A8C835F100D,0x262D3F8C83591A0D,
++    0x21566a8c8259140d,0xFF0C6A8C8155480D,0xFF8C6A8C815D100D,0xFF8C6A8C8155100D,
++    0xFF1A6A8C8355100D,0xFF8C6A8C8169100D,0xFF8C6A8C835F100D,0x215d3f8c83591a0d,
+     0xFF1A3E8C8355600D,0xFF1A4C8C8355480D,0xFF1A3E8C8355720D,0xFF0C3E8C835F600D,
+     0xFF1A4C8C8355100D,0xFF0C4C8C835F100D,0x2164328C83591A0D,0xFF1A3E8C8355480D,
+     0xFF0C318C8359600D,0xFF0C3E8C835F480D,0xFF1E318C8359720D,0xFF1A3E8C8355100D,

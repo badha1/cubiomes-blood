@@ -1,0 +1,72 @@
+namespace harness
+pub const VERSIONS: [cubiomes.Version; 34] = [
+    .B1_7, .B1_8, .V1_0, .V1_1, .V1_2, .V1_3, .V1_4, .V1_5, .V1_6, .V1_7, .V1_8, .V1_9, .V1_10, .V1_11, .V1_12, .V1_13, .V1_14, .V1_15,
+    .V1_16_1, .V1_16, .V1_17, .V1_18, .V1_19_2, .V1_19, .V1_20, .V1_21_1, .V1_21_3, .V1_21_4, .V1_21_5, .V1_21_6, .V1_21_9, .V1_21_11, .V26_1, .V26_2
+]
+@overflow(wrap)
+pub fn fnv(cells: [i32]) -> u64 {
+    let h: u64 = 1469598103934665603
+    for c in cells { h = (h ^ c.to_u32().to_u64()) * 1099511628211 }
+    h
+}
+fn bit(b: bool) -> i32 { if b { 1 } else { 0 } }
+const AREAS: [cubiomes.Area; 5] = [
+    cubiomes.Area { x: 0, z: 0, width: 16, height: 16 }, cubiomes.Area { x: -37, z: -90, width: 13, height: 21 },
+    cubiomes.Area { x: 1000, z: -5000, width: 1, height: 1 }, cubiomes.Area { x: -3000000, z: 2999999, width: 7, height: 40 },
+    cubiomes.Area { x: 513, z: 77, width: 64, height: 3 }
+]
+fn zeros(n: u64) -> Vec<i32> {
+    let v = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+@overflow(wrap)
+pub fn layers_main(mut o: std.bytes.Bytes) {
+    for m in 0..36u64 {
+        let v = if m < 34 { VERSIONS[m] } else if m == 34 { cubiomes.Version.V26_3 } else { cubiomes.Version.V26_4 }
+        for id in -2..261i32 {
+            let bits = bit(cubiomes.Biome.exists(v, id)) | bit(cubiomes.Biome.is_overworld(v, id)) << 1 | bit(cubiomes.Biome.is_badlands(id)) << 2 | bit(cubiomes.Biome.is_shallow_ocean(id)) << 3 | bit(cubiomes.Biome.is_deep_ocean(id)) << 4 | bit(cubiomes.Biome.is_oceanic(id)) << 5 | bit(cubiomes.Biome.is_snowy(id)) << 6
+            let sim = 0i32
+            for j in 0..200i32 { sim = sim * 31 + bit(cubiomes.Biome.are_similar(v, id, j)) }
+            let dim: i32 = match cubiomes.Biome.dimension(id) { .Nether => -1, .Overworld => 0, .End => 1 }
+            o.push_str("${m + 1} $id $bits $dim ${cubiomes.Biome.mutated(v, id)} ${cubiomes.Biome.category(v, id)} $sim\n")
+        }
+    }
+    for m in 1..21u64 {
+        for f in 0..4i32 {
+            let g = cubiomes.LayerStack.new(VERSIONS[m], f & 1 != 0, f & 2 != 0)
+            for s in 0..6u64 {
+                g.set_seed(s * s * s * 0x9E3779B97F4A7C15)
+                for a in 0..5u64 {
+                    let r = AREAS[a]
+                    let scales: [i32; 5] = [1, 4, 16, 64, 256]
+                    for e in scales {
+                        if g.entry(e) is .Some(id) {
+                            let n = g.buffer_len(id, r.width, r.height)
+                            let b = zeros(n)
+                            let _ = g.generate(id, mut b, r)
+                            o.push_str("E ${m + 1} $f $s $a $e ${fnv(b[0..r.len()])}\n")
+                        }
+                    }
+                    if f < 2 {
+                        for i in 0..61u8 {
+                            if g.layers[i].scale == 0 { continue }
+                            let n = g.buffer_len(i, r.width, r.height)
+                            let b = zeros(n)
+                            let _ = g.generate(i, mut b, r)
+                            o.push_str("L ${m + 1} $f $s $a $i ${g.layers[i].scale} ${fnv(b[0..r.len()])}\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for s in 0..200u64 {
+        let h = cubiomes.voronoi_sha(s * 0x9E3779B97F4A7C15)
+        o.push_str("$h\n")
+        for i in 0..50i32 {
+            let q = cubiomes.voronoi_access(h, i * 7919 - 100000, i * 13 - 64, -i * 104729 + 3)
+            o.push_str("${q.0} ${q.1} ${q.2}\n")
+        }
+    }
+}

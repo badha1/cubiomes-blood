@@ -1,0 +1,27 @@
+# Compares the library with the C version it was ported from, and prints how fast every operation is.
+# It takes a few minutes and is only of interest after a change to the calculations, so it's started by hand.
+name: Compare with C
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        task: [compare, time]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The C sources are in the history.
+          fetch-depth: 0
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
+      - if: matrix.task == 'compare'
+        run: tools/harness/compare.sh
+      - if: matrix.task == 'time'
+        run: blood run --release harness.main -- time all

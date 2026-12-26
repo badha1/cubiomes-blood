@@ -1,0 +1,30 @@
+namespace harness
+const PARSE_TEXT: str = "plains 0x102030\nMinecraft:Snowy_Taiga_Hills = #a0B0c0\n12: 255, 128, 64\n200 0x010203\nwooded_badlands 1 2 3 ; a comment 4 5\nnothing here\nwindswept_hills 77\nmountains 12 13\nocean 1 2 3 4\n; desert 1 2 3\ndeep frozen_ocean 5 6 7\n\n3 9 9 9 9\n"
+fn names_main(mut o: std.bytes.Bytes) {
+    for m in 0..36u64 {
+        let v = version_at(m)
+        o.push_str("${m + 1} ${v.name()} ")
+        if cubiomes.Version.parse(v.name()) is .Some(w) { o.push_str("${version_index(w) + 1}\n") }
+        for i in -1..=256i32 { o.push_str("${cubiomes.Biome.name(v, i) ?? "-"} ") }
+        o.push_str("\n")
+    }
+    for k in KINDS { o.push_str("${k.name() ?? "-"}\n") }
+    for k in ORE_LIST { o.push_str("${k.name()}\n") }
+    let biomes: Vec<i32> = []
+    for i in 0..35i32 { biomes.push(i * 37 % 300 - 20) }
+    let map = cubiomes.BiomeColors.default()
+    for q in 0..3u64 {
+        if q == 1 { map = cubiomes.BiomeColors.temperatures() }
+        if q == 2 {
+            map = cubiomes.BiomeColors.default()
+            o.push_str("n ${map.parse(PARSE_TEXT)}\n")
+        }
+        for c in map.colors { o.push_str("${c.red},${c.green},${c.blue} ") }
+        o.push_str("\n")
+        for flip in 0..2u64 {
+            let image = map.image(biomes, 7, 5, 3, flip == 0)
+            for p in image.pixels { o.push_str("$p ") }
+            o.push_str("\n")
+        }
+    }
+}

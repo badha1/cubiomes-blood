@@ -246,6 +246,15 @@ Some files in `tables` are generated. These commands write them again:
 | `btree*.blood` | A dump of the game's biome tree from [this mixin](docs/MultiNoiseBiomeSourceMixin.java) | `blood run biome_tree.main -- dump.txt 262 26.2 tables/btree262.blood` |
 | `xoroshiro_jumps.blood` | None | `blood run xoroshiro_jumps.main -- tables/xoroshiro_jumps.blood` |
 
+The results are the same as those of the C version. After a change to the calculations, check that they still are, and measure the difference in speed:
+
+```
+$ tools/harness/compare.sh
+$ blood run --release harness.main -- time seed.21
+```
+
+The first needs a full clone, clang and CMake, and takes about a minute. The workflow [Compare with C](.github/workflows/compare.yml) runs both on GitHub.
+
 ## License
 
 Cubiomes has the [MIT license](LICENSE). The loot code derives from a library with [its own copyright notice](loot/LICENSE_loot_library.h.txt).
