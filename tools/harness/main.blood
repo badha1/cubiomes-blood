@@ -10,6 +10,8 @@
 ///
 ///     blood run harness.main -- time seed.21
 ///
+/// `speed` measures what `speed.sh` compares with the C library.
+///
 /// The jobs are dense on purpose: each mirrors its C program line by line.
 namespace harness
 
@@ -20,6 +22,10 @@ pub fn main() fails { std.sys.IoError, UnknownJob } {
         let arguments = std.os.args()
         if arguments.len() == 2 && arguments[0] == "time" {
             time_main(arguments[1])
+            return
+        }
+        if arguments.len() == 1 && arguments[0] == "speed" {
+            speed_main()
             return
         }
         if arguments.len() != 1 {

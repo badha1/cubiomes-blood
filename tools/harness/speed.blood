@@ -1,0 +1,171 @@
+/// Measures common operations. `c/speed.c` does the same work with the C library, and `speed.sh`
+/// checks that the checksums agree and prints the table of the README.
+namespace harness
+
+/// Prints the best time per run of five rounds in nanoseconds, and a checksum of the results.
+@overflow(wrap)
+fn measure_speed(name: str, count: i32, run: (i32) -> u64) needs { std.sys.Stdio } {
+    let best: u64 = 0xffffffffffffffff
+    let h: u64 = 0
+    for _ in 0..5u64 {
+        h = HASH
+        let start = std.perf.now_ns()
+        for i in 0..count { mix(mut h, run(i)) }
+        best = std.num.min(best, std.perf.now_ns() - start)
+    }
+    std.sys.Stdio.eprintln("$name ${best.to_f64() / count.to_f64()} $h")
+}
+
+/// A checksum of every 61st cell, which takes next to no time.
+@overflow(wrap)
+fn sample_cells(cells: [i32]) -> u64 {
+    let h = HASH
+    let at: u64 = 0
+    while at < cells.len() {
+        mix_i32(mut h, cells[at])
+        at += 61
+    }
+    h
+}
+
+fn seeded(version: cubiomes.Version, dimension: cubiomes.Dimension) -> cubiomes.Generator {
+    let g = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
+    g.set_seed(dimension, 7)
+    g
+}
+
+pub fn speed_main() needs { std.sys.Stdio, std.tasks.Tasks } {
+    speed_of_seeds()
+    speed_of_maps()
+    speed_of_terrain()
+    speed_of_structures()
+}
+
+/// Whether the seeds have a biome at a point, or in an area.
+fn speed_of_seeds() needs { std.sys.Stdio } {
+    let g = seeded(.V26_4, .Overworld)
+    measure_speed("seed", 2000) { i =>
+        g.set_seed(.Overworld, i.to_u64())
+        g.biome_at(4, 0, 15, 0).to_u32().to_u64()
+    }
+    let grove = cubiomes.BiomeSet.of([cubiomes.Biome.CHERRY_GROVE])
+    let point = cubiomes.BiomePlace { area: cubiomes.Area { x: 0, z: 0, width: 1, height: 1 }, any_of: grove, spacing: 1 }
+    if cubiomes.ClimateFilter.new(.V26_4, [point]) is .Some(climate) {
+        measure_speed("find.point", 5000) { i =>
+            bit(g.set_seed_for(i.to_u64(), mut climate) && g.biome_at(4, 0, 15, 0) == cubiomes.Biome.CHERRY_GROVE).to_u64()
+        }
+    }
+    let area = cubiomes.Area { x: -25, z: -25, width: 51, height: 51 }
+    let range = cubiomes.Range { scale: 4, x: area.x, z: area.z, size_x: area.width, size_z: area.height, y: 15 }
+    let filter = cubiomes.BiomeFilter.new([cubiomes.Biome.CHERRY_GROVE], [], [], false, false)
+    if cubiomes.ClimateFilter.new(.V26_4, [cubiomes.BiomePlace { area, any_of: grove, spacing: 1 }]) is .Some(climate) {
+        measure_speed("find.area", 200) { i =>
+            bit(g.set_seed_for(i.to_u64(), mut climate) && g.has_biomes(range, filter)).to_u64()
+        }
+    }
+    let layered = seeded(.V1_17, .Overworld)
+    let bamboo = cubiomes.BiomeFilter.new([cubiomes.Biome.BAMBOO_JUNGLE], [], [], false, false)
+    let stack = cubiomes.LayerStack.new(.V1_17, false, false)
+    measure_speed("find.area.17", 2000) { i =>
+        if !stack.may_have_biomes(i.to_u64(), 4, area, bamboo) { return 0 }
+        layered.set_seed(.Overworld, i.to_u64())
+        bit(layered.has_biomes(range, bamboo)).to_u64()
+    }
+}
+
+struct SpeedMap { name: str, version: cubiomes.Version, dimension: cubiomes.Dimension, scale: i32, size: i32, count: i32 }
+
+/// Biome maps, on one core and on all of them.
+fn speed_of_maps() needs { std.sys.Stdio, std.tasks.Tasks } {
+    for map in [
+        SpeedMap { name: "map.26", version: .V26_4, dimension: .Overworld, scale: 4, size: 256, count: 4 }
+        SpeedMap { name: "map.26.block", version: .V26_4, dimension: .Overworld, scale: 1, size: 512, count: 4 }
+        SpeedMap { name: "map.17", version: .V1_17, dimension: .Overworld, scale: 4, size: 256, count: 10 }
+        SpeedMap { name: "map.17.block", version: .V1_17, dimension: .Overworld, scale: 1, size: 512, count: 5 }
+        SpeedMap { name: "map.nether", version: .V26_4, dimension: .Nether, scale: 4, size: 256, count: 10 }
+        SpeedMap { name: "map.end", version: .V26_4, dimension: .End, scale: 4, size: 256, count: 10 }
+    ] {
+        let g = seeded(map.version, map.dimension)
+        let range = cubiomes.Range { scale: map.scale, x: 0, z: 0, size_x: map.size, size_z: map.size, y: 15 }
+        let ids = g.buffer(range)
+        measure_speed(map.name, map.count) { i =>
+            range.x = i * 700 + 100
+            range.z = i * -300
+            let _ = g.generate(mut ids, range)
+            sample_cells(ids[0..range.len()])
+        }
+        let out = zeros(range.len())
+        measure_speed("${map.name}.parallel", map.count) { i =>
+            range.x = i * 700 + 100
+            range.z = i * -300
+            g.generate_parallel(mut out, range)
+            sample_cells(out)
+        }
+    }
+}
+
+@overflow(wrap)
+fn speed_of_terrain() needs { std.sys.Stdio, std.tasks.Tasks } {
+    let g = seeded(.V26_4, .Overworld)
+    let heights = zeros_f32(128 * 128)
+    let ids = zeros(128 * 128)
+    measure_speed("heights", 4) { i =>
+        let _ = g.approximate_heights(.None, mut heights, mut ids, cubiomes.Area { x: i * 700, z: 300, width: 128, height: 128 })
+        sample_cells(ids)
+    }
+    measure_speed("heights.parallel", 4) { i =>
+        let _ = g.approximate_heights_parallel(.None, mut heights, mut ids, cubiomes.Area { x: i * 700, z: 300, width: 128, height: 128 })
+        sample_cells(ids)
+    }
+    let terrain = cubiomes.TerrainNoise.new(.V26_4, cubiomes.GeneratorOptions {})
+    terrain.set_seed(.Overworld, 5)
+    let surfaces = zeros(64 * 64)
+    let blocks = zeros_u8(64 * 64 * 384)
+    measure_speed("terrain", 3) { i =>
+        terrain.generate_region(mut blocks, mut surfaces, cubiomes.TerrainRegion { chunk_x: 70 + i * 9, chunk_z: 0, chunks_x: 4, chunks_z: 4, cell_y_max: 48 }, false)
+        let h = HASH
+        let at: u64 = 0
+        while at < blocks.len() {
+            mix(mut h, blocks[at].to_u64())
+            at += 61
+        }
+        h
+    }
+}
+
+@overflow(wrap)
+fn speed_of_structures() needs { std.sys.Stdio } {
+    let g = seeded(.V26_4, .Overworld)
+    measure_speed("spawn", 20) { i =>
+        g.set_seed(.Overworld, i.to_u64())
+        g.spawn().x.to_u32().to_u64()
+    }
+    measure_speed("strongholds", 5) { i =>
+        g.set_seed(.Overworld, i.to_u64())
+        let finder = cubiomes.StrongholdFinder.new(.V26_4, i.to_u64())
+        let h = HASH
+        for _ in 0..3 { mix_i32(mut h, finder.next(g).x) }
+        h
+    }
+    g.set_seed(.Overworld, 7)
+    measure_speed("patches", 4) { i =>
+        g.biome_patches(cubiomes.Range { scale: 4, x: i * 900, z: 0, size_x: 150, size_z: 150, y: 15 }, cubiomes.Biome.FOREST, 10, 1, 200).len()
+    }
+    measure_speed("villages", 1600) { i =>
+        match cubiomes.structure_attempt(.Village, .V26_4, 7, i % 40 - 20, i / 40 - 20) {
+            .Some(p) => bit(g.is_viable_structure(.Village, p.x, p.z)).to_u64()
+            .None => 2
+        }
+    }
+    if cubiomes.StructureConfig.of(.SwampHut, .V26_4) is .Some(hut) {
+        if cubiomes.QuadBaseCheck.of(.SwampHut, hut, 128) is .Some(check) {
+            let low = cubiomes.LowBits.for_salt(cubiomes.QUAD_LOW_20_IDEAL, hut.salt)
+            measure_speed("quads", 20) { i =>
+                check.scan(i.to_u64(), low, cubiomes.Area { x: -1000, z: -1000, width: 2000, height: 2000 }, 100).len()
+            }
+        }
+    }
+    if cubiomes.LootTable.builtin("chests/buried_treasure", .V26_4) is .Some(table) {
+        measure_speed("loot", 50000) { i => table.chest_loot(i.to_u64()).len() }
+    }
+}

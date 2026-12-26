@@ -2,6 +2,34 @@
 
 Cubiomes is a standalone library, written in [Blood](https://github.com/anomalyco/blood), that mimics the biome and feature generation of *Minecraft: Java Edition*. It is intended as a powerful tool to devise very fast, custom seedfinding applications and large-scale map viewers with minimal memory usage.
 
+## Speed
+
+This library gives the same results as the [C version](https://github.com/xpple/cubiomes) it was ported from, except where that [differs from the game](#development), in much less time:
+
+- **Nether maps are 19× faster** on one core, and more than 40× on eight.
+- **Overworld maps of 26.4 are 4 to 9× faster** on one core, and 18 to 25× on eight.
+- **Searching seeds of 26.4 for a rare biome is 3 to 5× faster**, because a seed is dropped as soon as the biome is impossible.
+
+| Operation | C | Blood, one core | Speedup | Blood, eight cores | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nether biome map, 1:4 | 6.3 ms | 0.32 ms | **19×** | 0.15 ms | **43×** |
+| End biome map, 1:4 | 0.66 ms | 0.054 ms | **12×** | 0.077 ms | 8.6× |
+| Overworld biome map, 1:1 | 69.1 ms | 7.7 ms | **9.0×** | 2.8 ms | **25×** |
+| Overworld biome map, 1:4 | 90.4 ms | 20.6 ms | **4.4×** | 4.9 ms | **18×** |
+| Does a seed have a Cherry Grove within 100 blocks of the origin? | 4.0 ms | 0.78 ms | **5.1×** | | |
+| Does a seed have a Cherry Grove at the origin? | 25.3 µs | 7.1 µs | **3.5×** | | |
+| Scan 4 million regions for quad witch huts | 5.5 µs | 1.6 µs | **3.4×** | | |
+| Approximate surface heights, 128×128 | 26.0 ms | 9.2 ms | **2.8×** | 2.5 ms | **11×** |
+| Find a village and check its biome | 7.5 µs | 2.7 µs | **2.8×** | | |
+| Terrain of 16 chunks, every block | 11.1 ms | 4.8 ms | **2.3×** | | |
+| Overworld biome map of 1.17, 1:4 | 0.90 ms | 0.48 ms | **1.9×** | 0.25 ms | 3.6× |
+
+The version is 26.4 unless the table says otherwise. The 1:4 maps have 256×256 cells and the 1:1 map has 512×512. The C library has no threads of its own, so its times are for one core. The End map is so quick that sharing it between cores costs more than it saves.
+
+Not everything gains as much. Fully seeding a generator and finding the spawn are 1.1× as fast, and finding strongholds is 1.3×. Rolling the loot of a buried treasure is slower, at 229 ns instead of 147 ns.
+
+These are the best of five rounds on an Apple M1 with eight cores. The C version was built with Apple clang 21 and its own release flags. `tools/harness/speed.sh` measures it all again on your computer, and fails if the two versions disagree.
+
 ## Relationship to upstream
 
 This is a port to Blood of [xpple's fork](https://github.com/xpple/cubiomes) of [Cubiomes by Cubitect](https://github.com/Cubitect/cubiomes). Both of those are C libraries. The port has its own API and no C interface, so C programs and the [Java bindings](https://github.com/xpple/cubiomes/tree/java-bindings) need the C version.
@@ -311,7 +339,7 @@ $ tools/harness/compare.sh
 $ blood run --release harness.main -- time seed.21
 ```
 
-The first needs a full clone, clang and CMake, and takes about a minute. The workflow [Compare with C](.github/workflows/compare.yml) runs both on GitHub.
+The first needs a full clone, clang and CMake, and takes about a minute. The workflow [Compare with C](.github/workflows/compare.yml) runs both on GitHub. `tools/harness/speed.sh` needs the same as the first, and measures the [speed](#speed) of both versions.
 
 ## License
 
