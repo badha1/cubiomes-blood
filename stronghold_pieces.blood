@@ -1,0 +1,354 @@
+/// The pieces of strongholds.
+namespace cubiomes
+
+/// How often a piece is chosen, how many there may be (0 is no limit) and from which depth on.
+@derive(Copy)
+priv struct StrongholdPiece { kind: PieceKind, offset: Pos3, size: Pos3, weight: i32, count_max: i32 = 0, depth_min: i32 = 0 }
+
+priv const STRONGHOLD_PIECES: [StrongholdPiece; 11] = [
+    StrongholdPiece { kind: PieceKind.Straight, offset: Pos3 { x: -1, y: -1 }, size: Pos3 { x: 5, y: 5, z: 7 }, weight: 40 },
+    StrongholdPiece { kind: PieceKind.PrisonHall, offset: Pos3 { x: -1, y: -1 }, size: Pos3 { x: 9, y: 5, z: 11 }, weight: 5, count_max: 5 },
+    StrongholdPiece { kind: PieceKind.LeftTurn, offset: Pos3 { x: -1, y: -1 }, size: Pos3 { x: 5, y: 5, z: 5 }, weight: 20 },
+    StrongholdPiece { kind: PieceKind.RightTurn, offset: Pos3 { x: -1, y: -1 }, size: Pos3 { x: 5, y: 5, z: 5 }, weight: 20 },
+    StrongholdPiece { kind: PieceKind.RoomCrossing, offset: Pos3 { x: -4, y: -1 }, size: Pos3 { x: 11, y: 7, z: 11 }, weight: 10, count_max: 6 },
+    StrongholdPiece { kind: PieceKind.StraightStairsDown, offset: Pos3 { x: -1, y: -7 }, size: Pos3 { x: 5, y: 11, z: 8 }, weight: 5, count_max: 5 },
+    StrongholdPiece { kind: PieceKind.StairsDown, offset: Pos3 { x: -1, y: -7 }, size: STAIRS_DOWN_SIZE, weight: 5, count_max: 5 },
+    StrongholdPiece { kind: PieceKind.FiveCrossing, offset: Pos3 { x: -4, y: -3 }, size: Pos3 { x: 10, y: 9, z: 11 }, weight: 5, count_max: 4 },
+    StrongholdPiece { kind: PieceKind.ChestCorridor, offset: Pos3 { x: -1, y: -1 }, size: Pos3 { x: 5, y: 5, z: 7 }, weight: 5, count_max: 4 },
+    StrongholdPiece { kind: PieceKind.Library, offset: Pos3 { x: -4, y: -1 }, size: Pos3 { x: 14, y: 11, z: 15 }, weight: 10, count_max: 2, depth_min: 5 },
+    StrongholdPiece { kind: PieceKind.PortalRoom, offset: Pos3 { x: -4, y: -1 }, size: Pos3 { x: 11, y: 8, z: 16 }, weight: 20, count_max: 1, depth_min: 6 },
+]
+/// The boxes of the pieces in each direction, and at last one around all of them.
+priv const STRONGHOLD_BOXES: [[Bounds; 4]; 12] = stronghold_boxes()
+priv fn stronghold_boxes() -> [[Bounds; 4]; 12] {
+    let boxes = [door_boxes(STRONGHOLD_REACH_OFFSET, STRONGHOLD_REACH); 12]
+    for number in 0..STRONGHOLD_PIECES.len() { boxes[number] = door_boxes(STRONGHOLD_PIECES[number].offset, STRONGHOLD_PIECES[number].size) }
+    boxes
+}
+priv const STAIRS_DOWN_SIZE: Pos3 = Pos3 { x: 5, y: 11, z: 5 }
+/// A library without room for its second floor.
+priv const LOW_LIBRARY_HEIGHT: i32 = 6
+priv const STRONGHOLD_DEPTH_MAX: i32 = 50
+/// The box around all of `STRONGHOLD_PIECES`.
+priv const STRONGHOLD_REACH_OFFSET: Pos3 = Pos3 { x: -4, y: -7 }
+priv const STRONGHOLD_REACH: Pos3 = Pos3 { x: 14, y: 17, z: 16 }
+/// Pieces, other than the ends of corridors, must be above this height.
+priv const STRONGHOLD_HEIGHT_MIN: i32 = 11
+/// Far more than are ever needed. Most strongholds have a portal at the first attempt.
+priv const STRONGHOLD_ATTEMPTS_MAX: u64 = 100000
+
+/// A lit portal in `Piece.details`.
+pub const PORTAL_LIT: i32 = 1 << 12
+
+priv struct Stronghold {
+    version: Version
+    pieces: Vec<Piece> = Vec.with_capacity(PIECES_EXPECTED)
+    boxes: PieceBoxes = PieceBoxes.new(PIECES_EXPECTED, 16)
+    /// The pieces that have not been extended yet.
+    pending: Vec<u64> = Vec.new()
+    random: JavaRandom
+    counts: [i32; 11] = [0; 11]
+    /// The number of the last piece that was chosen.
+    last: Option<u64> = .None
+    choice: StrongholdChoice = StrongholdChoice {}
+}
+
+/// Which piece each draw chooses. It changes only when there are as many of a piece as there may be.
+priv struct StrongholdChoice {
+    /// The weights add up to at most 145.
+    numbers: [u8; 145] = [0; 145]
+    weight_total: i32 = 0
+    /// Whether there may be more of a piece that has a limit. The stronghold is finished otherwise.
+    has_limited: bool = false
+}
+
+priv fn StrongholdChoice.update(mut choice: StrongholdChoice, counts: [i32; 11]) {
+    choice.weight_total = 0
+    choice.has_limited = false
+    for number in 0..STRONGHOLD_PIECES.len() {
+        let piece = STRONGHOLD_PIECES[number]
+        if piece.count_max > 0 {
+            if counts[number] >= piece.count_max { continue }
+            choice.has_limited = true
+        }
+        for _ in 0..piece.weight {
+            choice.numbers[choice.weight_total.to_u64()] = number.to_u8()
+            choice.weight_total += 1
+        }
+    }
+}
+
+/// The pieces of a stronghold, starting at height 64. The chests and the eyes in the portal are not
+/// listed.
+///
+/// The game starts over until there is a portal room.
+pub fn stronghold_pieces(version: Version, seed: u64, chunk_x: i32, chunk_z: i32) -> Vec<Piece> {
+    let r = chunk_random(seed, chunk_x, chunk_z)
+    // Before 1.13 every chunk discards one number first, and further attempts go on from there.
+    if version <= Version.V1_12 { r.skip(1) }
+    let pieces: Vec<Piece> = Vec.new()
+    for attempt in 0..STRONGHOLD_ATTEMPTS_MAX {
+        if version > Version.V1_12 { r = attempt_stronghold_random(seed, attempt, chunk_x, chunk_z) }
+        let stronghold = Stronghold { version, random: r }
+        stronghold.generate(chunk_x, chunk_z)
+        r = stronghold.random
+        let has_portal = stronghold.counts[10] > 0
+        pieces = stronghold.pieces
+        if has_portal { break }
+        if version <= Version.V1_12 { draw_stronghold_height(pieces, mut r) }
+    }
+    pieces
+}
+
+@overflow(wrap)
+priv fn attempt_stronghold_random(seed: u64, attempt: u64, chunk_x: i32, chunk_z: i32) -> JavaRandom { chunk_random(seed + attempt, chunk_x, chunk_z) }
+
+/// Draws the height as the game does before it discards an attempt, which matters for the next one.
+priv fn draw_stronghold_height(pieces: [Piece], mut r: JavaRandom) {
+    let bounds = pieces_bounds(pieces)
+    // The top is at most ten blocks below sea level.
+    let top_max: i32 = 53
+    let top_min = bounds.max.y - bounds.min.y + 2
+    if top_min < top_max { let _ = r.next_int(top_max - top_min) }
+}
+
+priv fn Stronghold.generate(mut stronghold: Stronghold, chunk_x: i32, chunk_z: i32) {
+    let pos = Pos3 { x: chunk_x * 16 + 2, y: 64, z: chunk_z * 16 + 2 }
+    let rotation = start_rotation(stronghold.version, mut stronghold.random)
+    let kind = PieceKind.StairsDown
+    let bounds = Bounds.facing(pos, Pos3 {}, STAIRS_DOWN_SIZE, SOUTH)
+    stronghold.boxes.push(bounds)
+    stronghold.pieces.push(Piece { name: kind.name(), kind, pos, bounds, rotation })
+    stronghold.choice.update(stronghold.counts)
+    stronghold.extend_piece(0)
+    while stronghold.pending.len() > 0 && stronghold.choice.has_limited {
+        let index = stronghold.random.next_int(stronghold.pending.len().to_i32()).to_u64()
+        if stronghold.pending.try_remove(index) is .Some(next) { stronghold.extend_piece(next) }
+    }
+}
+
+priv fn Stronghold.is_available(stronghold: Stronghold, number: u64) -> bool {
+    let count_max = STRONGHOLD_PIECES[number].count_max
+    count_max == 0 || stronghold.counts[number] < count_max
+}
+
+/// Adds the pieces behind the doors of a piece. Doors are at a distance along the side, and up from
+/// the bottom.
+priv fn Stronghold.extend_piece(mut stronghold: Stronghold, index: u64) {
+    let facing = stronghold.pieces[index].rotation
+    let details = stronghold.pieces[index].details
+    let left = left_side(facing)
+    let right = right_side(facing)
+    match stronghold.pieces[index].kind {
+        .Straight => {
+            stronghold.extend(index, facing, 1, 1)
+            if details & 1 != 0 { stronghold.extend(index, left, 2, 1) }
+            if details & 2 != 0 { stronghold.extend(index, right, 2, 1) }
+        }
+        .PrisonHall | .StraightStairsDown | .StairsDown | .ChestCorridor => stronghold.extend(index, facing, 1, 1)
+        .LeftTurn => stronghold.extend(index, if facing == NORTH || facing == EAST { left } else { right }, 1, 1)
+        .RightTurn => stronghold.extend(index, if facing == NORTH || facing == EAST { right } else { left }, 1, 1)
+        .RoomCrossing => {
+            stronghold.extend(index, facing, 4, 1)
+            stronghold.extend(index, left, 4, 1)
+            stronghold.extend(index, right, 4, 1)
+        }
+        .FiveCrossing => {
+            let is_low_first = facing == EAST || facing == SOUTH
+            let near = if is_low_first { 3 } else { 5 }
+            let far = if is_low_first { 5 } else { 3 }
+            stronghold.extend(index, facing, 5, 1)
+            if details & 1 != 0 { stronghold.extend(index, left, 1, near) }
+            if details & 2 != 0 { stronghold.extend(index, left, 7, far) }
+            if details & 4 != 0 { stronghold.extend(index, right, 1, near) }
+            if details & 8 != 0 { stronghold.extend(index, right, 7, far) }
+        }
+        _ => {}
+    }
+}
+
+/// Adds a random piece at a side of another one, or the end of a corridor if nothing else fits.
+priv fn Stronghold.extend(mut stronghold: Stronghold, index: u64, side: i32, across: i32, up: i32) {
+    let bounds = stronghold.pieces[index].bounds
+    let depth = stronghold.pieces[index].depth + 1
+    if depth > STRONGHOLD_DEPTH_MAX + 1 || !stronghold.choice.has_limited { return }
+    let outside = bounds.outside(side, across)
+    if !is_near_start(stronghold.pieces, outside, PIECE_DISTANCE_MAX) { return }
+    let pos = Pos3 { x: outside.x, y: bounds.min.y + up, z: outside.z }
+    stronghold.boxes.look_near(STRONGHOLD_BOXES[11][side.to_u64()].moved(pos))
+    // The first stairs always lead to a crossing, which does not count towards the limit.
+    if index == 0 && stronghold.add(7, pos, side, depth) { return }
+    if stronghold.add_random(pos, side, depth) { return }
+    if stronghold.corridor_end(pos, side) is .Some(end) { stronghold.push(PieceKind.FillerCorridor, pos, end, side, depth, 0) }
+}
+
+/// Makes five attempts to add a piece. Returns whether one succeeded.
+priv fn Stronghold.add_random(mut stronghold: Stronghold, pos: Pos3, facing: i32, depth: i32) -> bool {
+    let weight_total = stronghold.choice.weight_total
+    for _ in 0..5 {
+        let draw = stronghold.random.next_int(weight_total)
+        let number = stronghold.choice.numbers[draw.to_u64()].to_u64()
+        // A piece that does not fit gives way to the ones after it.
+        while number < STRONGHOLD_PIECES.len() {
+            if depth < STRONGHOLD_PIECES[number].depth_min { break }
+            if stronghold.last == Option.Some(number) { break }
+            if stronghold.add(number, pos, facing, depth) {
+                stronghold.counts[number] += 1
+                stronghold.last = .Some(number)
+                if stronghold.counts[number] == STRONGHOLD_PIECES[number].count_max { stronghold.choice.update(stronghold.counts) }
+                return true
+            }
+            number += 1
+            while number < STRONGHOLD_PIECES.len() && !stronghold.is_available(number) { number += 1 }
+        }
+    }
+    false
+}
+
+priv fn Stronghold.fits(stronghold: Stronghold, bounds: Bounds) -> bool {
+    bounds.min.y >= STRONGHOLD_HEIGHT_MIN && !stronghold.boxes.collides(bounds)
+}
+
+priv fn Stronghold.add(mut stronghold: Stronghold, number: u64, pos: Pos3, facing: i32, depth: i32) -> bool {
+    let kind = STRONGHOLD_PIECES[number].kind
+    let bounds = STRONGHOLD_BOXES[number][facing.to_u64()].moved(pos)
+    if !stronghold.fits(bounds) {
+        if kind != PieceKind.Library { return false }
+        bounds.max.y = bounds.min.y + LOW_LIBRARY_HEIGHT - 1
+        if !stronghold.fits(bounds) { return false }
+    }
+    // The right turns were left turns by mistake until 1.14.
+    if kind == PieceKind.RightTurn && stronghold.version < Version.V1_14 { kind = PieceKind.LeftTurn }
+    let details = draw_stronghold_details(kind, mut stronghold.random)
+    stronghold.push(kind, pos, bounds, facing, depth, details)
+    true
+}
+
+priv fn Stronghold.push(mut stronghold: Stronghold, kind: PieceKind, pos: Pos3, bounds: Bounds, facing: i32, depth: i32, details: i32) {
+    stronghold.pending.push(stronghold.pieces.len())
+    stronghold.boxes.push(bounds)
+    stronghold.pieces.push(Piece { name: kind.name(), kind, pos, bounds, rotation: facing, depth, details })
+}
+
+/// Draws the type of the entrance, and the parts that are optional.
+priv fn draw_stronghold_details(kind: PieceKind, mut r: JavaRandom) -> i32 {
+    if kind == PieceKind.PortalRoom { return 0 }
+    let _ = r.next_int(5)
+    let details: i32 = 0
+    match kind {
+        .Straight => for bit in [1i32, 2] { if r.next_int(2) == 0 { details |= bit } }
+        .RoomCrossing => if r.next_int(5) == 2 { details = 1 }
+        .FiveCrossing => {
+            for bit in [1i32, 2, 4] { if r.next(1) != 0 { details |= bit } }
+            if r.next_int(3) > 0 { details |= 8 }
+        }
+        _ => {}
+    }
+    details
+}
+
+/// The box of a corridor that fills the gap of up to three blocks to the next piece, if there is one
+/// on the same level.
+priv fn Stronghold.corridor_end(stronghold: Stronghold, pos: Pos3, facing: i32) -> Option<Bounds> {
+    let offset = Pos3 { x: -1, y: -1 }
+    let whole = Bounds.facing(pos, offset, Pos3 { x: 5, y: 5, z: 4 }, facing)
+    let other = stronghold.boxes.first_hit(whole)?
+    if other.min.y != whole.min.y { return .None }
+    let length_min: i32 = if stronghold.version < Version.V1_17 { 0 } else { 1 }
+    for step in 0..3 - length_min {
+        let length = 2 - step
+        if Bounds.facing(pos, offset, Pos3 { x: 5, y: 5, z: length }, facing).intersects(other) { continue }
+        // The corridor reaches one block into the other piece.
+        let bounds = Bounds.facing(pos, offset, Pos3 { x: 5, y: 5, z: length + 1 }, facing)
+        if bounds.min.y > 1 { return .Some(bounds) }
+    }
+    .None
+}
+
+// ── Chests and portals ─────────────────────────────────────────────────────────
+
+/// The pieces build their walls from random stones, chunk by chunk, so that the chests depend on
+/// everything before them in their chunk.
+fn stronghold_pieces_with_chests(loot: ChestSeeds, chunk_x: i32, chunk_z: i32) -> Vec<Piece> {
+    let pieces = stronghold_pieces(loot.version, loot.seed, chunk_x, chunk_z)
+    let all = pieces_bounds(pieces)
+    for x in all.min.x >> 4..=all.max.x >> 4 {
+        for z in all.min.z >> 4..=all.max.z >> 4 {
+            let chunk = Pos { x: x * 16, z: z * 16 }
+            let r = loot.random(chunk)
+            for piece in mut pieces { if piece.bounds.intersects_chunk(chunk.x, chunk.z) { piece.build_stronghold_part(chunk, mut r) } }
+        }
+    }
+    pieces
+}
+
+/// The number of random stones that the walls, floor and ceiling of a piece take in a chunk.
+priv fn Piece.draw_walls(piece: Piece, chunk: Pos, mut r: RandomSource) {
+    let size = Pos3 { x: piece.bounds.max.x - piece.bounds.min.x + 1, y: piece.bounds.max.y - piece.bounds.min.y + 1, z: piece.bounds.max.z - piece.bounds.min.z + 1 }
+    if piece.rotation & 1 != 0 { size = Pos3 { x: size.z, y: size.y, z: size.x } }
+    let stones: i32 = 0
+    for x in 0..size.x {
+        for z in 0..size.z {
+            if !piece.bounds.block(piece.rotation, x, z).is_in_chunk(chunk.x, chunk.z) { continue }
+            let is_wall = x == 0 || x == size.x - 1 || z == 0 || z == size.z - 1
+            stones += if is_wall { size.y } else { 2 }
+        }
+    }
+    r.skip(stones.to_u64())
+}
+
+/// Adds a chest if its block is in the chunk.
+fn Piece.add_chest_in_chunk(mut piece: Piece, x: i32, z: i32, table: str, chunk: Pos, mut r: RandomSource) {
+    let pos = piece.bounds.block(piece.rotation, x, z)
+    if pos.is_in_chunk(chunk.x, chunk.z) { piece.chests.push(Chest { pos, table: table.clone(), seed: r.next_long() }) }
+}
+
+/// Draws what the game draws for the part of a piece in a chunk.
+priv fn Piece.build_stronghold_part(mut piece: Piece, chunk: Pos, mut r: RandomSource) {
+    if piece.kind == PieceKind.PortalRoom {
+        piece.build_portal(chunk, mut r)
+        return
+    }
+    if piece.kind == PieceKind.FillerCorridor { return }
+    piece.draw_walls(chunk, mut r)
+    match piece.kind {
+        // Four torches.
+        .Straight => r.skip(4)
+        .PrisonHall => r.skip(12)
+        .RoomCrossing => if piece.details != 0 { piece.add_chest_in_chunk(3, 8, "chests/stronghold_crossing", chunk, mut r) }
+        .FiveCrossing => r.skip(109)
+        .ChestCorridor => piece.add_chest_in_chunk(3, 3, "chests/stronghold_corridor", chunk, mut r)
+        .Library => {
+            // Cobwebs.
+            r.skip(10 * 4 * 13)
+            piece.add_chest_in_chunk(3, 5, "chests/stronghold_library", chunk, mut r)
+            let is_tall = piece.bounds.max.y - piece.bounds.min.y + 1 > LOW_LIBRARY_HEIGHT
+            if is_tall { piece.add_chest_in_chunk(12, 1, "chests/stronghold_library", chunk, mut r) }
+        }
+        _ => {}
+    }
+}
+
+priv const PORTAL_FRAMES: [Pos; 12] = [
+    Pos { x: 4, z: 8 }, Pos { x: 5, z: 8 }, Pos { x: 6, z: 8 }, Pos { x: 4, z: 12 }, Pos { x: 5, z: 12 }, Pos { x: 6, z: 12 },
+    Pos { x: 3, z: 9 }, Pos { x: 3, z: 10 }, Pos { x: 3, z: 11 }, Pos { x: 7, z: 9 }, Pos { x: 7, z: 10 }, Pos { x: 7, z: 11 },
+]
+
+/// Each chunk draws all twelve eyes anew, but places only those inside it. If it drew all twelve, it
+/// also lights its part of the portal, whether or not the other eyes are there.
+priv fn Piece.build_portal(mut piece: Piece, chunk: Pos, mut r: RandomSource) {
+    r.skip(760)
+    let has_all = true
+    for i in 0..PORTAL_FRAMES.len() {
+        if r.next_float() <= 0.9 {
+            has_all = false
+            continue
+        }
+        let frame = PORTAL_FRAMES[i]
+        if piece.bounds.block(piece.rotation, frame.x, frame.z).is_in_chunk(chunk.x, chunk.z) { piece.details |= 1i32 << i.to_i32() }
+    }
+    if !has_all { return }
+    for corner in [(4i32, 9i32), (4, 11), (6, 9), (6, 11)] {
+        if piece.bounds.block(piece.rotation, corner.0, corner.1).is_in_chunk(chunk.x, chunk.z) { piece.details |= PORTAL_LIT }
+    }
+}

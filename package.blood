@@ -1,0 +1,6 @@
+/// `cubiomes`: Minecraft Java Edition biome, terrain, structure, ore and loot generation.
+Package {
+    name: "cubiomes"
+    version: "0.1.0"
+    caps: []
+}

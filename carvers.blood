@@ -1,0 +1,383 @@
+/// The caves and canyons that carvers cut through chunks, from 1.13 on.
+namespace cubiomes
+
+@derive(Copy, Eq)
+pub enum Carver { Canyon, UnderwaterCanyon, Cave, ExtraUndergroundCave, OceanCave, UnderwaterCave, NetherCave }
+
+/// How a carver draws the height of a start.
+@derive(Copy)
+pub enum CarverHeights {
+    /// `(min, max, inner)`: lower heights are more likely.
+    BiasedToBottom(i32, i32, i32)
+    /// `(min, max)`
+    Uniform(i32, i32)
+}
+
+/// The settings of a carver in a version.
+@derive(Copy)
+pub struct CarverConfig {
+    pub carver: Carver
+    /// The chance that a chunk has a start.
+    pub probability: f32
+    /// The place of the carver among those of a chunk, which seeds its random numbers.
+    pub index: i32
+    pub heights: CarverHeights
+}
+
+// Carvers reach 8 chunks far, so a chunk is cut from the starts in 17 by 17 chunks.
+const CARVER_REACH: i32 = 8
+/// The number of biomes around a chunk that matter to its carvers.
+pub const CARVER_BIOMES_LEN: u64 = 289
+
+priv const CARVER_LENGTH: i32 = 112
+priv const PI_F32: f32 = 3.1415927
+priv const TWO_PI_F32: f32 = 6.2831855
+priv const HALF_PI_F32: f32 = 1.5707964
+
+/// The settings of a carver, or `None` if the version does not have it. The biome is the one of
+/// the chunk at scale 1:16. It only matters for caves up to 1.17.
+pub fn CarverConfig.of(carver: Carver, version: Version, biome: i32) -> Option<CarverConfig> {
+    if version < Version.V1_13 { return .None }
+    let is_legacy = version <= Version.V1_17
+    let canyon_heights: CarverHeights = .BiasedToBottom(20, 67, 8)
+    let cave_heights: CarverHeights = .BiasedToBottom(0, 127, 8)
+    match carver {
+        .Canyon => if is_legacy {
+            .Some(CarverConfig { carver, probability: 0.02, index: 1, heights: canyon_heights })
+        } else {
+            .Some(CarverConfig { carver, probability: 0.01, index: 2, heights: .Uniform(10, 67) })
+        }
+        .UnderwaterCanyon => if is_legacy { .Some(CarverConfig { carver, probability: 0.02, index: 0, heights: canyon_heights }) } else { .None }
+        .Cave => if is_legacy {
+            let chunks_per_start: f32 = if is_cold_or_deep_ocean(biome) { 15.0 } else { 7.0 }
+            .Some(CarverConfig { carver, probability: 1.0 / chunks_per_start, index: 0, heights: cave_heights })
+        } else {
+            .Some(CarverConfig { carver, probability: 0.15, index: 0, heights: .Uniform(-56, 180) })
+        }
+        .ExtraUndergroundCave => if is_legacy { .None } else { .Some(CarverConfig { carver, probability: 0.07, index: 1, heights: .Uniform(-56, 47) }) }
+        .OceanCave => if is_legacy && version >= Version.V1_16 {
+            .Some(CarverConfig { carver, probability: 1.0 / 15.0, index: 1, heights: cave_heights })
+        } else { .None }
+        .UnderwaterCave => if is_legacy { .Some(CarverConfig { carver, probability: 1.0 / 15.0, index: 1, heights: cave_heights }) } else { .None }
+        .NetherCave => .Some(CarverConfig { carver, probability: 0.2, index: 0, heights: .Uniform(0, 126) })
+    }
+}
+
+priv fn is_cold_or_deep_ocean(biome: i32) -> bool { Biome.is_deep_ocean(biome) || biome == Biome.FROZEN_OCEAN }
+
+/// Whether a carver can start in a chunk with a biome. Only carvers of oceans depend on it.
+pub fn is_viable_carver_biome(carver: Carver, biome: i32) -> bool {
+    match carver {
+        .UnderwaterCanyon | .OceanCave => Biome.is_oceanic(biome)
+        .UnderwaterCave => is_cold_or_deep_ocean(biome)
+        _ => true
+    }
+}
+
+/// The random numbers of the start of a carver in a chunk, or `None` if it does not start there.
+/// The lower 48 bits of the world seed decide it.
+@overflow(wrap)
+pub fn CarverConfig.start(config: CarverConfig, seed: u64, chunk_x: i32, chunk_z: i32) -> Option<JavaRandom> {
+    let random = chunk_random(seed + config.index.to_u64(), chunk_x, chunk_z)
+    if random.next_float() <= config.probability { .Some(random) } else { .None }
+}
+
+/// The blocks that a carver removes from a chunk, in the order of the game. The terrain, and the
+/// blocks that carvers do not replace, are not considered.
+///
+/// `biomes` has the biomes of the chunks around it at scale 1:16, from `chunk_x - 8` and
+/// `chunk_z - 8` on, in rows along x. It can be empty for carvers that start in any biome.
+@overflow(wrap)
+pub fn CarverConfig.carve(config: CarverConfig, version: Version, seed: u64, chunk_x: i32, chunk_z: i32, biomes: [i32]) -> Vec<Pos3>
+    requires biomes.len() == CARVER_BIOMES_LEN || is_viable_carver_biome(config.carver, Biome.NONE) {
+    let is_tall = version >= Version.V1_18 && config.carver != Carver.NetherCave
+    let height = if is_tall { 384 } else if config.carver == Carver.NetherCave { 128 } else { 256 }
+    let carving = Carving {
+        chunk_x, chunk_z, height
+        y_min: if is_tall { -64 } else { 0 }
+        is_carved: Vec.filled((256 * height).to_u64(), false)
+        blocks: Vec.new()
+    }
+    for x in 0..=2 * CARVER_REACH {
+        for z in 0..=2 * CARVER_REACH {
+            if !biomes.is_empty() && !is_viable_carver_biome(config.carver, biomes[(z * (2 * CARVER_REACH + 1) + x).to_u64()]) { continue }
+            let start_x = chunk_x + x - CARVER_REACH
+            let start_z = chunk_z + z - CARVER_REACH
+            if config.start(seed, start_x, start_z) is .Some(random) {
+                match config.carver {
+                    .Canyon | .UnderwaterCanyon => carve_canyon(mut carving, config, version, random, start_x, start_z)
+                    _ => carve_caves(mut carving, config, version, random, start_x, start_z)
+                }
+            }
+        }
+    }
+    move carving.blocks
+}
+
+/// Draws a height.
+pub fn CarverHeights.draw(heights: CarverHeights, mut random: JavaRandom) -> i32 {
+    match heights {
+        .Uniform(min, max) => random.next_int_between(min, max)
+        .BiasedToBottom(min, max, inner) => {
+            let limit = random.next_int(max - min - inner + 1)
+            random.next_int(limit + inner) + min
+        }
+    }
+}
+
+/// The chunk that is cut, and what is already gone from it.
+priv struct Carving {
+    chunk_x: i32
+    chunk_z: i32
+    y_min: i32
+    height: i32
+    is_carved: Vec<bool>
+    blocks: Vec<Pos3>
+}
+
+@derive(Copy)
+priv struct Ellipsoid { x: f64, y: f64, z: f64, radius: f64, radius_y: f64 }
+
+/// Whether the rest of a tunnel can still reach the chunk that is cut.
+@overflow(wrap)
+priv fn Carving.can_be_reached(carving: Carving, x: f64, z: f64, steps_left: i32, width: f32) -> bool {
+    let offset_x = x - (carving.chunk_x * 16 + 8).to_f64()
+    let offset_z = z - (carving.chunk_z * 16 + 8).to_f64()
+    let left = steps_left.to_f64()
+    let reach = (width + 2.0 + 16.0).to_f64()
+    offset_x * offset_x + offset_z * offset_z - left * left <= reach * reach
+}
+
+/// Removes the blocks of an ellipsoid. `is_kept` gets a position relative to the center, where the
+/// radius is 1, and the height of the block above the bottom of the world.
+@overflow(wrap)
+priv fn Carving.carve_ellipsoid(mut carving: Carving, shape: Ellipsoid, is_kept: (f64, f64, f64, i32) -> bool) {
+    let block_x = carving.chunk_x * 16
+    let block_z = carving.chunk_z * 16
+    let reach = 16.0 + shape.radius * 2.0
+    if (shape.x - (block_x + 8).to_f64()).abs() > reach { return }
+    if (shape.z - (block_z + 8).to_f64()).abs() > reach { return }
+    let (x_first, x_last) = carved_span(shape.x, shape.radius, block_x)
+    let (z_first, z_last) = carved_span(shape.z, shape.radius, block_z)
+    let y_below = std.num.max((shape.y - shape.radius_y).floor().to_i32() - 1, carving.y_min + 1)
+    let y_last = std.num.min((shape.y + shape.radius_y).floor().to_i32() + 1, carving.y_min + carving.height - 1)
+    for x in x_first..=x_last {
+        let part_x = ((block_x + x).to_f64() + 0.5 - shape.x) / shape.radius
+        for z in z_first..=z_last {
+            let part_z = ((block_z + z).to_f64() + 0.5 - shape.z) / shape.radius
+            if part_x * part_x + part_z * part_z >= 1.0 { continue }
+            let y = y_last
+            while y > y_below {
+                let level = y - carving.y_min
+                let part_y = (y.to_f64() - 0.5 - shape.y) / shape.radius_y
+                let cell = (level * 256 + z * 16 + x).to_u64()
+                if !is_kept(part_x, part_y, part_z, level) && !carving.is_carved[cell] {
+                    carving.is_carved[cell] = true
+                    carving.blocks.push(Pos3 { x: block_x + x, y, z: block_z + z })
+                }
+                y -= 1
+            }
+        }
+    }
+}
+
+/// The first and last block of a chunk that an ellipsoid can reach along x or z.
+priv fn carved_span(center: f64, radius: f64, block: i32) -> (i32, i32) {
+    let first = ((center - radius).floor() - block.to_f64()).to_i32() - 1
+    let last = ((center + radius).floor() - block.to_f64()).to_i32()
+    (std.num.max(first, 0), std.num.min(last, 15))
+}
+
+/// The direction of a tunnel or canyon, and how it changes.
+@derive(Copy)
+priv struct Heading { yaw: f32, pitch: f32, yaw_change: f32 = 0.0, pitch_change: f32 = 0.0 }
+
+/// Draws the next changes of the direction.
+priv fn Heading.turn(mut heading: Heading, mut random: JavaRandom) {
+    heading.pitch_change += drawn_turn(mut random) * 2.0
+    heading.yaw_change += drawn_turn(mut random) * 4.0
+}
+
+priv fn drawn_turn(mut random: JavaRandom) -> f32 {
+    let first = random.next_float()
+    let difference = first - random.next_float()
+    difference * random.next_float()
+}
+
+@overflow(wrap)
+priv fn carve_canyon(mut carving: Carving, config: CarverConfig, version: Version, random_start: JavaRandom, start_x: i32, start_z: i32) {
+    let random = random_start
+    let x = (start_x * 16 + random.next_int(16)).to_f64()
+    let y = config.heights.draw(mut random).to_f64()
+    let z = (start_z * 16 + random.next_int(16)).to_f64()
+    let yaw = random.next_float() * TWO_PI_F32
+    let heading = Heading { yaw, pitch: random.next_float_between(-0.125, 0.125) }
+    let slope = random.next_float()
+    let thickness = slope * 4.0 + random.next_float() * 2.0
+    let length = if version <= Version.V1_16 { CARVER_LENGTH - random.next_int(CARVER_LENGTH / 4) } else { (CARVER_LENGTH.to_f32() * random.next_float_between(0.75, 1.0)).to_i32() }
+    let seed = random.next_long()
+    random.set_seed(seed)
+    let widths = canyon_widths(carving.height, mut random)
+
+    for step in 0..length {
+        let radius = 1.5 + (table_sin((step.to_f32() * PI_F32 / length.to_f32()).to_f64()) * thickness).to_f64()
+        let radius_x = radius * random.next_float_between(0.75, 1.0).to_f64()
+        let radius_y = radius * 3.0 * random.next_float_between(0.75, 1.0).to_f64()
+        let flat = table_cos(heading.pitch.to_f64())
+        x += (table_cos(heading.yaw.to_f64()) * flat).to_f64()
+        y += table_sin(heading.pitch.to_f64()).to_f64()
+        z += (table_sin(heading.yaw.to_f64()) * flat).to_f64()
+        heading.pitch = heading.pitch * 0.7 + heading.pitch_change * 0.05
+        heading.yaw += heading.yaw_change * 0.05
+        heading.pitch_change *= 0.8
+        heading.yaw_change *= 0.5
+        heading.turn(mut random)
+        if random.next_int(4) == 0 { continue }
+        if !carving.can_be_reached(x, z, length - step, thickness) { return }
+        carving.carve_ellipsoid(Ellipsoid { x, y, z, radius: radius_x, radius_y }) { part_x, part_y, part_z, level =>
+            (part_x * part_x + part_z * part_z) * widths[(level - 1).to_u64()].to_f64() + part_y * part_y / 6.0 >= 1.0
+        }
+    }
+}
+
+/// How narrow a canyon is at each height. Neighboring heights often have the same width, which
+/// makes the ledges of canyons.
+priv fn canyon_widths(height: i32, mut random: JavaRandom) -> Vec<f32> {
+    let widths: Vec<f32> = Vec.with_capacity(height.to_u64())
+    let width: f32 = 1.0
+    for level in 0..height {
+        if level == 0 || random.next_int(3) == 0 {
+            let factor = random.next_float()
+            width = 1.0 + factor * random.next_float()
+        }
+        widths.push(width * width)
+    }
+    widths
+}
+
+/// A range of floats that a carver draws from. Nothing is drawn if both ends are the same.
+@derive(Copy)
+priv struct FloatRange { min: f32, max: f32 }
+
+priv fn FloatRange.draw(range: FloatRange, mut random: JavaRandom) -> f32 {
+    if range.min == range.max { range.min } else { random.next_float_between(range.min, range.max) }
+}
+
+/// The proportions of caves.
+@derive(Copy)
+priv struct CaveShape { room_height: FloatRange, radius: FloatRange, radius_y: FloatRange, floor: FloatRange }
+
+priv const CAVE_SHAPE_1_13: CaveShape = CaveShape {
+    room_height: FloatRange { min: 0.5, max: 0.5 }
+    radius: FloatRange { min: 1.0, max: 1.0 }
+    radius_y: FloatRange { min: 1.0, max: 1.0 }
+    floor: FloatRange { min: -0.7, max: -0.7 }
+}
+priv const CAVE_SHAPE_1_18: CaveShape = CaveShape {
+    room_height: FloatRange { min: 0.1, max: 0.9 }
+    radius: FloatRange { min: 0.7, max: 1.4 }
+    radius_y: FloatRange { min: 0.8, max: 1.3 }
+    floor: FloatRange { min: -1.0, max: -0.4 }
+}
+
+@derive(Copy)
+priv struct Tunnel {
+    x: f64, y: f64, z: f64
+    yaw: f32, pitch: f32
+    thickness: f32
+    /// The factors of the radius along the ground and upwards.
+    scale: f64, scale_y: f64
+    /// The height of the tunnel relative to its width.
+    height: f64
+    /// The height of the floor relative to the center, where the radius is 1.
+    floor: f64
+    first_step: i32, length: i32
+}
+
+priv fn cave_thickness(is_nether: bool, mut random: JavaRandom) -> f32 {
+    let first = random.next_float()
+    let thickness = first * 2.0 + random.next_float()
+    if is_nether { return thickness * 2.0 }
+    if random.next_int(10) != 0 { return thickness }
+    let factor = random.next_float()
+    thickness * (factor * random.next_float() * 3.0 + 1.0)
+}
+
+/// Cuts the rooms and tunnels that start in a chunk.
+@overflow(wrap)
+priv fn carve_caves(mut carving: Carving, config: CarverConfig, version: Version, random_start: JavaRandom, start_x: i32, start_z: i32) {
+    let random = random_start
+    let is_nether = config.carver == Carver.NetherCave
+    let shape = if version >= Version.V1_18 && !is_nether { CAVE_SHAPE_1_18 } else { CAVE_SHAPE_1_13 }
+    let count = random.next_int(if is_nether { 10 } else { 15 })
+    count = random.next_int(count + 1)
+    count = random.next_int(count + 1)
+    for _ in 0..count {
+        let x = (start_x * 16 + random.next_int(16)).to_f64()
+        let y = config.heights.draw(mut random).to_f64()
+        let z = (start_z * 16 + random.next_int(16)).to_f64()
+        let scale = shape.radius.draw(mut random).to_f64()
+        let scale_y = shape.radius_y.draw(mut random).to_f64()
+        let floor = shape.floor.draw(mut random).to_f64()
+        let tunnel_count: i32 = 1
+        if random.next_int(4) == 0 {
+            let room_height = shape.room_height.draw(mut random).to_f64()
+            let radius = 1.5 + (1.0 + random.next_float() * 6.0).to_f64()
+            if version <= Version.V1_17 { let _ = random.next_long() }
+            carve_cave_part(mut carving, Ellipsoid { x: x + 1.0, y, z, radius, radius_y: radius * room_height }, floor)
+            tunnel_count += random.next_int(4)
+        }
+        for _ in 0..tunnel_count {
+            let yaw = random.next_float() * TWO_PI_F32
+            let pitch = (random.next_float() - 0.5) / 4.0
+            let thickness = cave_thickness(is_nether, mut random)
+            let length = CARVER_LENGTH - random.next_int(CARVER_LENGTH / 4)
+            let height = if is_nether { 5.0 } else { 1.0 }
+            carve_tunnel(mut carving, Tunnel { x, y, z, yaw, pitch, thickness, scale, scale_y, height, floor, first_step: 0, length }, random.next_long())
+        }
+    }
+}
+
+priv fn carve_cave_part(mut carving: Carving, shape: Ellipsoid, floor: f64) {
+    carving.carve_ellipsoid(shape) { part_x, part_y, part_z, _ => part_y <= floor || part_x * part_x + part_y * part_y + part_z * part_z >= 1.0 }
+}
+
+/// Cuts a tunnel. Wide tunnels split into two narrow ones, which do not split again, so this calls
+/// itself at most once.
+priv fn carve_tunnel(mut carving: Carving, start: Tunnel, seed: u64) {
+    let random = JavaRandom.new(seed)
+    let tunnel = start
+    let length = tunnel.length
+    let split_step = random.next_int(length / 2) + length / 4
+    let pitch_kept: f32 = if random.next_int(6) == 0 { 0.92 } else { 0.7 }
+    let heading = Heading { yaw: tunnel.yaw, pitch: tunnel.pitch }
+    for step in tunnel.first_step..length {
+        let radius = 1.5 + (table_sin((PI_F32 * step.to_f32() / length.to_f32()).to_f64()) * tunnel.thickness).to_f64()
+        let flat = table_cos(heading.pitch.to_f64())
+        tunnel.x += (table_cos(heading.yaw.to_f64()) * flat).to_f64()
+        tunnel.y += table_sin(heading.pitch.to_f64()).to_f64()
+        tunnel.z += (table_sin(heading.yaw.to_f64()) * flat).to_f64()
+        heading.pitch = heading.pitch * pitch_kept + heading.pitch_change * 0.1
+        heading.yaw += heading.yaw_change * 0.1
+        heading.pitch_change *= 0.9
+        heading.yaw_change *= 0.75
+        heading.turn(mut random)
+        if step == split_step && tunnel.thickness > 1.0 {
+            for side in [-HALF_PI_F32, HALF_PI_F32] {
+                let branch_seed = random.next_long()
+                let branch = tunnel
+                branch.thickness = random.next_float() * 0.5 + 0.5
+                branch.yaw = heading.yaw + side
+                branch.pitch = heading.pitch / 3.0
+                branch.height = 1.0
+                branch.first_step = step
+                carve_tunnel(mut carving, branch, branch_seed)
+            }
+            return
+        }
+        if random.next_int(4) == 0 { continue }
+        if !carving.can_be_reached(tunnel.x, tunnel.z, length - step, tunnel.thickness) { return }
+        let part = Ellipsoid { x: tunnel.x, y: tunnel.y, z: tunnel.z, radius: radius * tunnel.scale, radius_y: radius * tunnel.height * tunnel.scale_y }
+        carve_cave_part(mut carving, part, tunnel.floor)
+    }
+}

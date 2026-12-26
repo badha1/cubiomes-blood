@@ -1,0 +1,20 @@
+/// Draws a biome map around the origin into `map.ppm`.
+namespace examples.biome_map
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let generator = cubiomes.Generator.new(cubiomes.Version.V1_18, cubiomes.GeneratorOptions { large_biomes: true })
+        generator.set_seed(cubiomes.Dimension.Overworld, 123)
+
+        // An area of 120x120 chunks. The height is in steps of four blocks unless the scale is 1, so this
+        // is a plane near sea level.
+        let range = cubiomes.Range { scale: 16, x: -60, z: -60, size_x: 120, size_z: 120, y: 15, size_y: 1 }
+        // The cell (x, y, z) of the range is at `biomes[(y * size_z + z) * size_x + x]`.
+        let biomes = generator.buffer(range)
+        generator.generate(mut biomes, range)
+
+        let cells = biomes[0..range.plane_len()]
+        let image = cubiomes.BiomeColors.default().image(cells, 120, 120, 4, false)
+        std.sys.Fs.write("map.ppm", image.to_ppm())?
+    }
+}

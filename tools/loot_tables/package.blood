@@ -1,0 +1,6 @@
+/// `loot_tables`: turns the loot tables in `loot/loot_tables` into `tables/loot_sources.blood`.
+Package {
+    name: "loot_tables"
+    entry: "loot_tables.main"
+    caps: [.Env, .Fs, .Stdio]
+}

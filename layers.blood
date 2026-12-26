@@ -1,0 +1,1620 @@
+/// The layered Overworld biome generator of Beta 1.8 to 1.17.
+///
+/// Each layer maps an area of its parent layers to an area of its own. Layers work in place: a
+/// layer writes its area to the front of the buffer and uses the rest as working space, so one
+/// buffer of `LayerStack.buffer_len` cells serves the whole stack.
+namespace cubiomes
+
+/// A horizontal area in the cell units of some layer.
+@derive(Copy, Eq)
+pub struct Area {
+    pub x: i32
+    pub z: i32
+    pub width: i32
+    pub height: i32
+}
+
+@inline @overflow(wrap)
+pub fn Area.len(area: Area) -> u64 { area.width.to_u64() * area.height.to_u64() }
+
+/// The area with a border of one cell on each side.
+@inline @overflow(wrap)
+priv fn Area.bordered(area: Area) -> Area {
+    Area { x: area.x - 1, z: area.z - 1, width: area.width + 2, height: area.height + 2 }
+}
+
+/// The parent area that a zoom by two reads.
+@inline @overflow(wrap)
+priv fn Area.halved(area: Area) -> Area {
+    let x = area.x >> 1
+    let z = area.z >> 1
+    Area { x: x, z: z, width: ((area.x + area.width) >> 1) - x + 1, height: ((area.z + area.height) >> 1) - z + 1 }
+}
+
+/// The parent area that a Voronoi zoom by four reads, given an area that includes the -2 offset.
+@inline @overflow(wrap)
+priv fn Area.quartered(area: Area) -> Area {
+    let x = area.x >> 2
+    let z = area.z >> 2
+    Area { x: x, z: z, width: ((area.x + area.width) >> 2) - x + 2, height: ((area.z + area.height) >> 2) - z + 2 }
+}
+
+/// Temperature categories, which stand in for biome ids above scale 1:256.
+priv const OCEANIC: i32 = 0
+priv const WARM: i32 = 1
+priv const LUSH: i32 = 2
+priv const COLD: i32 = 3
+priv const FREEZING: i32 = 4
+
+/// What a layer does to its parent's area.
+@derive(Copy, Eq)
+pub enum LayerKind {
+    Continent, ZoomFuzzy, Zoom, Land, Land16, LandB18, Island, Snow, Snow16, Cool, Heat, Special
+    Mushroom, DeepOcean, Biome, Bamboo, Noise, BiomeEdge, Hills, River, Smooth, Sunflower, Shore
+    SwampRiver, RiverMix, OceanTemperature, OceanMix, OceanMixCoarse, Voronoi, Voronoi114
+}
+
+/// How a layer derives its seeds from the world seed.
+@derive(Copy, Eq)
+pub enum LayerSalt {
+    /// The seeds stay zero, as in the hills branch before 1.13.
+    Zero
+    /// The start salt is the SHA-256 value that Voronoi uses since 1.15.
+    Sha
+    Salt(u64)
+}
+
+/// One layer. `parent` and `parent_second` are layer ids in the same stack.
+@derive(Copy)
+pub struct Layer {
+    pub kind: LayerKind = .Continent
+    /// Cells of this layer per parent cell, along each axis.
+    pub zoom: i32 = 1
+    /// The largest border that this layer needs from its parents.
+    pub edge: i32 = 0
+    /// Blocks per cell, along each axis.
+    pub scale: i32 = 0
+    pub salt: LayerSalt = .Zero
+    pub start_salt: u64 = 0
+    pub start_seed: u64 = 0
+    pub parent: Option<u8> = .None
+    pub parent_second: Option<u8> = .None
+}
+
+/// The ids of the layers in a stack. The number is the scale. Not every version uses every layer.
+pub struct LayerId {}
+pub const LayerId.CONTINENT_4096: u8 = 0
+/// Beta 1.8 only.
+pub const LayerId.ZOOM_4096: u8 = 1
+/// Beta 1.8 only.
+pub const LayerId.LAND_4096: u8 = 2
+pub const LayerId.ZOOM_2048: u8 = 3
+pub const LayerId.LAND_2048: u8 = 4
+pub const LayerId.ZOOM_1024: u8 = 5
+pub const LayerId.LAND_1024_A: u8 = 6
+pub const LayerId.LAND_1024_B: u8 = 7
+pub const LayerId.LAND_1024_C: u8 = 8
+pub const LayerId.ISLAND_1024: u8 = 9
+pub const LayerId.SNOW_1024: u8 = 10
+pub const LayerId.LAND_1024_D: u8 = 11
+pub const LayerId.COOL_1024: u8 = 12
+pub const LayerId.HEAT_1024: u8 = 13
+pub const LayerId.SPECIAL_1024: u8 = 14
+pub const LayerId.ZOOM_512: u8 = 15
+pub const LayerId.LAND_512: u8 = 16
+pub const LayerId.ZOOM_256: u8 = 17
+pub const LayerId.LAND_256: u8 = 18
+pub const LayerId.MUSHROOM_256: u8 = 19
+pub const LayerId.DEEP_OCEAN_256: u8 = 20
+pub const LayerId.BIOME_256: u8 = 21
+pub const LayerId.BAMBOO_256: u8 = 22
+pub const LayerId.ZOOM_128: u8 = 23
+pub const LayerId.ZOOM_64: u8 = 24
+pub const LayerId.BIOME_EDGE_64: u8 = 25
+pub const LayerId.NOISE_256: u8 = 26
+pub const LayerId.ZOOM_128_HILLS: u8 = 27
+pub const LayerId.ZOOM_64_HILLS: u8 = 28
+pub const LayerId.HILLS_64: u8 = 29
+pub const LayerId.SUNFLOWER_64: u8 = 30
+pub const LayerId.ZOOM_32: u8 = 31
+pub const LayerId.LAND_32: u8 = 32
+pub const LayerId.ZOOM_16: u8 = 33
+/// In 1.0 the scale of this layer is 1:32.
+pub const LayerId.SHORE_16: u8 = 34
+pub const LayerId.SWAMP_RIVER_16: u8 = 35
+pub const LayerId.ZOOM_8: u8 = 36
+pub const LayerId.ZOOM_4: u8 = 37
+pub const LayerId.SMOOTH_4: u8 = 38
+pub const LayerId.ZOOM_128_RIVER: u8 = 39
+pub const LayerId.ZOOM_64_RIVER: u8 = 40
+pub const LayerId.ZOOM_32_RIVER: u8 = 41
+pub const LayerId.ZOOM_16_RIVER: u8 = 42
+pub const LayerId.ZOOM_8_RIVER: u8 = 43
+pub const LayerId.ZOOM_4_RIVER: u8 = 44
+pub const LayerId.RIVER_4: u8 = 45
+pub const LayerId.SMOOTH_4_RIVER: u8 = 46
+pub const LayerId.RIVER_MIX_4: u8 = 47
+pub const LayerId.OCEAN_TEMPERATURE_256: u8 = 48
+pub const LayerId.ZOOM_128_OCEAN: u8 = 49
+pub const LayerId.ZOOM_64_OCEAN: u8 = 50
+pub const LayerId.ZOOM_32_OCEAN: u8 = 51
+pub const LayerId.ZOOM_16_OCEAN: u8 = 52
+pub const LayerId.ZOOM_8_OCEAN: u8 = 53
+pub const LayerId.ZOOM_4_OCEAN: u8 = 54
+pub const LayerId.OCEAN_MIX_4: u8 = 55
+pub const LayerId.VORONOI_1: u8 = 56
+pub const LayerId.ZOOM_LARGE_A: u8 = 57
+pub const LayerId.ZOOM_LARGE_B: u8 = 58
+pub const LayerId.ZOOM_LARGE_RIVER_A: u8 = 59
+pub const LayerId.ZOOM_LARGE_RIVER_B: u8 = 60
+/// These three mix ocean variants into scales where the game has none.
+pub const LayerId.OCEAN_MIX_16: u8 = 61
+pub const LayerId.OCEAN_MIX_64: u8 = 62
+pub const LayerId.OCEAN_MIX_256: u8 = 63
+pub const LayerId.COUNT: u64 = 64
+
+/// All layers of one version, linked by id, and the layer to use for each scale.
+pub struct LayerStack {
+    pub version: Version
+    pub layers: [Layer; 64]
+    pub entry_1: u8
+    pub entry_4: u8
+    /// The game has no output at the scales below. These are the latest layers that make sense.
+    pub entry_16: u8
+    pub entry_64: u8
+    pub entry_256: u8
+    pub ocean_noise: PerlinNoise
+}
+
+// ── Generation ─────────────────────────────────────────────────────────────────
+
+/// Applies the world seed to every layer.
+pub fn LayerStack.set_seed(mut stack: LayerStack, world_seed: u64) {
+    for i in 0..LayerId.COUNT {
+        match stack.layers[i].salt {
+            .Zero => {
+                stack.layers[i].start_salt = 0
+                stack.layers[i].start_seed = 0
+            }
+            .Sha => {
+                stack.layers[i].start_salt = voronoi_sha(world_seed)
+                stack.layers[i].start_seed = 0
+            }
+            .Salt(salt) => {
+                let start = start_salt(world_seed, salt)
+                stack.layers[i].start_salt = start
+                stack.layers[i].start_seed = step_seed(start, 0)
+            }
+        }
+    }
+    if stack.version >= Version.V1_13 {
+        let r = JavaRandom.new(world_seed)
+        stack.ocean_noise.init_java(mut r)
+    }
+}
+
+/// The number of cells that `LayerStack.generate` needs for an area of this size.
+pub fn LayerStack.buffer_len(stack: LayerStack, id: u8, width: i32, height: i32) -> u64 {
+    let need = BufferNeed { width_max: width, height_max: height, working_len: 0 }
+    buffer_need_add(stack, id, width, height, mut need)
+    need.working_len + need.width_max.to_u64() * need.height_max.to_u64() + CELLS_SPILL
+}
+
+/// Some layers write whole groups of four cells, or eight after a zoom, so they may write past the
+/// end of an area. What follows an area in the buffer is always generated after it.
+priv const CELLS_SPILL: u64 = 8
+
+/// Generates an area of the given layer. The cell at (x, z) of the area is `out[z * width + x]`.
+pub fn LayerStack.generate(stack: LayerStack, id: u8, mut out: [i32], area: Area) {
+    let _ = stack.generate_checked(id, mut out, area, LayerCheck.None)
+}
+
+/// A test of the intermediate layers that can stop a generation early.
+pub enum LayerCheck {
+    None
+    /// Stops if a structure of this type can't generate anywhere in the area.
+    Structure(StructureKind)
+    /// Stops if the area can't have the biomes that a filter requires.
+    Filter(BiomeFilter)
+}
+
+/// Like `LayerStack.generate`, but returns false if the check stopped it, which leaves `out`
+/// unspecified.
+pub fn LayerStack.generate_checked(stack: LayerStack, id: u8, mut out: [i32], area: Area, check: LayerCheck) -> bool
+    requires area.width > 0 requires area.height > 0 {
+    let shared = SharedLayer { id: .None, area: area, cells: Vec.new() }
+    // A filter also tests the layers above the shared one, each time for another area.
+    if !(check is .Filter(_)) { shared.id = stack.layers[LayerId.NOISE_256].parent }
+    generate_shared(stack, id, mut out, area, check, mut shared)
+}
+
+/// The layer that the biomes, the hills and the rivers all start from. The biomes come first and
+/// need the largest area of it, so the others can reuse that.
+priv struct SharedLayer {
+    /// None if no layer is shared.
+    id: Option<u8>
+    area: Area
+    /// Empty until the layer has been generated.
+    cells: Vec<i32>
+}
+
+/// Copies an area of the shared layer. Returns false if it hasn't been generated there.
+@overflow(wrap)
+priv fn SharedLayer.copy_to(shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    if shared.cells.is_empty() { return false }
+    let x = area.x - shared.area.x
+    let z = area.z - shared.area.z
+    if x < 0 || x + area.width > shared.area.width { return false }
+    if z < 0 || z + area.height > shared.area.height { return false }
+    let width = area.width.to_u64()
+    let stride = shared.area.width.to_u64()
+    let corner = z.to_u64() * stride + x.to_u64()
+    for j in 0..area.height.to_u64() {
+        for i in 0..width { out[j * width + i] = shared.cells[corner + j * stride + i] }
+    }
+    true
+}
+
+/// `LayerStack.generate_checked` for a layer and its ancestors.
+priv fn generate_shared(stack: LayerStack, id: u8, mut out: [i32], area: Area, check: LayerCheck, mut shared: SharedLayer) -> bool {
+    let layer = stack.layers[id]
+    let is_shared = shared.id == Option.Some(id)
+    if is_shared && shared.copy_to(mut out, area) { return true }
+    if check is .Filter(filter) {
+        if !filter.allows_before(stack, id, mut out, area, check) { return false }
+    }
+    if !generate_layer(stack, layer, check, mut shared, mut out, area) { return false }
+    if is_shared && shared.cells.is_empty() {
+        shared.area = area
+        shared.cells = Vec.with_capacity(area.len())
+        for i in 0..area.len() { shared.cells.push(out[i]) }
+    }
+    match check {
+        .None => true
+        .Structure(kind) => layer_allows_structure(kind, stack.version, id, out[0..area.len()])
+        .Filter(filter) => filter.allows_layer(id, out[0..area.len()])
+    }
+}
+
+priv fn generate_layer(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    match layer.kind {
+        .Continent => map_continent(layer, mut out, area)
+        .ZoomFuzzy => map_zoom(stack, layer, check, mut shared, mut out, area, true)
+        .Zoom => map_zoom(stack, layer, check, mut shared, mut out, area, false)
+        .Land => map_land(stack, layer, check, mut shared, mut out, area, LandKind.Modern)
+        .Land16 => map_land(stack, layer, check, mut shared, mut out, area, LandKind.Old)
+        .LandB18 => map_land(stack, layer, check, mut shared, mut out, area, LandKind.B18)
+        .Island => map_island(stack, layer, check, mut shared, mut out, area)
+        .Snow => map_snow(stack, layer, check, mut shared, mut out, area)
+        .Snow16 => map_snow_16(stack, layer, check, mut shared, mut out, area)
+        .Cool => map_temperature_edge(stack, layer, check, mut shared, mut out, area, WARM, COLD, FREEZING, LUSH)
+        .Heat => map_temperature_edge(stack, layer, check, mut shared, mut out, area, FREEZING, WARM, LUSH, COLD)
+        .Special => map_special(stack, layer, check, mut shared, mut out, area)
+        .Mushroom => map_mushroom(stack, layer, check, mut shared, mut out, area)
+        .DeepOcean => map_deep_ocean(stack, layer, check, mut shared, mut out, area)
+        .Biome => map_biome(stack, layer, check, mut shared, mut out, area)
+        .Bamboo => map_bamboo(stack, layer, check, mut shared, mut out, area)
+        .Noise => map_noise(stack, layer, check, mut shared, mut out, area)
+        .BiomeEdge => map_biome_edge(stack, layer, check, mut shared, mut out, area)
+        .Hills => map_hills(stack, layer, check, mut shared, mut out, area)
+        .River => map_river(stack, layer, check, mut shared, mut out, area)
+        .Smooth => map_smooth(stack, layer, check, mut shared, mut out, area)
+        .Sunflower => map_sunflower(stack, layer, check, mut shared, mut out, area)
+        .Shore => map_shore(stack, layer, check, mut shared, mut out, area)
+        .SwampRiver => map_swamp_river(stack, layer, check, mut shared, mut out, area)
+        .RiverMix => map_river_mix(stack, layer, check, mut shared, mut out, area)
+        .OceanTemperature => map_ocean_temperature(stack, mut out, area)
+        .OceanMix => map_ocean_mix(stack, layer, check, mut shared, mut out, area)
+        .OceanMixCoarse => map_ocean_mix_coarse(stack, layer, check, mut shared, mut out, area)
+        .Voronoi => map_voronoi(stack, layer, check, mut shared, mut out, area)
+        .Voronoi114 => map_voronoi_114(stack, layer, check, mut shared, mut out, area)
+    }
+}
+
+/// The layer that produces the given scale, or `.None` for an unsupported scale.
+pub fn LayerStack.entry(stack: LayerStack, scale: i32) -> Option<u8> {
+    match scale {
+        1 => .Some(stack.entry_1)
+        4 => .Some(stack.entry_4)
+        16 => .Some(stack.entry_16)
+        64 => .Some(stack.entry_64)
+        256 => .Some(stack.entry_256)
+        _ => .None
+    }
+}
+
+priv struct BufferNeed { width_max: i32, height_max: i32, working_len: u64 }
+
+/// Adds what a layer and its ancestors need. The recursion follows the parent links, which always
+/// lead to a coarser or earlier layer, so its depth is below `LayerId.COUNT`.
+priv fn buffer_need_add(stack: LayerStack, id: u8, width: i32, height: i32, mut need: BufferNeed) {
+    let layer = stack.layers[id]
+    let edge_width = width + layer.edge
+    let edge_height = height + layer.edge
+    // Zoom layers and layers with two parents keep a copy of a parent area.
+    if layer.parent_second is .Some(_) || layer.zoom != 1 {
+        need.working_len += edge_width.to_u64() * edge_height.to_u64()
+    }
+    if edge_width > need.width_max { need.width_max = edge_width }
+    if edge_height > need.height_max { need.height_max = edge_height }
+
+    let parent_width = edge_width / layer.zoom
+    let parent_height = edge_height / layer.zoom
+    if layer.parent is .Some(parent) { buffer_need_add(stack, parent, parent_width, parent_height, mut need) }
+    if layer.parent_second is .Some(parent) { buffer_need_add(stack, parent, parent_width, parent_height, mut need) }
+}
+
+@inline
+priv fn generate_parent(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    match layer.parent {
+        .Some(parent) => generate_shared(stack, parent, mut out, area, check, mut shared)
+        // `LayerStack.new` links every parent that a layer kind reads.
+        .None => {
+            assert false
+            false
+        }
+    }
+}
+
+@inline
+priv fn generate_parent_second(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    match layer.parent_second {
+        .Some(parent) => generate_shared(stack, parent, mut out, area, check, mut shared)
+        .None => {
+            assert false
+            false
+        }
+    }
+}
+
+/// The four direct neighbors of a cell.
+@derive(Copy)
+priv struct Neighbors { north: i32, east: i32, south: i32, west: i32 }
+
+/// The neighbors of the cell at `center` in rows of `stride` cells.
+@inline(always) @overflow(wrap)
+priv fn neighbors_at(cells: [i32], center: u64, stride: u64) -> Neighbors {
+    Neighbors { north: cells[center - stride], east: cells[center + 1], south: cells[center + stride], west: cells[center - 1] }
+}
+
+@inline(always)
+priv fn Neighbors.any(near: Neighbors, id: i32) -> bool {
+    near.north == id || near.east == id || near.south == id || near.west == id
+}
+
+@inline(always)
+priv fn Neighbors.any_oceanic(near: Neighbors) -> bool {
+    Biome.is_oceanic(near.north) || Biome.is_oceanic(near.east) || Biome.is_oceanic(near.south) || Biome.is_oceanic(near.west)
+}
+
+@inline
+priv fn Neighbors.count_similar(near: Neighbors, version: Version, id: i32) -> i32 {
+    if near.north == id && near.east == id && near.south == id && near.west == id { return 4 }
+    let count = 0i32
+    if Biome.are_similar(version, near.north, id) { count += 1 }
+    if Biome.are_similar(version, near.east, id) { count += 1 }
+    if Biome.are_similar(version, near.south, id) { count += 1 }
+    if Biome.are_similar(version, near.west, id) { count += 1 }
+    count
+}
+
+/// The chunk seed of the cell at (i, j) of an area.
+@inline(always) @overflow(wrap)
+priv fn cell_seed(layer: Layer, area: Area, i: u64, j: u64) -> u64 {
+    chunk_seed(layer.start_seed, area.x + i.to_i32(), area.z + j.to_i32())
+}
+
+// ── Continents, zoom and land ──────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn map_continent(layer: Layer, mut out: [i32], area: Area) -> bool {
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        for i in 0..width {
+            out[j * width + i] = if first_is_zero(cell_seed(layer, area, i, j), 10) { 1 } else { 0 }
+        }
+    }
+    // The origin is always land.
+    if area.x > -area.width && area.x <= 0 && area.z > -area.height && area.z <= 0 {
+        out[(-area.z).to_u64() * width + (-area.x).to_u64()] = 1
+    }
+    true
+}
+
+@inline(always)
+priv fn splat(value: i32) -> simd<i32, 4> { std.simd.i32x4.splat(value) }
+
+@inline(always)
+priv fn load_cells(cells: [i32], at: u64) -> simd<i32, 4> { std.simd.i32x4.load_slice(cells, at) }
+
+@inline(always)
+priv fn select(mask: simd<bool, 4>, yes: simd<i32, 4>, no: simd<i32, 4>) -> simd<i32, 4> { std.simd.i32x4.select(mask, yes, no) }
+
+/// The 32-bit form of `step_seed`, which suffices for reading bits 24 and 25.
+@inline(always) @overflow(wrap)
+priv fn zoom_step(seed: simd<i32, 4>, salt: simd<i32, 4>) -> simd<i32, 4> { seed * (seed * splat(1284865837) + splat(-144211633)) + salt }
+
+/// The low 32 bits of `chunk_seed`.
+@inline(always) @overflow(wrap)
+priv fn zoom_seed(seed: simd<i32, 4>, x: simd<i32, 4>, z: simd<i32, 4>) -> simd<i32, 4> { zoom_step(zoom_step(zoom_step(seed + x, z), x), z) }
+
+/// Whether bit 24 is set.
+@inline(always)
+priv fn zoom_bit(seed: simd<i32, 4>) -> simd<bool, 4> { (seed & splat(1 << 24)) != splat(0) }
+
+@inline(always)
+priv fn zoom_pick(seed: simd<i32, 4>, v00: simd<i32, 4>, v01: simd<i32, 4>, v10: simd<i32, 4>, v11: simd<i32, 4>) -> simd<i32, 4> {
+    let is_low = (seed & splat(2 << 24)) == splat(0)
+    let is_even = (seed & splat(1 << 24)) == splat(0)
+    select(is_low, select(is_even, v00, v10), select(is_even, v01, v11))
+}
+
+@inline(always)
+priv fn one_if(condition: simd<bool, 4>) -> simd<i32, 4> { select(condition, splat(1), splat(0)) }
+
+/// The most common of four values, or `random` if there is no single most common value.
+@inline(always) @overflow(wrap)
+priv fn zoom_mode(random: simd<i32, 4>, v00: simd<i32, 4>, v01: simd<i32, 4>, v10: simd<i32, 4>, v11: simd<i32, 4>) -> simd<i32, 4> {
+    let count_00 = one_if(v00 == v10) + one_if(v00 == v01) + one_if(v00 == v11)
+    let count_10 = one_if(v10 == v01) + one_if(v10 == v11)
+    let count_01 = one_if(v01 == v11)
+    let mode = select(count_10 > count_00, v10, select(count_01 > count_00, v01, random))
+    select(count_00 > count_10, select(count_00 > count_01, v00, mode), mode)
+}
+
+/// Writes a0, b0, a1, b1 and so on.
+@inline(always) @overflow(wrap)
+priv fn store_interleaved(a: simd<i32, 4>, b: simd<i32, 4>, mut out: [i32], at: u64) {
+    let low = std.simd.i32x4.from_array([std.simd.i32x4.lane(a, 0), std.simd.i32x4.lane(b, 0), std.simd.i32x4.lane(a, 1), std.simd.i32x4.lane(b, 1)])
+    let high = std.simd.i32x4.from_array([std.simd.i32x4.lane(a, 2), std.simd.i32x4.lane(b, 2), std.simd.i32x4.lane(a, 3), std.simd.i32x4.lane(b, 3)])
+    store_cells(low, mut out, at)
+    store_cells(high, mut out, at + 4)
+}
+
+/// The numbers 0 to 3 added to `first`.
+@inline(always) @overflow(wrap)
+priv fn count_from(first: i32) -> simd<i32, 4> { splat(first) + std.simd.i32x4.from_array([0, 1, 2, 3]) }
+
+/// The direct neighbors of four cells.
+@derive(Copy)
+priv struct CellNeighbors { north: simd<i32, 4>, east: simd<i32, 4>, south: simd<i32, 4>, west: simd<i32, 4> }
+
+@inline(always) @overflow(wrap)
+priv fn load_neighbors(cells: [i32], center: u64, stride: u64) -> CellNeighbors {
+    CellNeighbors {
+        north: load_cells(cells, center - stride), east: load_cells(cells, center + 1)
+        south: load_cells(cells, center + stride), west: load_cells(cells, center - 1)
+    }
+}
+
+/// Whether any neighbor of a cell has this value.
+@inline(always)
+priv fn CellNeighbors.are_any(near: CellNeighbors, id: i32) -> simd<bool, 4> {
+    let value = splat(id)
+    (near.north == value) | (near.east == value) | (near.south == value) | (near.west == value)
+}
+
+/// Whether any neighbor of a cell has another value.
+@inline(always)
+priv fn CellNeighbors.differ_from(near: CellNeighbors, cells: simd<i32, 4>) -> simd<bool, 4> {
+    (near.north != cells) | (near.east != cells) | (near.south != cells) | (near.west != cells)
+}
+
+@inline(always)
+priv fn store_cells(value: simd<i32, 4>, mut out: [i32], at: u64) { std.simd.i32x4.store_slice(value, mut out, at) }
+
+/// Doubles the resolution. This is the most common layer. `fuzzy` picks corners at random where
+/// the normal zoom prefers the most common value.
+@overflow(wrap)
+priv fn map_zoom(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area, fuzzy: bool) -> bool {
+    let parent = area.halved()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+
+    let parent_width = parent.width.to_u64()
+    let parent_height = parent.height.to_u64()
+    let stride = parent_width * 2
+    let zoomed = parent_width * parent_height
+    let salt = splat(layer.start_salt.to_i32())
+    let seed = splat(layer.start_seed.to_i32())
+
+    for j in 0..parent_height {
+        let row = j * parent_width
+        let chunk_z = splat((j.to_i32() + parent.z) * 2)
+        // The last group of a row writes past its end, into the start of the next row. Going from
+        // right to left lets the next row overwrite that.
+        for group in 0..(parent_width + 3) / 4 {
+            let i = ((parent_width - 1) / 4 - group) * 4
+            let at = zoomed + j * 2 * stride + i * 2
+            // The last row and column read past the parent area. The cells they affect are never
+            // copied to the result.
+            let v00 = load_cells(out, row + i)
+            let v10 = load_cells(out, row + i + 1)
+            let v01 = load_cells(out, row + parent_width + i)
+            let v11 = load_cells(out, row + parent_width + i + 1)
+            let chunk_x = count_from(i.to_i32() + parent.x)
+            chunk_x = chunk_x + chunk_x
+            let cell = zoom_seed(seed, chunk_x, chunk_z)
+            let along = zoom_step(cell, salt)
+            let across = zoom_step(along, salt)
+            let corner = zoom_pick(across, v00, v01, v10, v11)
+            if !fuzzy { corner = zoom_mode(corner, v00, v01, v10, v11) }
+            store_interleaved(v00, select(zoom_bit(along), v10, v00), mut out, at)
+            store_interleaved(select(zoom_bit(cell), v01, v00), corner, mut out, at + stride)
+        }
+    }
+
+    let width = area.width.to_u64()
+    let source = zoomed + (area.z & 1).to_u64() * stride + (area.x & 1).to_u64()
+    for j in 0..area.height.to_u64() {
+        out.copy_within(j * width, source + j * stride, width)
+    }
+    true
+}
+
+/// The land layers of the versions, which differ in what happens at a coast.
+@derive(Copy, Eq)
+priv enum LandKind { Modern, Old, B18 }
+
+/// Grows and erodes land. This is the most performance-critical layer for single-cell queries.
+///
+/// Only cells at a coast need a random number, so groups of four without one are copied.
+@inline(always) @overflow(wrap)
+priv fn map_land(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area, kind: LandKind) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        let i: u64 = 0
+        while i < width {
+            let corner = j * stride + i
+            let v00 = load_cells(out, corner)
+            let v20 = load_cells(out, corner + 2)
+            let v02 = load_cells(out, corner + 2 * stride)
+            let v22 = load_cells(out, corner + 2 * stride + 2)
+            let values = load_cells(out, corner + stride + 1)
+            let zero = splat(0)
+            let grows = (values == zero) & ((v00 | v20 | v02 | v22) != zero)
+            let erodes = match kind {
+                .Modern => (values != zero) & (values != splat(Biome.FOREST)) & ((v00 == zero) | (v20 == zero) | (v02 == zero) | (v22 == zero))
+                .Old => (values != zero) & ((v00 == zero) | (v20 == zero) | (v02 == zero) | (v22 == zero))
+                .B18 => {
+                    let one = splat(1)
+                    (values == one) & ((v00 != one) | (v20 != one) | (v02 != one) | (v22 != one))
+                }
+            }
+            let coast = first_cells(grows | erodes, width - i)
+            if coast != 0 {
+                let changed = std.simd.i32x4.to_array(values)
+                while coast != 0 {
+                    let k = std.u32.trailing_zeros(coast).to_u64()
+                    coast = coast & (coast - 1)
+                    let cell = cell_seed(layer, area, i + k, j)
+                    let at = corner + k
+                    changed[k] = if changed[k] == 0 {
+                        grown_land(kind, cell, layer.start_salt, [out[at], out[at + 2], out[at + 2 * stride], out[at + 2 * stride + 2]])
+                    } else {
+                        eroded_land(kind, cell, changed[k])
+                    }
+                }
+                values = std.simd.i32x4.from_array(changed)
+            }
+            store_row_cells(values, mut out, j * width + i, width - i)
+            i += 4
+        }
+    }
+    true
+}
+
+/// Stores a group that `count` cells of the row are left for. Where a layer reads the corners of a
+/// cell, writing three cells past the row would overwrite the first corner of the next one.
+@inline(always)
+priv fn store_row_cells(values: simd<i32, 4>, mut out: [i32], at: u64, count: u64) {
+    if count > 1 { store_cells(values, mut out, at) } else { out[at] = std.simd.i32x4.lane(values, 0) }
+}
+
+/// The first `count` of four conditions as bits.
+@inline(always) @overflow(wrap)
+priv fn first_cells(condition: simd<bool, 4>, count: u64) -> u32 {
+    let bits = std.simd.boolx4.bitmask(condition)
+    if count >= 4 { bits } else { bits & ((1u32 << count.to_u8()) - 1) }
+}
+
+/// The value of an ocean cell that has land at a corner.
+@inline @overflow(wrap)
+priv fn grown_land(kind: LandKind, seed: u64, salt: u64, corners: [i32; 4]) -> i32 {
+    if kind == LandKind.B18 { return first_int(seed, 3) / 2 }
+    // Each corner with land replaces the value with a chance of one in the number of such corners.
+    let cell = seed
+    let value = 1i32
+    let count = 0i32
+    for k in 0..4u64 {
+        if corners[k] != Biome.OCEAN {
+            count += 1
+            let wins = match count {
+                1 => true
+                2 => cell & (1u64 << 24) == 0
+                3 => first_is_zero(cell, 3)
+                _ => cell & (3u64 << 24) == 0
+            }
+            if wins { value = corners[k] }
+            cell = step_seed(cell, salt)
+        }
+    }
+    if first_is_zero(cell, 3) { return value }
+    match kind {
+        .Modern => if value == Biome.FOREST { value } else { Biome.OCEAN }
+        _ => sunken_land(value)
+    }
+}
+
+/// The value of a land cell at the coast.
+@inline(always) @overflow(wrap)
+priv fn eroded_land(kind: LandKind, seed: u64, value: i32) -> i32 {
+    match kind {
+        .B18 => 1 - first_int(seed, 5) / 4
+        .Modern => if first_is_zero(seed, 5) { Biome.OCEAN } else { value }
+        .Old => if first_is_zero(seed, 5) { sunken_land(value) } else { value }
+    }
+}
+
+/// From 1.0 to 1.6, eroded snow turns into frozen ocean.
+@inline(always)
+priv fn sunken_land(value: i32) -> i32 { if value == Biome.SNOWY_TUNDRA { Biome.FROZEN_OCEAN } else { Biome.OCEAN } }
+
+/// Breaks up large oceans.
+@overflow(wrap)
+priv fn map_island(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    let seed = splat(layer.start_seed.to_i32())
+    for j in 0..area.height.to_u64() {
+        let chunk_z = splat(area.z + j.to_i32())
+        let i: u64 = 0
+        while i < width {
+            let center = (j + 1) * stride + i + 1
+            let values = load_cells(out, center)
+            let near = load_neighbors(out, center, stride)
+            let is_open = (values | near.north | near.east | near.south | near.west) == splat(OCEANIC)
+            // One cell in two becomes land.
+            let land = select(zoom_bit(zoom_seed(seed, count_from(area.x + i.to_i32()), chunk_z)), splat(OCEANIC), splat(1))
+            store_cells(select(is_open, land, values), mut out, j * width + i)
+            i += 4
+        }
+    }
+    true
+}
+
+// ── Climate ────────────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn map_snow_16(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        for i in 0..width {
+            let value = out[(j + 1) * stride + i + 1]
+            if value != Biome.OCEAN {
+                value = if first_is_zero(cell_seed(layer, area, i, j), 5) { Biome.SNOWY_TUNDRA } else { Biome.PLAINS }
+            }
+            out[j * width + i] = value
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn map_snow(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        for i in 0..width {
+            let value = out[(j + 1) * stride + i + 1]
+            if !Biome.is_shallow_ocean(value) {
+                value = match first_int(cell_seed(layer, area, i, j), 6) {
+                    0 => FREEZING
+                    1 => COLD
+                    _ => WARM
+                }
+            }
+            out[j * width + i] = value
+        }
+    }
+    true
+}
+
+/// Turns `category` cells next to a cell of either other category into `replacement`, so that
+/// distant climates don't touch.
+@overflow(wrap)
+priv fn map_temperature_edge(
+    stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area,
+    category: i32, other_a: i32, other_b: i32, replacement: i32,
+) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        let i: u64 = 0
+        while i < width {
+            let center = (j + 1) * stride + i + 1
+            let values = load_cells(out, center)
+            let near = load_neighbors(out, center, stride)
+            let is_edge = (values == splat(category)) & (near.are_any(other_a) | near.are_any(other_b))
+            store_cells(select(is_edge, splat(replacement), values), mut out, j * width + i)
+            i += 4
+        }
+    }
+    true
+}
+
+/// Marks some land cells as special climates, in bits 8 to 11.
+@overflow(wrap)
+priv fn map_special(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    if !generate_parent(stack, layer, check, mut shared, mut out, area) { return false }
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        for i in 0..width {
+            let value = out[j * width + i]
+            if value != OCEANIC {
+                let cell = cell_seed(layer, area, i, j)
+                if first_is_zero(cell, 13) {
+                    let variant = 1 + first_int(step_seed(cell, layer.start_salt), 15)
+                    out[j * width + i] = value | ((variant << 8) & 0xf00)
+                }
+            }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn map_mushroom(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        let i: u64 = 0
+        while i < width {
+            let corner = j * stride + i
+            let values = load_cells(out, corner + stride + 1)
+            let corners = load_cells(out, corner) | load_cells(out, corner + 2) | load_cells(out, corner + 2 * stride) | load_cells(out, corner + 2 * stride + 2)
+            let open = first_cells((values | corners) == splat(OCEANIC), width - i)
+            store_row_cells(values, mut out, j * width + i, width - i)
+            while open != 0 {
+                let k = std.u32.trailing_zeros(open).to_u64()
+                open = open & (open - 1)
+                if first_is_zero(cell_seed(layer, area, i + k, j), 100) { out[j * width + i + k] = Biome.MUSHROOM_FIELDS }
+            }
+            i += 4
+        }
+    }
+    true
+}
+
+/// The deep variant of a shallow ocean.
+@inline
+priv fn deep_ocean_of(id: i32) -> i32 {
+    match id {
+        Biome.WARM_OCEAN => Biome.DEEP_WARM_OCEAN
+        Biome.LUKEWARM_OCEAN => Biome.DEEP_LUKEWARM_OCEAN
+        Biome.COLD_OCEAN => Biome.DEEP_COLD_OCEAN
+        Biome.FROZEN_OCEAN => Biome.DEEP_FROZEN_OCEAN
+        _ => Biome.DEEP_OCEAN
+    }
+}
+
+@overflow(wrap)
+priv fn map_deep_ocean(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        let i: u64 = 0
+        while i < width {
+            let center = (j + 1) * stride + i + 1
+            let values = load_cells(out, center)
+            let near = load_neighbors(out, center, stride)
+            // The ocean variants of 1.13 are mixed in much later, so there is only one shallow ocean here.
+            let is_open = (values | near.north | near.east | near.south | near.west) == splat(Biome.OCEAN)
+            store_cells(select(is_open, splat(Biome.DEEP_OCEAN), values), mut out, j * width + i)
+            i += 4
+        }
+    }
+    true
+}
+
+// ── Biomes ─────────────────────────────────────────────────────────────────────
+
+priv const WARM_BIOMES: [i32; 6] = [Biome.DESERT, Biome.DESERT, Biome.DESERT, Biome.SAVANNA, Biome.SAVANNA, Biome.PLAINS]
+priv const LUSH_BIOMES: [i32; 6] = [Biome.FOREST, Biome.DARK_FOREST, Biome.MOUNTAINS, Biome.PLAINS, Biome.BIRCH_FOREST, Biome.SWAMP]
+priv const COLD_BIOMES: [i32; 4] = [Biome.FOREST, Biome.MOUNTAINS, Biome.TAIGA, Biome.PLAINS]
+priv const SNOW_BIOMES: [i32; 4] = [Biome.SNOWY_TUNDRA, Biome.SNOWY_TUNDRA, Biome.SNOWY_TUNDRA, Biome.SNOWY_TAIGA]
+/// The biomes up to 1.6. Jungle, the last one, was added in 1.2.
+priv const OLD_BIOMES: [i32; 7] = [Biome.DESERT, Biome.FOREST, Biome.MOUNTAINS, Biome.SWAMP, Biome.PLAINS, Biome.TAIGA, Biome.JUNGLE]
+
+@inline
+priv fn old_biome(version: Version, cell: u64, id: i32) -> i32 {
+    let value = OLD_BIOMES[first_int(cell, if version <= Version.V1_1 { 6 } else { 7 }).to_u32()]
+    if id != Biome.PLAINS && (value != Biome.TAIGA || version <= Version.V1_2) { return Biome.SNOWY_TUNDRA }
+    value
+}
+
+/// The biome for a temperature category. `special` selects the rare variant.
+@inline
+priv fn climate_biome(cell: u64, category: i32, special: bool) -> i32 {
+    match category {
+        WARM => {
+            if !special { return WARM_BIOMES[first_int(cell, 6).to_u32()] }
+            if first_is_zero(cell, 3) { Biome.BADLANDS_PLATEAU } else { Biome.WOODED_BADLANDS_PLATEAU }
+        }
+        LUSH => if special { Biome.JUNGLE } else { LUSH_BIOMES[first_int(cell, 6).to_u32()] }
+        COLD => if special { Biome.GIANT_TREE_TAIGA } else { COLD_BIOMES[first_int(cell, 4).to_u32()] }
+        FREEZING => SNOW_BIOMES[first_int(cell, 4).to_u32()]
+        _ => Biome.MUSHROOM_FIELDS
+    }
+}
+
+@overflow(wrap)
+priv fn map_biome(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    if !generate_parent(stack, layer, check, mut shared, mut out, area) { return false }
+    let old = stack.version <= Version.V1_6
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        for i in 0..width {
+            let value = out[j * width + i]
+            let special = value & 0xf00 != 0
+            let id = value & ~0xf00
+            let keeps = id == Biome.MUSHROOM_FIELDS || (if old { id == Biome.OCEAN } else { Biome.is_oceanic(id) })
+            if !keeps {
+                let cell = cell_seed(layer, area, i, j)
+                id = if old { old_biome(stack.version, cell, id) } else { climate_biome(cell, id, special) }
+            }
+            out[j * width + i] = id
+        }
+    }
+    true
+}
+
+/// River noise: zero for ocean, otherwise a random value from two up.
+@overflow(wrap)
+priv fn map_noise(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    if !generate_parent(stack, layer, check, mut shared, mut out, area) { return false }
+    let mod = if stack.version <= Version.V1_6 { 2i32 } else { 299999i32 }
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        for i in 0..width {
+            let at = j * width + i
+            out[at] = if out[at] > 0 { first_int(cell_seed(layer, area, i, j), mod) + 2 } else { 0 }
+        }
+    }
+    true
+}
+
+/// Replaces some cells of one biome at random.
+@inline(always) @overflow(wrap)
+priv fn map_replace(
+    stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area, id: i32, chance: i32, replacement: i32,
+) -> bool {
+    if !generate_parent(stack, layer, check, mut shared, mut out, area) { return false }
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        let i: u64 = 0
+        while i < width {
+            let at = j * width + i
+            let found = first_cells(load_cells(out, at) == splat(id), width - i)
+            while found != 0 {
+                let k = std.u32.trailing_zeros(found).to_u64()
+                found = found & (found - 1)
+                if first_is_zero(cell_seed(layer, area, i + k, j), chance) { out[at + k] = replacement }
+            }
+            i += 4
+        }
+    }
+    true
+}
+
+priv fn map_bamboo(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    map_replace(stack, layer, check, mut shared, mut out, area, Biome.JUNGLE, 10, Biome.BAMBOO_JUNGLE)
+}
+
+priv fn map_sunflower(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    map_replace(stack, layer, check, mut shared, mut out, area, Biome.PLAINS, 57, Biome.SUNFLOWER_PLAINS)
+}
+
+priv fn biome_edge_of(version: Version, id: i32, near: Neighbors) -> i32 {
+    match id {
+        Biome.WOODED_BADLANDS_PLATEAU | Biome.BADLANDS_PLATEAU => {
+            if near.count_similar(version, id) == 4 { id } else { Biome.BADLANDS }
+        }
+        Biome.GIANT_TREE_TAIGA => if near.count_similar(version, id) == 4 { id } else { Biome.TAIGA }
+        Biome.DESERT => if near.any(Biome.SNOWY_TUNDRA) { Biome.WOODED_MOUNTAINS } else { id }
+        Biome.SWAMP => {
+            if near.any(Biome.DESERT) || near.any(Biome.SNOWY_TAIGA) || near.any(Biome.SNOWY_TUNDRA) { return Biome.PLAINS }
+            if near.any(Biome.JUNGLE) || near.any(Biome.BAMBOO_JUNGLE) { return Biome.JUNGLE_EDGE }
+            id
+        }
+        _ => id
+    }
+}
+
+@overflow(wrap)
+priv fn map_biome_edge(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        let i: u64 = 0
+        while i < width {
+            let center = (j + 1) * stride + i + 1
+            let values = load_cells(out, center)
+            let near = load_neighbors(out, center, stride)
+            // No biome has an edge towards itself.
+            let border = first_cells(near.differ_from(values), width - i)
+            if border != 0 {
+                let changed = std.simd.i32x4.to_array(values)
+                while border != 0 {
+                    let k = std.u32.trailing_zeros(border).to_u64()
+                    border = border & (border - 1)
+                    changed[k] = biome_edge_of(stack.version, changed[k], neighbors_at(out, center + k, stride))
+                }
+                values = std.simd.i32x4.from_array(changed)
+            }
+            store_cells(values, mut out, j * width + i)
+            i += 4
+        }
+    }
+    true
+}
+
+/// The hill variant of a biome, or the biome itself if it has none. The variants of plains since
+/// 1.7 and of deep oceans are random, see `hills_of`.
+priv fn hills_without_seed(version: Version, id: i32) -> i32 {
+    match id {
+        Biome.DESERT => Biome.DESERT_HILLS
+        Biome.FOREST => Biome.WOODED_HILLS
+        Biome.BIRCH_FOREST => Biome.BIRCH_FOREST_HILLS
+        Biome.DARK_FOREST => Biome.PLAINS
+        Biome.TAIGA => Biome.TAIGA_HILLS
+        Biome.GIANT_TREE_TAIGA => Biome.GIANT_TREE_TAIGA_HILLS
+        Biome.SNOWY_TAIGA => Biome.SNOWY_TAIGA_HILLS
+        Biome.PLAINS => Biome.FOREST
+        Biome.SNOWY_TUNDRA => Biome.SNOWY_MOUNTAINS
+        Biome.JUNGLE => Biome.JUNGLE_HILLS
+        Biome.BAMBOO_JUNGLE => Biome.BAMBOO_JUNGLE_HILLS
+        Biome.OCEAN => if version >= Version.V1_7 { Biome.DEEP_OCEAN } else { id }
+        Biome.MOUNTAINS => if version >= Version.V1_7 { Biome.WOODED_MOUNTAINS } else { id }
+        Biome.SAVANNA => Biome.SAVANNA_PLATEAU
+        _ => {
+            if Biome.is_deep_ocean(id) { return Biome.FOREST }
+            if Biome.are_similar(version, id, Biome.WOODED_BADLANDS_PLATEAU) { Biome.BADLANDS } else { id }
+        }
+    }
+}
+
+/// `hills_without_seed` and `Biome.mutated` for every id in the versions that differ.
+priv struct HillTable { hills: [i32; 256], mutated: [i32; 256] }
+
+priv fn hill_table(version: Version) -> HillTable {
+    let table = HillTable { hills: [0; 256], mutated: [0; 256] }
+    for id in 0..256i32 {
+        table.hills[id.to_u64()] = hills_without_seed(version, id)
+        table.mutated[id.to_u64()] = Biome.mutated(version, id)
+    }
+    table
+}
+
+priv const HILL_TABLES: [HillTable; 4] = [
+    hill_table(Version.V1_6), hill_table(Version.V1_8), hill_table(Version.V1_10), hill_table(Version.V1_17),
+]
+
+/// The index in `HILL_TABLES`.
+priv fn hill_table_index(version: Version) -> u64 {
+    if version <= Version.V1_6 { return 0 }
+    if version >= Version.V1_9 && version <= Version.V1_10 { return 2 }
+    if version <= Version.V1_15 { 1 } else { 3 }
+}
+
+/// The hill variant of a biome that has one, where `hills` comes from the table.
+@inline(always)
+priv fn hills_of(version: Version, layer: Layer, cell: u64, id: i32, hills: i32) -> i32 {
+    // Everything that turns into a forest is random, except for plains up to 1.6.
+    if hills != Biome.FOREST || (id == Biome.PLAINS && version <= Version.V1_6) { return hills }
+    let next = step_seed(cell, layer.start_salt)
+    if id == Biome.PLAINS { return if first_is_zero(next, 3) { Biome.WOODED_HILLS } else { hills } }
+    if !first_is_zero(next, 3) { return id }
+    if step_seed(next, layer.start_salt) & (1u64 << 24) == 0 { Biome.PLAINS } else { hills }
+}
+
+/// Adds hills and mutated biomes, which the river noise in the second parent places.
+@overflow(wrap)
+priv fn map_hills(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let version = stack.version
+    let parent = area.bordered()
+    let rivers = parent.len()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    if !generate_parent_second(stack, layer, check, mut shared, mut out[rivers..], parent) { return false }
+
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    let table = hill_table_index(version)
+    let similar_min = if version <= Version.V1_6 { 4i32 } else { 3i32 }
+    for j in 0..area.height.to_u64() {
+        for i in 0..width {
+            let center = (j + 1) * stride + i + 1
+            let id = out[center]
+            let river = out[rivers + center]
+            let noise = if version >= Version.V1_7 { (river - 2) % 29 } else { -1 }
+            let value = id
+            if noise == 1 && river >= 2 && !Biome.is_shallow_ocean(id) {
+                let mutated = HILL_TABLES[table].mutated[(id & 255).to_u32()]
+                if mutated > 0 { value = mutated }
+            } else if HILL_TABLES[table].hills[(id & 255).to_u32()] != id {
+                let cell = cell_seed(layer, area, i, j)
+                if noise == 0 || first_is_zero(cell, 3) {
+                    let hills = hills_of(version, layer, cell, id, HILL_TABLES[table].hills[(id & 255).to_u32()])
+                    if noise == 0 && hills != id {
+                        hills = HILL_TABLES[table].mutated[(hills & 255).to_u32()]
+                        if hills < 0 { hills = id }
+                    }
+                    if hills != id && neighbors_at(out, center, stride).count_similar(version, id) >= similar_min {
+                        value = hills
+                    }
+                }
+            }
+            out[j * width + i] = value
+        }
+    }
+    true
+}
+
+// ── Rivers and shores ──────────────────────────────────────────────────────────
+
+/// Two river noise values are on the same side of a river if this is equal for both.
+@inline(always)
+priv fn river_sides(values: simd<i32, 4>) -> simd<i32, 4> { select(values > splat(1), (values & splat(1)) | splat(2), values) }
+
+@overflow(wrap)
+priv fn map_river(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let modern = stack.version >= Version.V1_7
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        let i: u64 = 0
+        while i < width {
+            let center = (j + 1) * stride + i + 1
+            let sides = load_cells(out, center)
+            let near = load_neighbors(out, center, stride)
+            // All sides of a river are zero up to 1.6.
+            let is_apart = near.differ_from(sides)
+            if modern {
+                sides = river_sides(sides)
+                is_apart = (river_sides(near.north) != sides) | (river_sides(near.south) != sides)
+                    | (river_sides(near.west) != sides) | (river_sides(near.east) != sides)
+            } else {
+                is_apart = is_apart | (sides == splat(0))
+            }
+            store_cells(select(is_apart, splat(Biome.RIVER), splat(-1)), mut out, j * width + i)
+            i += 4
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn map_smooth(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    let seed = splat(layer.start_seed.to_i32())
+    for j in 0..area.height.to_u64() {
+        let chunk_z = splat(area.z + j.to_i32())
+        let i: u64 = 0
+        while i < width {
+            let center = (j + 1) * stride + i + 1
+            let near = load_neighbors(out, center, stride)
+            let chunk_x = count_from(area.x + i.to_i32())
+            let is_across = near.west == near.east
+            let is_along = near.north == near.south
+            let random = select(zoom_bit(zoom_seed(seed, chunk_x, chunk_z)), near.north, near.west)
+            let smoothed = select(is_along, select(is_across, random, near.north), select(is_across, near.west, load_cells(out, center)))
+            store_cells(smoothed, mut out, j * width + i)
+            i += 4
+        }
+    }
+    true
+}
+
+@inline
+priv fn is_jungle_compatible(version: Version, id: i32) -> bool {
+    id == Biome.FOREST || id == Biome.TAIGA || Biome.is_oceanic(id) || Biome.category(version, id) == Biome.JUNGLE
+}
+
+/// The shores up to 1.6.
+priv fn shore_of_16(version: Version, id: i32, near: Neighbors) -> i32 {
+    if version <= Version.V1_0 { return id }
+    if id == Biome.MOUNTAINS {
+        let inside = near.north == id && near.east == id && near.south == id && near.west == id
+        return if inside { id } else { Biome.MOUNTAIN_EDGE }
+    }
+    if id == Biome.OCEAN || id == Biome.RIVER || id == Biome.SWAMP { return id }
+    if near.any(Biome.OCEAN) { Biome.BEACH } else { id }
+}
+
+priv fn shore_of(version: Version, id: i32, near: Neighbors) -> i32 {
+    if id == Biome.MUSHROOM_FIELDS { return if near.any(Biome.OCEAN) { Biome.MUSHROOM_FIELD_SHORE } else { id } }
+    if version <= Version.V1_6 { return shore_of_16(version, id, near) }
+
+    if Biome.category(version, id) == Biome.JUNGLE {
+        let compatible = is_jungle_compatible(version, near.north) && is_jungle_compatible(version, near.east)
+            && is_jungle_compatible(version, near.south) && is_jungle_compatible(version, near.west)
+        if !compatible { return Biome.JUNGLE_EDGE }
+        return if near.any_oceanic() { Biome.BEACH } else { id }
+    }
+    if id == Biome.MOUNTAINS || id == Biome.WOODED_MOUNTAINS {
+        return if near.any_oceanic() { Biome.STONE_SHORE } else { id }
+    }
+    if Biome.is_snowy(id) {
+        // A frozen ocean is snowy, but it has no shore.
+        return if !Biome.is_oceanic(id) && near.any_oceanic() { Biome.SNOWY_BEACH } else { id }
+    }
+    if id == Biome.BADLANDS || id == Biome.WOODED_BADLANDS_PLATEAU {
+        if near.any_oceanic() { return id }
+        let inside = Biome.is_badlands(near.north) && Biome.is_badlands(near.east)
+            && Biome.is_badlands(near.south) && Biome.is_badlands(near.west)
+        return if inside { id } else { Biome.DESERT }
+    }
+    if id == Biome.OCEAN || id == Biome.DEEP_OCEAN || id == Biome.RIVER || id == Biome.SWAMP { return id }
+    if near.any_oceanic() { Biome.BEACH } else { id }
+}
+
+@overflow(wrap)
+priv fn map_shore(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let parent = area.bordered()
+    if !generate_parent(stack, layer, check, mut shared, mut out, parent) { return false }
+    let stride = parent.width.to_u64()
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        let i: u64 = 0
+        while i < width {
+            let center = (j + 1) * stride + i + 1
+            let values = load_cells(out, center)
+            let near = load_neighbors(out, center, stride)
+            // No biome has a shore towards itself.
+            let border = first_cells(near.differ_from(values), width - i)
+            if border != 0 {
+                let changed = std.simd.i32x4.to_array(values)
+                while border != 0 {
+                    let k = std.u32.trailing_zeros(border).to_u64()
+                    border = border & (border - 1)
+                    changed[k] = shore_of(stack.version, changed[k], neighbors_at(out, center + k, stride))
+                }
+                values = std.simd.i32x4.from_array(changed)
+            }
+            store_cells(values, mut out, j * width + i)
+            i += 4
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn map_swamp_river(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    if !generate_parent(stack, layer, check, mut shared, mut out, area) { return false }
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        for i in 0..width {
+            let value = out[j * width + i]
+            if value == Biome.SWAMP || value == Biome.JUNGLE || value == Biome.JUNGLE_HILLS {
+                let chance = if value == Biome.SWAMP { 6i32 } else { 8i32 }
+                if first_is_zero(cell_seed(layer, area, i, j), chance) { out[j * width + i] = Biome.RIVER }
+            }
+        }
+    }
+    true
+}
+
+/// What a river cell in a biome turns into. Oceans have no rivers.
+@inline
+priv fn river_in(id: i32, old: bool) -> i32 {
+    if id == Biome.OCEAN { return id }
+    if !old && Biome.is_oceanic(id) { return id }
+    match id {
+        Biome.SNOWY_TUNDRA => Biome.FROZEN_RIVER
+        Biome.MUSHROOM_FIELDS | Biome.MUSHROOM_FIELD_SHORE => Biome.MUSHROOM_FIELD_SHORE
+        _ => Biome.RIVER
+    }
+}
+
+/// Puts the rivers of the second parent into the biomes of the first.
+priv fn map_river_mix(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let len = area.len()
+    if !generate_parent(stack, layer, check, mut shared, mut out, area) { return false }
+    if !generate_parent_second(stack, layer, check, mut shared, mut out[len..], area) { return false }
+    let old = stack.version <= Version.V1_6
+    let start: u64 = 0
+    while start < len {
+        let rivers = first_cells(load_cells(out, len + start) == splat(Biome.RIVER), len - start)
+        while rivers != 0 {
+            let at = start + std.u32.trailing_zeros(rivers).to_u64()
+            rivers = rivers & (rivers - 1)
+            out[at] = river_in(out[at], old)
+        }
+        start += 4
+    }
+    true
+}
+
+// ── Oceans ─────────────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn map_ocean_temperature(stack: LayerStack, mut out: [i32], area: Area) -> bool {
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        for i in 0..width {
+            let x = (i.to_i64() + area.x.to_i64()).to_f64() / 8.0
+            let z = (j.to_i64() + area.z.to_i64()).to_f64() / 8.0
+            let temperature = stack.ocean_noise.sample(x, z, 0.0, 0.0, 0.0)
+            out[j * width + i] = if temperature > 0.4 { Biome.WARM_OCEAN }
+                else if temperature > 0.2 { Biome.LUKEWARM_OCEAN }
+                else if temperature < -0.4 { Biome.FROZEN_OCEAN }
+                else if temperature < -0.2 { Biome.COLD_OCEAN }
+                else { Biome.OCEAN }
+        }
+    }
+    true
+}
+
+/// The ocean variant for an ocean cell of the land map.
+@inline
+priv fn ocean_variant(land: i32, ocean: i32) -> i32 {
+    // A warm ocean stays shallow.
+    if land == Biome.DEEP_OCEAN && ocean != Biome.WARM_OCEAN { return deep_ocean_of(ocean) }
+    ocean
+}
+
+/// How far warm and frozen oceans look for land, in cells.
+priv const OCEAN_LAND_DISTANCE: i32 = 8
+
+/// The part of the land map that the oceans of an area need, relative to the area. Only warm and
+/// frozen oceans need the extra border.
+@overflow(wrap)
+priv fn ocean_land_area(oceans: [i32], area: Area) -> Area {
+    let x_min = 0i32
+    let z_min = 0i32
+    let x_max = area.width
+    let z_max = area.height
+    for j in 0..area.height {
+        for i in 0..area.width {
+            let ocean = oceans[(j * area.width + i).to_u32()]
+            if ocean == Biome.WARM_OCEAN || ocean == Biome.FROZEN_OCEAN {
+                x_min = std.num.min(x_min, i - OCEAN_LAND_DISTANCE)
+                z_min = std.num.min(z_min, j - OCEAN_LAND_DISTANCE)
+                x_max = std.num.max(x_max, i + OCEAN_LAND_DISTANCE + 1)
+                z_max = std.num.max(z_max, j + OCEAN_LAND_DISTANCE + 1)
+            }
+        }
+    }
+    Area { x: x_min, z: z_min, width: x_max - x_min, height: z_max - z_min }
+}
+
+/// Whether any land lies within `OCEAN_LAND_DISTANCE` of a cell, checked at every fourth cell.
+@overflow(wrap)
+priv fn is_near_land(land: [i32], center: u64, stride: u64) -> bool {
+    let corner = center - 8 * stride - 8
+    for i in 0..5u64 {
+        for j in 0..5u64 {
+            if !Biome.is_oceanic(land[corner + 4 * j * stride + 4 * i]) { return true }
+        }
+    }
+    false
+}
+
+/// Replaces the oceans of the first parent with the variants of the second.
+@overflow(wrap)
+priv fn map_ocean_mix(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    if !generate_parent_second(stack, layer, check, mut shared, mut out, area) { return false }
+    let border = ocean_land_area(out, area)
+    let land = area.len()
+    let land_area = Area { x: area.x + border.x, z: area.z + border.z, width: border.width, height: border.height }
+    if !generate_parent(stack, layer, check, mut shared, mut out[land..], land_area) { return false }
+
+    let stride = border.width.to_u64()
+    let origin = (-border.z).to_u64() * stride + (-border.x).to_u64()
+    let width = area.width.to_u64()
+    for j in 0..area.height.to_u64() {
+        for i in 0..width {
+            let center = origin + j * stride + i
+            let id = out[land + center]
+            if Biome.is_oceanic(id) {
+                let ocean = out[j * width + i]
+                let extreme = ocean == Biome.WARM_OCEAN || ocean == Biome.FROZEN_OCEAN
+                if extreme && is_near_land(out[land..], center, stride) {
+                    id = if ocean == Biome.WARM_OCEAN { Biome.LUKEWARM_OCEAN } else { Biome.COLD_OCEAN }
+                } else {
+                    id = ocean_variant(id, ocean)
+                }
+            }
+            out[j * width + i] = id
+        }
+    }
+    true
+}
+
+/// Mixes ocean variants into a coarser scale, without the transitions near land.
+priv fn map_ocean_mix_coarse(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], area: Area) -> bool {
+    let len = area.len()
+    if !generate_parent(stack, layer, check, mut shared, mut out, area) { return false }
+    if !generate_parent_second(stack, layer, check, mut shared, mut out[len..], area) { return false }
+    for at in 0..len {
+        if Biome.is_oceanic(out[at]) { out[at] = ocean_variant(out[at], out[len + at]) }
+    }
+    true
+}
+
+// ── Voronoi ────────────────────────────────────────────────────────────────────
+//
+@overflow(wrap)
+priv fn map_voronoi(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], block_area: Area) -> bool {
+    let area = Area { x: block_area.x - 2, z: block_area.z - 2, width: block_area.width, height: block_area.height }
+    let parent = area.quartered()
+    let source = area.len()
+    if !generate_parent(stack, layer, check, mut shared, mut out[source..], parent) { return false }
+    voronoi_plane(layer.start_salt, mut out, source, area, -2, parent)
+    true
+}
+
+@overflow(wrap)
+priv fn map_voronoi_114(stack: LayerStack, layer: Layer, check: LayerCheck, mut shared: SharedLayer, mut out: [i32], block_area: Area) -> bool {
+    let area = Area { x: block_area.x - 2, z: block_area.z - 2, width: block_area.width, height: block_area.height }
+    let parent = area.quartered()
+    let source = area.len()
+    if !generate_parent(stack, layer, check, mut shared, mut out[source..], parent) { return false }
+    voronoi_plane_114(layer.start_seed, layer.start_salt, mut out, source, area, parent)
+    true
+}
+
+
+// ── Setup ──────────────────────────────────────────────────────────────────────
+
+/// Sets up the layers of a version from Beta 1.8 to 1.17. Large biomes exist since 1.3.
+///
+/// `force_ocean_variants` mixes ocean variants into scales 1:16 and up, for 1.13 and later.
+pub fn LayerStack.new(version: Version, large_biomes: bool, force_ocean_variants: bool) -> LayerStack
+    requires version >= Version.B1_8 requires version <= Version.V1_17 {
+    let stack = LayerStack {
+        version: version, layers: [Layer {}; 64], ocean_noise: PerlinNoise {}
+        entry_1: LayerId.VORONOI_1, entry_4: LayerId.RIVER_MIX_4, entry_16: 0, entry_64: 0, entry_256: 0
+    }
+    let large = large_biomes && version >= Version.V1_3
+    if version == Version.B1_8 {
+        stack.add_climate_b18()
+    } else if version <= Version.V1_6 {
+        stack.add_climate_16()
+    } else {
+        stack.add_climate_17()
+    }
+    if version <= Version.V1_0 {
+        stack.add_biomes_10()
+    } else if version <= Version.V1_6 {
+        stack.add_biomes_16(large)
+    } else {
+        stack.add_biomes_17(large)
+    }
+    stack.add_rivers(large)
+    stack.add_final_layers()
+    stack.set_entries(large)
+    stack.set_scale(stack.entry_1, 1)
+    if force_ocean_variants && version >= Version.V1_13 { stack.add_coarse_oceans() }
+    stack
+}
+
+/// Adds a layer and returns its id. A salt of zero keeps the seeds of the layer at zero.
+priv fn LayerStack.add(mut stack: LayerStack, id: u8, kind: LayerKind, salt: u64, parent: Option<u8>) -> u8 {
+    let zoom = match kind {
+        .Zoom | .ZoomFuzzy => 2i32
+        .Voronoi | .Voronoi114 => 4i32
+        _ => 1i32
+    }
+    let edge = match kind {
+        .Zoom | .ZoomFuzzy | .Voronoi | .Voronoi114 => 3i32
+        .OceanMix => 17i32
+        .Continent | .Biome | .Bamboo | .Noise | .Sunflower | .SwampRiver => 0i32
+        .RiverMix | .OceanTemperature | .OceanMixCoarse => 0i32
+        _ => 2i32
+    }
+    let layer_seed = if kind == .Voronoi { LayerSalt.Sha } else if salt == 0 { LayerSalt.Zero } else { LayerSalt.Salt(layer_salt(salt)) }
+    stack.layers[id] = Layer { kind: kind, zoom: zoom, edge: edge, salt: layer_seed, parent: parent }
+    id
+}
+
+/// Adds a layer with two parents and returns its id.
+priv fn LayerStack.add_mix(mut stack: LayerStack, id: u8, kind: LayerKind, salt: u64, parent: u8, second: u8) -> u8 {
+    stack.add(id, kind, salt, .Some(parent))
+    stack.layers[id].parent_second = .Some(second)
+    id
+}
+
+/// Adds a chain of zoom layers with consecutive ids and salts, and returns the last id.
+priv fn LayerStack.add_zooms(mut stack: LayerStack, first: u8, count: u8, salt: u64, parent: u8) -> u8 {
+    let last = parent
+    for i in 0..count { last = stack.add(first + i, .Zoom, salt + i.to_u64(), .Some(last)) }
+    last
+}
+
+priv fn LayerStack.add_climate_b18(mut stack: LayerStack) {
+    // This continent layer has a scale of 1:8192.
+    let p = stack.add(LayerId.CONTINENT_4096, .Continent, 1, .None)
+    p = stack.add(LayerId.ZOOM_4096, .ZoomFuzzy, 2000, .Some(p))
+    p = stack.add(LayerId.LAND_4096, .LandB18, 1, .Some(p))
+    p = stack.add(LayerId.ZOOM_2048, .Zoom, 2001, .Some(p))
+    p = stack.add(LayerId.LAND_2048, .LandB18, 2, .Some(p))
+    p = stack.add(LayerId.ZOOM_1024, .Zoom, 2002, .Some(p))
+    p = stack.add(LayerId.LAND_1024_A, .LandB18, 3, .Some(p))
+    p = stack.add(LayerId.ZOOM_512, .Zoom, 2003, .Some(p))
+    p = stack.add(LayerId.LAND_512, .LandB18, 3, .Some(p))
+    p = stack.add(LayerId.ZOOM_256, .Zoom, 2004, .Some(p))
+    p = stack.add(LayerId.LAND_256, .LandB18, 3, .Some(p))
+    stack.add(LayerId.NOISE_256, .Noise, 100, .Some(p))
+    p = stack.add(LayerId.BIOME_256, .Biome, 200, .Some(p))
+    let _ = stack.add_zooms(LayerId.ZOOM_128, 2, 1000, p)
+}
+
+priv fn LayerStack.add_climate_16(mut stack: LayerStack) {
+    let p = stack.add(LayerId.CONTINENT_4096, .Continent, 1, .None)
+    p = stack.add(LayerId.ZOOM_2048, .ZoomFuzzy, 2000, .Some(p))
+    p = stack.add(LayerId.LAND_2048, .Land16, 1, .Some(p))
+    p = stack.add(LayerId.ZOOM_1024, .Zoom, 2001, .Some(p))
+    p = stack.add(LayerId.LAND_1024_A, .Land16, 2, .Some(p))
+    p = stack.add(LayerId.SNOW_1024, .Snow16, 2, .Some(p))
+    p = stack.add(LayerId.ZOOM_512, .Zoom, 2002, .Some(p))
+    p = stack.add(LayerId.LAND_512, .Land16, 3, .Some(p))
+    p = stack.add(LayerId.ZOOM_256, .Zoom, 2003, .Some(p))
+    p = stack.add(LayerId.LAND_256, .Land16, 4, .Some(p))
+    p = stack.add(LayerId.MUSHROOM_256, .Mushroom, 5, .Some(p))
+    // River noise also decides where hills generate.
+    stack.add(LayerId.NOISE_256, .Noise, 100, .Some(p))
+    p = stack.add(LayerId.BIOME_256, .Biome, 200, .Some(p))
+    let _ = stack.add_zooms(LayerId.ZOOM_128, 2, 1000, p)
+}
+
+priv fn LayerStack.add_climate_17(mut stack: LayerStack) {
+    let p = stack.add(LayerId.CONTINENT_4096, .Continent, 1, .None)
+    p = stack.add(LayerId.ZOOM_2048, .ZoomFuzzy, 2000, .Some(p))
+    p = stack.add(LayerId.LAND_2048, .Land, 1, .Some(p))
+    p = stack.add(LayerId.ZOOM_1024, .Zoom, 2001, .Some(p))
+    p = stack.add(LayerId.LAND_1024_A, .Land, 2, .Some(p))
+    p = stack.add(LayerId.LAND_1024_B, .Land, 50, .Some(p))
+    p = stack.add(LayerId.LAND_1024_C, .Land, 70, .Some(p))
+    p = stack.add(LayerId.ISLAND_1024, .Island, 2, .Some(p))
+    p = stack.add(LayerId.SNOW_1024, .Snow, 2, .Some(p))
+    p = stack.add(LayerId.LAND_1024_D, .Land, 3, .Some(p))
+    p = stack.add(LayerId.COOL_1024, .Cool, 2, .Some(p))
+    p = stack.add(LayerId.HEAT_1024, .Heat, 2, .Some(p))
+    p = stack.add(LayerId.SPECIAL_1024, .Special, 3, .Some(p))
+    p = stack.add(LayerId.ZOOM_512, .Zoom, 2002, .Some(p))
+    p = stack.add(LayerId.ZOOM_256, .Zoom, 2003, .Some(p))
+    p = stack.add(LayerId.LAND_256, .Land, 4, .Some(p))
+    p = stack.add(LayerId.MUSHROOM_256, .Mushroom, 5, .Some(p))
+    p = stack.add(LayerId.DEEP_OCEAN_256, .DeepOcean, 4, .Some(p))
+    // River noise also decides where hills generate.
+    stack.add(LayerId.NOISE_256, .Noise, 100, .Some(p))
+    p = stack.add(LayerId.BIOME_256, .Biome, 200, .Some(p))
+    if stack.version >= Version.V1_14 { p = stack.add(LayerId.BAMBOO_256, .Bamboo, 1001, .Some(p)) }
+    p = stack.add_zooms(LayerId.ZOOM_128, 2, 1000, p)
+    let _ = stack.add(LayerId.BIOME_EDGE_64, .BiomeEdge, 1000, .Some(p))
+}
+
+priv fn LayerStack.add_biomes_10(mut stack: LayerStack) {
+    let land = if stack.version == Version.B1_8 { LayerKind.LandB18 } else { LayerKind.Land16 }
+    let p = stack.add(LayerId.ZOOM_32, .Zoom, 1000, .Some(LayerId.ZOOM_64))
+    p = stack.add(LayerId.LAND_32, land, 3, .Some(p))
+    p = stack.add(LayerId.SHORE_16, .Shore, 1000, .Some(p))
+    p = stack.add(LayerId.ZOOM_16, .Zoom, 1001, .Some(p))
+    p = stack.add_zooms(LayerId.ZOOM_8, 2, 1002, p)
+    let _ = stack.add(LayerId.SMOOTH_4, .Smooth, 1000, .Some(p))
+}
+
+/// Adds the zooms of the noise that places hills. It has no seed of its own before 1.13.
+priv fn LayerStack.add_hills(mut stack: LayerStack, biomes: u8) -> u8 {
+    let seeded = stack.version >= Version.V1_13
+    let p = stack.add(LayerId.ZOOM_128_HILLS, .Zoom, if seeded { 1000 } else { 0 }, .Some(LayerId.NOISE_256))
+    p = stack.add(LayerId.ZOOM_64_HILLS, .Zoom, if seeded { 1001 } else { 0 }, .Some(p))
+    stack.add_mix(LayerId.HILLS_64, .Hills, 1000, biomes, p)
+}
+
+priv fn LayerStack.add_biomes_16(mut stack: LayerStack, large: bool) {
+    let p = stack.add_hills(LayerId.ZOOM_64)
+    p = stack.add(LayerId.ZOOM_32, .Zoom, 1000, .Some(p))
+    p = stack.add(LayerId.LAND_32, .Land16, 3, .Some(p))
+    p = stack.add(LayerId.ZOOM_16, .Zoom, 1001, .Some(p))
+    p = stack.add(LayerId.SHORE_16, .Shore, 1000, .Some(p))
+    p = stack.add(LayerId.SWAMP_RIVER_16, .SwampRiver, 1000, .Some(p))
+    p = stack.add_zooms(LayerId.ZOOM_8, 2, 1002, p)
+    if large { p = stack.add_zooms(LayerId.ZOOM_LARGE_A, 2, 1004, p) }
+    let _ = stack.add(LayerId.SMOOTH_4, .Smooth, 1000, .Some(p))
+}
+
+priv fn LayerStack.add_biomes_17(mut stack: LayerStack, large: bool) {
+    let p = stack.add_hills(LayerId.BIOME_EDGE_64)
+    p = stack.add(LayerId.SUNFLOWER_64, .Sunflower, 1001, .Some(p))
+    p = stack.add(LayerId.ZOOM_32, .Zoom, 1000, .Some(p))
+    p = stack.add(LayerId.LAND_32, .Land, 3, .Some(p))
+    p = stack.add(LayerId.ZOOM_16, .Zoom, 1001, .Some(p))
+    p = stack.add(LayerId.SHORE_16, .Shore, 1000, .Some(p))
+    p = stack.add_zooms(LayerId.ZOOM_8, 2, 1002, p)
+    if large { p = stack.add_zooms(LayerId.ZOOM_LARGE_A, 2, 1004, p) }
+    let _ = stack.add(LayerId.SMOOTH_4, .Smooth, 1000, .Some(p))
+}
+
+priv fn LayerStack.add_rivers(mut stack: LayerStack, large: bool) {
+    let p = LayerId.NOISE_256
+    if stack.version <= Version.V1_6 {
+        p = stack.add_zooms(LayerId.ZOOM_128_RIVER, 6, 1000, p)
+        if large { p = stack.add_zooms(LayerId.ZOOM_LARGE_RIVER_A, 2, 1006, p) }
+    } else {
+        p = stack.add_zooms(LayerId.ZOOM_128_RIVER, 2, 1000, p)
+        p = stack.add_zooms(LayerId.ZOOM_32_RIVER, 4, 1000, p)
+        // Only 1.7 has large rivers.
+        if large && stack.version == Version.V1_7 { p = stack.add_zooms(LayerId.ZOOM_LARGE_RIVER_A, 2, 1004, p) }
+    }
+    p = stack.add(LayerId.RIVER_4, .River, 1, .Some(p))
+    let _ = stack.add(LayerId.SMOOTH_4_RIVER, .Smooth, 1000, .Some(p))
+}
+
+priv fn LayerStack.add_final_layers(mut stack: LayerStack) {
+    let p = stack.add_mix(LayerId.RIVER_MIX_4, .RiverMix, 100, LayerId.SMOOTH_4, LayerId.SMOOTH_4_RIVER)
+    if stack.version >= Version.V1_13 {
+        let ocean = stack.add(LayerId.OCEAN_TEMPERATURE_256, .OceanTemperature, 2, .None)
+        ocean = stack.add_zooms(LayerId.ZOOM_128_OCEAN, 6, 2001, ocean)
+        p = stack.add_mix(LayerId.OCEAN_MIX_4, .OceanMix, 100, p, ocean)
+    }
+    let kind = if stack.version <= Version.V1_14 { LayerKind.Voronoi114 } else { LayerKind.Voronoi }
+    let _ = stack.add(LayerId.VORONOI_1, kind, 10, .Some(p))
+}
+
+priv fn LayerStack.set_entries(mut stack: LayerStack, large: bool) {
+    let old = stack.version <= Version.V1_6
+    let shore = if old { LayerId.SWAMP_RIVER_16 } else { LayerId.SHORE_16 }
+    let hills = if old { LayerId.HILLS_64 } else { LayerId.SUNFLOWER_64 }
+    if stack.version >= Version.V1_13 { stack.entry_4 = LayerId.OCEAN_MIX_4 }
+    if large {
+        stack.entry_16 = LayerId.ZOOM_4
+        stack.entry_64 = shore
+        stack.entry_256 = hills
+    } else if stack.version >= Version.V1_1 {
+        stack.entry_16 = shore
+        stack.entry_64 = hills
+        stack.entry_256 = if stack.version <= Version.V1_14 { LayerId.BIOME_256 } else { LayerId.BAMBOO_256 }
+    } else {
+        stack.entry_16 = LayerId.ZOOM_16
+        stack.entry_64 = LayerId.ZOOM_64
+        stack.entry_256 = LayerId.BIOME_256
+    }
+}
+
+/// Sets the scale of a layer and its ancestors. See `buffer_need_add` for the recursion bound.
+priv fn LayerStack.set_scale(mut stack: LayerStack, id: u8, scale: i32) {
+    stack.layers[id].scale = scale
+    let layer = stack.layers[id]
+    if layer.parent is .Some(parent) { stack.set_scale(parent, scale * layer.zoom) }
+    if layer.parent_second is .Some(parent) { stack.set_scale(parent, scale * layer.zoom) }
+}
+
+priv fn LayerStack.add_coarse_oceans(mut stack: LayerStack) {
+    stack.entry_16 = stack.add_mix(LayerId.OCEAN_MIX_16, .OceanMixCoarse, 0, stack.entry_16, LayerId.ZOOM_16_OCEAN)
+    stack.entry_64 = stack.add_mix(LayerId.OCEAN_MIX_64, .OceanMixCoarse, 0, stack.entry_64, LayerId.ZOOM_64_OCEAN)
+    stack.entry_256 = stack.add_mix(LayerId.OCEAN_MIX_256, .OceanMixCoarse, 0, stack.entry_256, LayerId.OCEAN_TEMPERATURE_256)
+}

@@ -1,0 +1,591 @@
+/// The terrain density of every version and dimension, and the blocks that follow from it.
+///
+/// Density is sampled at the corners of cells and interpolated between them. The cells of the
+/// Overworld and the Nether are 4 blocks wide and 8 high, those of the End 8 wide and 4 high.
+namespace cubiomes
+
+/// Generates terrain. Call `TerrainNoise.set_seed` before anything else.
+pub struct TerrainNoise {
+    pub generator: Generator
+    /// Set for the Nether, and for the Overworld from 1.18 on.
+    pub blended: Option<BlendedNoise> = .None
+    /// Set for the End, and for the Overworld up to 1.17.
+    pub surface: Option<SurfaceNoise> = .None
+    /// Set for the Overworld from 1.18 on.
+    pub caves: Option<CaveNoise> = .None
+    priv jagged: DoublePerlinNoise = DoublePerlinNoise {}
+    priv factor_splines: Vec<Spline>
+    priv jaggedness_splines: Vec<Spline>
+}
+
+/// The values of the terrain splines in one column of the Overworld from 1.18 on.
+@derive(Copy)
+pub struct TerrainShape { pub depth: f64, pub factor: f64, pub jagged: f64 }
+
+/// Beta 1.7 and earlier have another kind of terrain, see `BetaSurfaceNoise`.
+pub fn TerrainNoise.new(version: Version, options: GeneratorOptions) -> TerrainNoise requires version >= Version.B1_8 {
+    TerrainNoise {
+        generator: Generator.new(version, options)
+        factor_splines: factor_splines()
+        jaggedness_splines: jaggedness_splines()
+    }
+}
+
+priv const AMPLITUDES_JAGGED: [f64; 16] = [1.0; 16]
+
+/// Prepares the noises for a dimension of a world.
+pub fn TerrainNoise.set_seed(mut noise: TerrainNoise, dimension: Dimension, seed: u64) {
+    let version = noise.generator.version
+    noise.generator.set_seed(dimension, seed)
+    noise.blended = .None
+    noise.surface = .None
+    noise.caves = .None
+    match dimension {
+        .Nether => { noise.blended = .Some(BlendedNoise.new(seed, dimension, version)) }
+        .End => { noise.surface = .Some(SurfaceNoise.new(dimension, seed, version)) }
+        .Overworld => {
+            if version < Version.V1_18 {
+                noise.surface = .Some(SurfaceNoise.new(dimension, seed, version))
+            } else {
+                noise.blended = .Some(BlendedNoise.new(seed, dimension, version))
+                noise.caves = .Some(CaveNoise.new(seed))
+                // The MD5 hash of "minecraft:jagged".
+                let seed_jagged = NoiseSeed { lo: 0xf902c0a7c9daa994, hi: 0x71ecd96a8da5e503, octave_min: -16 }
+                named_noise_init(mut noise.jagged, positional_random(seed), seed_jagged, AMPLITUDES_JAGGED)
+            }
+        }
+    }
+}
+
+// ── Density of 1.18 and later ──────────────────────────────────────────────────
+
+priv fn squeeze(density: f64) -> f64 {
+    let clamped = clamp(density * 0.64, -1.0, 1.0)
+    clamped / 2.0 - clamped * clamped * clamped / 24.0
+}
+
+/// Fades the density towards `top` and `bottom` between the given heights.
+@inline
+priv fn slide(density: f64, y: i32, top_from: f64, top_to: f64, top: f64, bottom_from: f64, bottom_to: f64, bottom: f64) -> f64 {
+    let upper = clamped_map_range(y.to_f64(), top_from, top_to, 1.0, 0.0)
+    let lower = clamped_map_range(y.to_f64(), bottom_from, bottom_to, 0.0, 1.0)
+    lerp(lower, bottom, lerp(upper, top, density))
+}
+
+@inline
+priv fn slide_overworld(density: f64, y: i32) -> f64 {
+    slide(density, y, 240.0, 256.0, -0.078125, -64.0, -40.0, 0.1171875)
+}
+
+/// The height gradient that the depth of the terrain is relative to.
+@inline
+priv fn depth_gradient(y: i32) -> f64 { clamped_map_range(y.to_f64(), -64.0, 320.0, 1.5, -1.5) }
+
+@inline
+priv fn gradient_density(factor: f64, depth: f64) -> f64 {
+    let density = depth * factor
+    if density > 0.0 { density * 4.0 } else { density }
+}
+
+/// `overworld/sloped_cheese` at a block position.
+pub fn TerrainNoise.sample_sloped_cheese(noise: TerrainNoise, x: i32, y: i32, z: i32, shape: TerrainShape) -> f64
+    requires noise.blended.is_some() {
+    let density = gradient_density(shape.factor, shape.depth + depth_gradient(y) + shape.jagged)
+    if noise.blended is .Some(blended) { density + blended.sample(x, y, z) } else { density }
+}
+
+/// `final_density` of the Overworld from 1.18 on. The last three values are those of the functions
+/// with the same names at the same position.
+pub fn CaveNoise.sample_final_density(noise: CaveNoise, x: i32, y: i32, z: i32, roughness: f64, entrances: f64, sloped_cheese: f64) -> f64 {
+    let density = if sloped_cheese < 1.5625 {
+        std.num.min(sloped_cheese, 5.0 * entrances)
+    } else {
+        noise.sample_underground(x, y, z, roughness, entrances, sloped_cheese)
+    }
+    std.num.min(squeeze(slide_overworld(density, y)), noise.sample_noodle(x, y, z))
+}
+
+/// `final_density` of the Nether.
+pub fn BlendedNoise.sample_nether_density(noise: BlendedNoise, x: i32, y: i32, z: i32) -> f64 {
+    squeeze(slide(noise.sample(x, y, z), y, 104.0, 128.0, 0.9375, -8.0, 24.0, 2.5))
+}
+
+/// The density that `slide` maps to 0, or an infinity if its result has the same sign for all.
+@inline
+priv fn slide_zero(y: i32, top_from: f64, top_to: f64, top: f64, bottom_from: f64, bottom_to: f64, bottom: f64) -> f64 {
+    let upper = clamped_map_range(y.to_f64(), top_from, top_to, 1.0, 0.0)
+    let lower = clamped_map_range(y.to_f64(), bottom_from, bottom_to, 0.0, 1.0)
+    if lower == 0.0 { return -bottom * std.f64.INFINITY }
+    let faded = -bottom * (1.0 - lower) / lower
+    if upper == 0.0 { return if top > faded { -std.f64.INFINITY } else { std.f64.INFINITY } }
+    (faded - top * (1.0 - upper)) / upper
+}
+
+/// The final density of a column of the Overworld from 1.18 on, see `CaveNoise.sample_final_density`.
+@overflow(wrap)
+priv fn shaped_density(blended: BlendedNoise, caves: CaveNoise, column: TerrainColumn, x: i32, y: i32, z: i32) -> f64 {
+    let sloped_cheese = gradient_density(column.factor, column.depth + depth_gradient(y) + column.offset)
+    // The noise is above -1.5. The cheese caves are the same for all values above 2.35.
+    if sloped_cheese < 3.9 { sloped_cheese += blended.sample(x, y, z) }
+    let density = if sloped_cheese < 1.5625 {
+        min_entrances(caves, x, y, z, 5.0, sloped_cheese)
+    } else {
+        min_underground(caves, x, y, z, sloped_cheese)
+    }
+    min_noodle(caves, x, y, z, squeeze(slide_overworld(density, y)))
+}
+
+/// Compares the final density of a column of the Overworld from 1.18 on with 0, if that takes
+/// little noise.
+@overflow(wrap)
+priv fn shaped_density_side(blended: BlendedNoise, caves: CaveNoise, column: TerrainColumn, x: i32, y: i32, z: i32) -> Side {
+    let zero = slide_zero(y, 240.0, 256.0, -0.078125, -64.0, -40.0, 0.1171875)
+    let density = gradient_density(column.factor, column.depth + depth_gradient(y) + column.offset)
+    // Neither the caves nor the noodles add blocks where the sloped cheese is too thin.
+    match blended_noise_side(blended, x, y, z, zero - density) {
+        .Below => { return .Below }
+        .Unknown => { return .Unknown }
+        .Above => {}
+    }
+    let noodle = noodle_side(caves, x, y, z)
+    if noodle != Side.Above || zero < -std.f64.MAX { return noodle }
+    match blended_noise_side(blended, x, y, z, 1.5625 - density) {
+        .Below => entrances_side(caves, x, y, z, zero / 5.0)
+        .Above => underground_side(caves, x, y, z, density, zero)
+        .Unknown => .Unknown
+    }
+}
+
+/// Compares `BlendedNoise.sample_nether_density` with 0, if a few octaves are enough to tell.
+priv fn nether_density_side(noise: BlendedNoise, x: i32, y: i32, z: i32) -> Side {
+    blended_noise_side(noise, x, y, z, slide_zero(y, 104.0, 128.0, 0.9375, -8.0, 24.0, 2.5))
+}
+
+/// The terrain shape at a 1:4 position, for the Overworld from 1.18 on.
+@overflow(wrap)
+pub fn TerrainNoise.sample_shape(noise: TerrainNoise, cell_x: i32, cell_z: i32) -> TerrainShape {
+    match noise.generator.overworld {
+        .Climate(climate) => {
+            let inputs = climate.terrain_parameters(cell_x, cell_z)
+            let jagged = noise.jagged.sample((cell_x * 4).to_f64() * 1500.0, 0.0, (cell_z * 4).to_f64() * 1500.0)
+            if jagged < 0.0 { jagged = jagged / 2.0 }
+            TerrainShape {
+                depth: climate.sample_offset(inputs)
+                factor: spline_sample(noise.factor_splines, 0, inputs).to_f64()
+                jagged: jagged * spline_sample(noise.jaggedness_splines, 0, inputs).to_f64()
+            }
+        }
+        _ => {
+            assert false
+            TerrainShape { depth: 0.0, factor: 0.0, jagged: 0.0 }
+        }
+    }
+}
+
+/// `preliminary_surface_level`: a quick estimate of the surface height at a block position, for the
+/// Overworld from 1.18 on. It is a multiple of 8, and -64 if there is no surface.
+pub fn TerrainNoise.preliminary_surface_level(noise: TerrainNoise, x: i32, z: i32) -> i32 {
+    let y_min = -64i32
+    match noise.generator.overworld {
+        .Climate(climate) => {
+            let inputs = climate.terrain_parameters_at(x.to_f64() * 0.25, z.to_f64() * 0.25)
+            let offset = climate.sample_offset(inputs)
+            let factor = spline_sample(noise.factor_splines, 0, inputs).to_f64()
+            // No surface lies above the height where the density without its noise is too low. This
+            // is `map_range` as the game rounds it here.
+            let slope = (320.0 - -64.0) / (-1.5 - 1.5)
+            let y_max = clamp((0.2734375 / factor - offset) * slope + (-64.0 - 1.5 * slope), -40.0, 320.0)
+            let y = (y_max / 8.0).floor().to_i32() * 8
+            while y > y_min {
+                let density = clamp(gradient_density(factor, offset + depth_gradient(y)) - 0.703125, -64.0, 64.0)
+                if slide_overworld(density, y) - 0.390625 > 0.0 { return y }
+                y -= 8
+            }
+            y_min
+        }
+        _ => {
+            assert false
+            y_min
+        }
+    }
+}
+
+// ── Density up to 1.17 ─────────────────────────────────────────────────────────
+
+/// The random part of the terrain depth at a 1:4 position.
+@overflow(wrap)
+priv fn depth_offset(noise: SurfaceNoise, version: Version, x: i32, z: i32) -> f64 {
+    let value = noise.octaves_depth.sample_smeared((x * 200).to_f64(), 10.0, (z * 200).to_f64(), 1.0, 0.0, true)
+    // The octaves are normalized to a sum of 1, where the game up to 1.15 has a sum of 65535. The
+    // order of the operations matters for the rounding.
+    if version < Version.V1_16_1 { value = value * 65535.0 / 8000.0 }
+    if value < 0.0 { value = -value * 0.3 }
+    if version >= Version.V1_16_1 {
+        value = value * 3.0 * 65535.0 / 8000.0 - 2.0
+        if value < 0.0 { return 17.0 * value / 28.0 / 64.0 }
+        return std.num.min(value, 1.0) * 17.0 / 40.0 / 64.0
+    }
+    value = value * 3.0 - 2.0
+    if version >= Version.V1_14 {
+        return if value < 0.0 { value / 28.0 } else { std.num.min(value, 1.0) / 40.0 }
+    }
+    if value < 0.0 { std.num.max(value / 2.0, -1.0) / 1.4 / 2.0 } else { std.num.min(value, 1.0) / 8.0 }
+}
+
+/// The depth and scale of the terrain, averaged over the 5x5 biomes around a cell.
+///
+/// `blended_terrain` does the same for the height estimates, but rounds the weights to `f32`.
+priv fn weighted_terrain(biomes: [i32]) -> (f64, f64) {
+    let flat = BiomeTerrain { depth: 0.0, scale: 0.0, grass: 0 }
+    let center = Biome.terrain(biomes[12]) ?? flat
+    let weight_total = 0.0
+    let scale = 0.0
+    let depth = 0.0
+    for i in 0..25u64 {
+        let terrain = Biome.terrain(biomes[i]) ?? flat
+        let weight = BIOME_KERNEL[i].to_f64() / (terrain.depth + 2.0)
+        if terrain.depth > center.depth { weight *= 0.5 }
+        scale += terrain.scale * weight
+        depth += terrain.depth * weight
+        weight_total += weight
+    }
+    ((depth / weight_total * 4.0 - 1.0) / 8.0, scale / weight_total * 0.9 + 0.1)
+}
+
+/// What the density in a column of corners depends on besides the noise.
+@derive(Copy)
+priv struct TerrainColumn {
+    /// The position in cells.
+    x: i32
+    z: i32
+    /// NaN for a column of the End that is always empty.
+    depth: f64 = 0.0
+    /// The factor of the density, or the scale up to 1.15.
+    factor: f64 = 1.0
+    /// The random part of the depth from 1.16 to 1.17, and the jaggedness from 1.18 on.
+    offset: f64 = 0.0
+}
+
+/// The column of the Overworld up to 1.17 at a position, from the 5x5 biomes around it.
+priv fn layered_column(version: Version, surface: SurfaceNoise, biomes: [i32], x: i32, z: i32) -> TerrainColumn {
+    let terrain = weighted_terrain(biomes)
+    let offset = depth_offset(surface, version, x, z)
+    if version >= Version.V1_16_1 {
+        return TerrainColumn { x, z, depth: terrain.0 * 17.0 / 64.0, factor: 96.0 / terrain.1, offset }
+    }
+    TerrainColumn { x, z, depth: terrain.0 + (if version <= Version.V1_13 { offset * 0.2 } else { offset }), factor: terrain.1 }
+}
+
+/// The density of a layered column without its noise.
+@inline @overflow(wrap)
+priv fn layered_falloff(version: Version, column: TerrainColumn, y: i32) -> f64 {
+    if version >= Version.V1_16_1 {
+        let falloff = ((1.0 - y.to_f64() * 2.0 / 32.0 + column.offset) * 1.0 - 0.46875 + column.depth) * column.factor
+        return if falloff > 0.0 { falloff * 4.0 } else { falloff }
+    }
+    let falloff = (y.to_f64() - (8.5 + column.depth * 8.5 / 8.0 * 4.0)) * 12.0 * 128.0 / 256.0 / column.factor
+    if falloff < 0.0 { -(falloff * 4.0) } else { -falloff }
+}
+
+@overflow(wrap)
+priv fn layered_density(version: Version, surface: SurfaceNoise, column: TerrainColumn, y: i32) -> f64 {
+    let density = surface.sample(column.x, y, column.z) + layered_falloff(version, column, y)
+    if version >= Version.V1_16_1 { return clamped_lerp((32 - y).to_f64() / 3.0, -10.0, density) }
+    if y > 29 { clamped_lerp((y - 29).to_f64() / 3.0, density, -10.0) } else { density }
+}
+
+/// Compares `layered_density` with 0, if a few octaves are enough to tell.
+@overflow(wrap)
+priv fn layered_density_side(version: Version, surface: SurfaceNoise, column: TerrainColumn, y: i32) -> Side {
+    if y >= 32 { return .Below }
+    // The density that the fade to -10 at the top maps to 0.
+    let zero = match y { 31 => 20.0, 30 => 5.0, _ => 0.0 }
+    surface_side(surface, column.x, y, column.z, zero - layered_falloff(version, column, y))
+}
+
+// ── Columns ────────────────────────────────────────────────────────────────────
+
+/// The width of a cell in blocks.
+pub fn TerrainNoise.cell_width(noise: TerrainNoise) -> i32 { if noise.generator.dimension == Dimension.End { 8 } else { 4 } }
+
+/// The height of a cell in blocks.
+pub fn TerrainNoise.cell_height(noise: TerrainNoise) -> i32 { if noise.generator.dimension == Dimension.End { 4 } else { 8 } }
+
+/// The height of the lowest block, which is the bottom of cell 0.
+pub fn TerrainNoise.y_min(noise: TerrainNoise) -> i32 {
+    if noise.generator.version >= Version.V1_18 && noise.generator.dimension == Dimension.Overworld { -64 } else { 0 }
+}
+
+/// Samples the terrain density at the cell heights from `cell_y_min` on, one for each element of
+/// `column`. The position is in cells. A full column has 49 heights in the Overworld from 1.18 on,
+/// and 33 elsewhere.
+@overflow(wrap)
+pub fn TerrainNoise.sample_column(noise: TerrainNoise, mut column: [f64], cell_x: i32, cell_z: i32, cell_y_min: i32)
+    requires cell_y_min >= 0 {
+    let columns: [TerrainColumn; 1] = [TerrainColumn { x: cell_x, z: cell_z }]
+    noise.prepare_columns(mut columns, Area { x: cell_x, z: cell_z, width: 1, height: 1 })
+    for i in 0..column.len() { column[i] = noise.sample_corner(columns[0], cell_y_min + i.to_i32()) }
+}
+
+/// Fills in the columns of an area in cells. The one at (x, z) in it has the index
+/// `x * area.height + z`.
+@overflow(wrap)
+priv fn TerrainNoise.prepare_columns(noise: TerrainNoise, mut columns: [TerrainColumn], area: Area) {
+    let height = area.height.to_u64()
+    if noise.generator.dimension == Dimension.Nether {
+        for i in 0..columns.len() { columns[i] = TerrainColumn { x: area.x + (i / height).to_i32(), z: area.z + (i % height).to_i32() } }
+        return
+    }
+    if noise.generator.dimension == Dimension.End {
+        let masses = end_terrain_masses(noise.generator.end, area)
+        let first: u64 = 0
+        let depths: Vec<f64> = Vec.with_capacity(area.width.to_u64())
+        for _ in 0..area.width { depths.push(0.0) }
+        for j in 0..area.height {
+            sample_ring_depths(noise.generator.end, masses, mut first, mut depths, area.x, area.z + j)
+            for i in 0..area.width { columns[i.to_u64() * height + j.to_u64()] = TerrainColumn { x: area.x + i, z: area.z + j, depth: depths[i.to_u64()] } }
+        }
+        return
+    }
+    if noise.surface is .Some(surface) {
+        let range = Range { scale: 4, x: area.x - 2, z: area.z - 2, size_x: area.width + 4, size_z: area.height + 4 }
+        let biomes = noise.generator.buffer(range)
+        noise.generator.generate(mut biomes, range)
+        for i in 0..columns.len() {
+            let x = (i / height).to_i32()
+            let z = (i % height).to_i32()
+            let around: [i32; 25] = [0; 25]
+            for j in 0..25i32 { around[j.to_u64()] = biomes[((z + j / 5) * range.size_x + x + j % 5).to_u64()] }
+            columns[i] = layered_column(noise.generator.version, surface, around, area.x + x, area.z + z)
+        }
+        return
+    }
+    for i in 0..columns.len() {
+        let x = area.x + (i / height).to_i32()
+        let z = area.z + (i % height).to_i32()
+        let shape = noise.sample_shape(x, z)
+        columns[i] = TerrainColumn { x, z, depth: shape.depth, factor: shape.factor, offset: shape.jagged }
+    }
+}
+
+/// Samples the density at a corner of the cells. The height is in cells.
+@overflow(wrap)
+priv fn TerrainNoise.sample_corner(noise: TerrainNoise, column: TerrainColumn, level: i32) -> f64 {
+    if noise.surface is .Some(surface) {
+        if noise.generator.dimension == Dimension.End { return end_density(surface, column.depth, column.x, level, column.z) }
+        return layered_density(noise.generator.version, surface, column, level)
+    }
+    let x = column.x * 4
+    let z = column.z * 4
+    if noise.caves is .Some(caves) {
+        if noise.blended is .Some(blended) { return shaped_density(blended, caves, column, x, -64 + level * 8, z) }
+    }
+    if noise.blended is .Some(blended) { return blended.sample_nether_density(x, level * 8, z) }
+    assert false
+    0.0
+}
+
+/// Compares `TerrainNoise.sample_corner` with 0, if that takes little noise.
+@overflow(wrap)
+priv fn TerrainNoise.corner_side(noise: TerrainNoise, column: TerrainColumn, level: i32) -> Side {
+    if noise.surface is .Some(surface) {
+        if noise.generator.dimension == Dimension.End { return end_density_side(surface, column.depth, column.x, level, column.z) }
+        return layered_density_side(noise.generator.version, surface, column, level)
+    }
+    if noise.blended is .Some(blended) {
+        let x = column.x * 4
+        let z = column.z * 4
+        if noise.caves is .Some(caves) { return shaped_density_side(blended, caves, column, x, -64 + level * 8, z) }
+        return nether_density_side(blended, x, level * 8, z)
+    }
+    .Unknown
+}
+
+/// How `generate_column` turns four density columns into blocks.
+@derive(Copy)
+pub struct ColumnOptions {
+    /// The lowest cell of the columns.
+    pub cell_y_min: i32 = 0
+    /// The height of a cell in blocks.
+    pub cell_height: i32
+    /// The position between the columns, from 0 to 1.
+    pub part_x: f64
+    pub part_z: f64
+    /// 1.18 changed the order of the interpolation, and with it the rounding.
+    pub order_1_18: bool
+    /// The height of the lowest block of cell 0.
+    pub y_min: i32 = 0
+    /// Stops below the first air block above ground, and leaves the blocks further down unwritten.
+    pub surface_only: bool = false
+}
+
+/// Fills a column of blocks, from the bottom up, with 1 for solid blocks and 0 for air. `blocks` is
+/// either empty, if it is not wanted, or has `cell_height` elements for each cell.
+///
+/// With `surface_only` it returns the height of the air block above the highest solid one.
+/// Otherwise, and if there is none, it returns `y_min`.
+@overflow(wrap)
+pub fn generate_column(mut blocks: [u8], near: [f64], near_z: [f64], near_x: [f64], far: [f64], options: ColumnOptions) -> i32
+    requires near.len() > 0 {
+    let height = options.cell_height
+    let cell = near.len() - 1
+    while cell > 0 {
+        cell -= 1
+        for step in 0..height {
+            let y = height - 1 - step
+            let part_y = y.to_f64() / height.to_f64()
+            let density = if options.order_1_18 {
+                lerp3(
+                    options.part_x, part_y, options.part_z,
+                    near[cell], near_x[cell], near[cell + 1], near_x[cell + 1],
+                    near_z[cell], far[cell], near_z[cell + 1], far[cell + 1],
+                )
+            } else {
+                lerp3(
+                    part_y, options.part_x, options.part_z,
+                    near[cell], near[cell + 1], near_x[cell], near_x[cell + 1],
+                    near_z[cell], near_z[cell + 1], far[cell], far[cell + 1],
+                )
+            }
+            let solid = density > 0.0
+            let block = cell.to_i32() * height + y
+            if blocks.len() > 0 { blocks[block.to_u64()] = if solid { 1 } else { 0 } }
+            if options.surface_only && solid { return options.y_min + options.cell_y_min * height + block + 1 }
+        }
+    }
+    options.y_min
+}
+
+/// An area of chunks and the cells of each column in it, from `cell_y_min` up to `cell_y_max`.
+@derive(Copy)
+pub struct TerrainRegion {
+    pub chunk_x: i32
+    pub chunk_z: i32
+    pub chunks_x: i32 = 1
+    pub chunks_z: i32 = 1
+    pub cell_y_min: i32 = 0
+    pub cell_y_max: i32
+}
+
+/// Generates the terrain of a chunks.
+///
+/// The column at (x, z) in the region has the index `i = x * chunks_z * 16 + z`. Its blocks start at
+/// `blocks[i * height]`, where `height` is the number of cells times the cell height, and
+/// `heights[i]` is what `generate_column` returns for it. Either may be empty if it is not wanted.
+@overflow(wrap)
+pub fn TerrainNoise.generate_region(noise: TerrainNoise, mut blocks: [u8], mut heights: [i32], chunks: TerrainRegion, surface_only: bool)
+    requires chunks.chunks_x > 0 requires chunks.chunks_z > 0
+    requires chunks.cell_y_min >= 0 requires chunks.cell_y_max >= chunks.cell_y_min {
+    let width = noise.cell_width()
+    let area = Area {
+        x: chunks.chunk_x * 16 / width
+        z: chunks.chunk_z * 16 / width
+        width: chunks.chunks_x * 16 / width + 1
+        height: chunks.chunks_z * 16 / width + 1
+    }
+    let prepared: Vec<TerrainColumn> = Vec.with_capacity(area.len())
+    for _ in 0..area.len() { prepared.push(TerrainColumn { x: 0, z: 0 }) }
+    noise.prepare_columns(mut prepared, area)
+
+    let len = (chunks.cell_y_max - chunks.cell_y_min + 1).to_u64()
+    let grid = new_corner_grid(area.len(), len)
+    let stride = area.height.to_u64()
+    let shape = CellShape { width, height: noise.cell_height(), order_1_18: noise.generator.version >= Version.V1_18 }
+    let height = (len - 1) * shape.height.to_u64()
+    let block_width = width.to_u64()
+    let columns_z = chunks.chunks_z.to_u64() * 16
+    let solid: Vec<[u8; 64]> = Vec.with_capacity(len)
+    for _ in 0..len { solid.push([0; 64]) }
+    for x in 0..cells_between(area.width) {
+        for z in 0..cells_between(area.height) {
+            let columns = CellColumns { start: x * stride + z, stride_x: stride, stride_z: 1 }
+            let found = noise.generate_cells(mut solid, mut grid, prepared, columns, chunks.cell_y_min, shape, surface_only)
+            for i in 0..block_width * block_width {
+                let index = (x * block_width + i / block_width) * columns_z + z * block_width + i % block_width
+                if blocks.len() > 0 {
+                    let column = index * height
+                    if surface_only {
+                        write_surface(mut blocks[column..column + height], found[i])
+                    } else {
+                        write_blocks(mut blocks[column..column + height], solid, i, shape.height.to_u64())
+                    }
+                }
+                if heights.len() > 0 {
+                    heights[index] = noise.y_min() + (if found[i] > 0 { chunks.cell_y_min * shape.height + found[i] } else { 0 })
+                }
+            }
+        }
+    }
+}
+
+/// Writes a block column with its highest solid block at `found - 1`, or without one if it is 0. The
+/// blocks below stay unwritten.
+priv fn write_surface(mut blocks: [u8], found: i32) {
+    let above = found.to_u64()
+    if above > 0 { blocks[above - 1] = 1 }
+    std.slice.fill(mut blocks[above..], 0u8)
+}
+
+/// Writes block column `i` of the cells. Most of it consists of long runs of the same block.
+priv fn write_blocks(mut blocks: [u8], solid: [[u8; 64]], i: u64, cell_height: u64) {
+    let count = blocks.len() / cell_height
+    let full = 255u8 >> (8 - cell_height).to_u8()
+    let level: u64 = 0
+    while level < count {
+        let bits = solid[level][i]
+        let bottom = level * cell_height
+        level += 1
+        if bits == 0 || bits == full {
+            while level < count && solid[level][i] == bits { level += 1 }
+            std.slice.fill(mut blocks[bottom..level * cell_height], bits & 1)
+        } else {
+            for y in 0..cell_height { blocks[bottom + y] = (bits >> y.to_u8()) & 1 }
+        }
+    }
+}
+
+/// The number of cells between a number of columns.
+priv fn cells_between(columns: i32) -> u64 { columns.to_u64() - 1 }
+
+/// Generates the cells between four columns of corners, from the top down. `solid[level]` gets the
+/// blocks of each cell as in `cell_blocks`. With `surface_only`, the cells below the surface are left
+/// out, and it returns the number of blocks up to the highest solid one of each block column, or 0
+/// if there is none.
+@overflow(wrap)
+priv fn TerrainNoise.generate_cells(
+    noise: TerrainNoise, mut solid: [[u8; 64]], mut grid: CornerGrid, corners: [TerrainColumn], columns: CellColumns,
+    cell_y_min: i32, shape: CellShape, surface_only: bool,
+) -> [i32; 64] {
+    let found: [i32; 64] = [0; 64]
+    let count = (shape.width * shape.width).to_u64()
+    let missing = count
+    let len = grid.len
+    let level = len - 1
+    while level > 0 && missing > 0 {
+        level -= 1
+        let density = cell_density(
+            mut grid, columns, level,
+            |at| noise.corner_side(corners[at / len], cell_y_min + (at % len).to_i32()),
+            |at| noise.sample_corner(corners[at / len], cell_y_min + (at % len).to_i32()),
+        )
+        match density {
+            .Air => {
+                solid[level] = [0; 64]
+                continue
+            }
+            .Solid => { solid[level] = [(255u8 >> (8 - shape.height).to_u8()); 64] }
+            .Mixed(values) => {
+                solid[level] = [0; 64]
+                cell_blocks(mut solid[level], values, shape)
+            }
+        }
+        if !surface_only { continue }
+        for i in 0..count {
+            if found[i] == 0 && solid[level][i] != 0 {
+                found[i] = level.to_i32() * shape.height + 8 - solid[level][i].leading_zeros().to_i32()
+                missing -= 1
+            }
+        }
+    }
+    found
+}

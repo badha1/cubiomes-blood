@@ -1,0 +1,164 @@
+/// Exhaustive searches through all 48-bit seeds, and the seed lists that they write.
+///
+/// The seeds are split into blocks which are tested in parallel, one batch at a time. A search to a
+/// file saves its progress after every batch and continues from there if it was interrupted.
+namespace cubiomes
+
+pub const SEED_48_END: u64 = 1 << 48
+
+/// A test for seeds. It is shared by all threads, so it holds data instead of a closure.
+pub trait SeedTest {
+    fn accepts(rule: Self, seed: u64) -> bool
+}
+
+impl SeedTest for QuadBaseCheck {
+    fn accepts(rule: QuadBaseCheck, seed: u64) -> bool { rule.radius(seed).is_some() }
+}
+
+/// The seeds to test: those in `start..end` that end in one of the lower bits, if there are any.
+pub struct SeedSpace {
+    pub low_bits: Option<LowBits> = Option.None
+    pub start: u64 = 0
+    pub end: u64 = SEED_48_END
+}
+
+/// A saved search does not belong to the seeds that are being searched.
+@derive(Copy)
+pub struct SearchMismatch {}
+
+/// Blocks are sized for about this many tests, so that dividing them costs next to nothing.
+priv const TESTS_PER_BLOCK: u64 = 1 << 20
+/// A batch takes from under a second to some seconds. That bounds the work lost to an interruption.
+priv const BLOCKS_PER_BATCH: u64 = 1 << 10
+
+/// The seeds of the space that pass the test, in ascending order.
+pub fn search_seeds<T: SeedTest + std.Shareable>(space: SeedSpace, check: T) -> Vec<u64> needs { std.tasks.Tasks } {
+    let found: Vec<u64> = []
+    let next = space.start
+    while next < space.end { next = search_batch(space, next, mut found, check) }
+    found
+}
+
+/// Like `search_seeds`, but writes the seeds to a file that `parse_seeds` reads, and creates its
+/// directory. Progress is kept in `path` with `.part` appended until the search is complete.
+pub fn search_seeds_to_file<T: SeedTest + std.Shareable>(path: str, space: SeedSpace, check: T)
+needs { std.tasks.Tasks, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, SearchMismatch }
+{
+    if std.path.parent_view(path) is .Some(directory) {
+        if directory.len > 0 { std.sys.Fs.make_dir_all(directory.to_owned())? }
+    }
+    let part = "$path.part"
+    let header = search_header(space)
+    let found: Vec<u64> = []
+    let next = space.start
+    if std.sys.Fs.exists(part)? { next = resume_search(std.sys.Fs.read_text(part)?, header, mut found)? }
+    while next < space.end {
+        next = search_batch(space, next, mut found, check)
+        std.sys.Fs.write_atomic(part, "$header\n$next\n${format_seeds(found)}")?
+    }
+    std.sys.Fs.write_atomic(path, format_seeds(found))?
+    if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
+}
+
+/// Tests the batch from `start` and returns where the next one begins.
+priv fn search_batch<T: SeedTest + std.Shareable>(space: SeedSpace, start: u64, mut found: Vec<u64>, check: T) -> u64
+needs { std.tasks.Tasks }
+{
+    let block_len = search_block_len(space)
+    let blocks: Vec<u64> = []
+    let next = start
+    while next < space.end && blocks.len() < BLOCKS_PER_BATCH {
+        blocks.push(next)
+        // Later blocks start at a multiple of the length, where the lower bits begin again.
+        next = (next / block_len + 1) * block_len
+    }
+    let results = std.tasks.par_map_dynamic(blocks, 1) { first => search_block(space, first, block_len, check) }
+    for seeds in results {
+        for seed in seeds { found.push(seed) }
+    }
+    std.num.min(next, space.end)
+}
+
+priv fn search_block_len(space: SeedSpace) -> u64 {
+    if space.low_bits is .Some(low) {
+        assert low.bit_count >= 1
+        assert low.bit_count <= 48
+        assert !low.bits.is_empty()
+        return std.num.max(1, TESTS_PER_BLOCK / low.bits.len()) << low.bit_count
+    }
+    TESTS_PER_BLOCK
+}
+
+/// The passing seeds from `first` to the end of its block.
+priv fn search_block<T: SeedTest>(space: SeedSpace, first: u64, block_len: u64, check: T) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let end = std.num.min((first / block_len + 1) * block_len, space.end)
+    if space.low_bits is .Some(low) {
+        let step = 1u64 << low.bit_count
+        let upper = first & ~(step - 1)
+        while upper < end {
+            for bits in low.bits {
+                let seed = upper | bits
+                if seed >= first && seed < end && check.accepts(seed) { found.push(seed) }
+            }
+            upper += step
+        }
+        return found
+    }
+    for seed in first..end { if check.accepts(seed) { found.push(seed) } }
+    found
+}
+
+// ── Files ──────────────────────────────────────────────────────────────────────
+
+/// Identifies the searched seeds, so that a progress file is not continued with other ones.
+@overflow(wrap)
+priv fn search_header(space: SeedSpace) -> str {
+    let hash: u64 = 0
+    let bit_count: u64 = 0
+    if space.low_bits is .Some(low) {
+        bit_count = low.bit_count
+        for bits in low.bits { hash = (hash ^ bits) * 1099511628211 + 1 }
+    }
+    "search ${space.start} ${space.end} $bit_count $hash"
+}
+
+/// Reads the seeds found so far and returns where to continue.
+priv fn resume_search(text: str, header: str, mut found: Vec<u64>) -> u64 fails { SearchMismatch } {
+    let lines = text.split("\n")
+    if lines.len() < 2 { fail SearchMismatch {} }
+    if lines[0] != header { fail SearchMismatch {} }
+    let progress: Option<u64> = try std.num.parse_u64(lines[1])
+    let .Some(next) = progress else { fail SearchMismatch {} }
+    for i in 2..lines.len() {
+        for seed in parse_seeds(lines[i]) { found.push(seed) }
+    }
+    next
+}
+
+/// One seed per line, as signed decimal numbers.
+pub fn format_seeds(seeds: [u64]) -> str {
+    let text = std.bytes.Bytes.new()
+    for seed in seeds {
+        text.push_i64(seed.to_i64())
+        text.push_byte('\n')
+    }
+    text.to_str() ?? ""
+}
+
+/// Reads decimal seeds separated by white space. The rest of a line is ignored from the first thing
+/// that is not a seed.
+pub fn parse_seeds(text: str) -> Vec<u64> {
+    let seeds: Vec<u64> = []
+    for line in text.split("\n") {
+        for word in line.split(" ") {
+            let trimmed = word.trim()
+            if trimmed.is_empty() { continue }
+            let parsed: Option<i64> = try std.num.parse_i64(trimmed)
+            let .Some(seed) = parsed else { break }
+            seeds.push(seed.to_u64())
+        }
+    }
+    seeds
+}

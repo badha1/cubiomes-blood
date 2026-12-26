@@ -1,0 +1,431 @@
+/// Minecraft versions, dimensions and biome ids.
+namespace cubiomes
+
+/// Minecraft versions, oldest first. A variant without a patch number is the last patch of that
+/// release: `V1_16` is 1.16.5. Development focuses on the newest patch of each release, and
+/// versions up to 1.0 are experimental.
+@derive(Copy, Eq, Ord)
+pub enum Version {
+    B1_7, B1_8
+    V1_0, V1_1, V1_2, V1_3, V1_4, V1_5, V1_6, V1_7, V1_8, V1_9, V1_10, V1_11, V1_12, V1_13, V1_14, V1_15
+    V1_16_1, V1_16, V1_17, V1_18, V1_19_2, V1_19, V1_20
+    V1_21_1, V1_21_3, V1_21_4, V1_21_5, V1_21_6, V1_21_9, V1_21_11
+    V26_1, V26_2, V26_3, V26_4
+}
+
+pub const Version.V1_21: Version = Version.V1_21_11
+pub const Version.NEWEST: Version = Version.V26_4
+
+@derive(Copy, Eq)
+pub enum Dimension { Nether, Overworld, End }
+
+/// Biome ids. They stay plain integers because the layer maps also carry temperature categories
+/// and river noise in the same cells. The modern names of renamed biomes are aliases.
+pub struct Biome {}
+
+/// The id for "no biome".
+pub const Biome.NONE: i32 = -1
+pub const Biome.OCEAN: i32 = 0
+pub const Biome.PLAINS: i32 = 1
+pub const Biome.DESERT: i32 = 2
+pub const Biome.MOUNTAINS: i32 = 3
+pub const Biome.FOREST: i32 = 4
+pub const Biome.TAIGA: i32 = 5
+pub const Biome.SWAMP: i32 = 6
+pub const Biome.RIVER: i32 = 7
+pub const Biome.NETHER_WASTES: i32 = 8
+pub const Biome.THE_END: i32 = 9
+pub const Biome.FROZEN_OCEAN: i32 = 10
+pub const Biome.FROZEN_RIVER: i32 = 11
+pub const Biome.SNOWY_TUNDRA: i32 = 12
+pub const Biome.SNOWY_MOUNTAINS: i32 = 13
+pub const Biome.MUSHROOM_FIELDS: i32 = 14
+pub const Biome.MUSHROOM_FIELD_SHORE: i32 = 15
+pub const Biome.BEACH: i32 = 16
+pub const Biome.DESERT_HILLS: i32 = 17
+pub const Biome.WOODED_HILLS: i32 = 18
+pub const Biome.TAIGA_HILLS: i32 = 19
+pub const Biome.MOUNTAIN_EDGE: i32 = 20
+pub const Biome.JUNGLE: i32 = 21
+pub const Biome.JUNGLE_HILLS: i32 = 22
+pub const Biome.JUNGLE_EDGE: i32 = 23
+pub const Biome.DEEP_OCEAN: i32 = 24
+pub const Biome.STONE_SHORE: i32 = 25
+pub const Biome.SNOWY_BEACH: i32 = 26
+pub const Biome.BIRCH_FOREST: i32 = 27
+pub const Biome.BIRCH_FOREST_HILLS: i32 = 28
+pub const Biome.DARK_FOREST: i32 = 29
+pub const Biome.SNOWY_TAIGA: i32 = 30
+pub const Biome.SNOWY_TAIGA_HILLS: i32 = 31
+pub const Biome.GIANT_TREE_TAIGA: i32 = 32
+pub const Biome.GIANT_TREE_TAIGA_HILLS: i32 = 33
+pub const Biome.WOODED_MOUNTAINS: i32 = 34
+pub const Biome.SAVANNA: i32 = 35
+pub const Biome.SAVANNA_PLATEAU: i32 = 36
+pub const Biome.BADLANDS: i32 = 37
+pub const Biome.WOODED_BADLANDS_PLATEAU: i32 = 38
+pub const Biome.BADLANDS_PLATEAU: i32 = 39
+pub const Biome.SMALL_END_ISLANDS: i32 = 40
+pub const Biome.END_MIDLANDS: i32 = 41
+pub const Biome.END_HIGHLANDS: i32 = 42
+pub const Biome.END_BARRENS: i32 = 43
+pub const Biome.WARM_OCEAN: i32 = 44
+pub const Biome.LUKEWARM_OCEAN: i32 = 45
+pub const Biome.COLD_OCEAN: i32 = 46
+pub const Biome.DEEP_WARM_OCEAN: i32 = 47
+pub const Biome.DEEP_LUKEWARM_OCEAN: i32 = 48
+pub const Biome.DEEP_COLD_OCEAN: i32 = 49
+pub const Biome.DEEP_FROZEN_OCEAN: i32 = 50
+pub const Biome.SEASONAL_FOREST: i32 = 51
+pub const Biome.RAINFOREST: i32 = 52
+pub const Biome.SHRUBLAND: i32 = 53
+pub const Biome.THE_VOID: i32 = 127
+pub const Biome.SUNFLOWER_PLAINS: i32 = 129
+pub const Biome.DESERT_LAKES: i32 = 130
+pub const Biome.GRAVELLY_MOUNTAINS: i32 = 131
+pub const Biome.FLOWER_FOREST: i32 = 132
+pub const Biome.TAIGA_MOUNTAINS: i32 = 133
+pub const Biome.SWAMP_HILLS: i32 = 134
+pub const Biome.ICE_SPIKES: i32 = 140
+pub const Biome.MODIFIED_JUNGLE: i32 = 149
+pub const Biome.MODIFIED_JUNGLE_EDGE: i32 = 151
+pub const Biome.TALL_BIRCH_FOREST: i32 = 155
+pub const Biome.TALL_BIRCH_HILLS: i32 = 156
+pub const Biome.DARK_FOREST_HILLS: i32 = 157
+pub const Biome.SNOWY_TAIGA_MOUNTAINS: i32 = 158
+pub const Biome.GIANT_SPRUCE_TAIGA: i32 = 160
+pub const Biome.GIANT_SPRUCE_TAIGA_HILLS: i32 = 161
+pub const Biome.MODIFIED_GRAVELLY_MOUNTAINS: i32 = 162
+pub const Biome.SHATTERED_SAVANNA: i32 = 163
+pub const Biome.SHATTERED_SAVANNA_PLATEAU: i32 = 164
+pub const Biome.ERODED_BADLANDS: i32 = 165
+pub const Biome.MODIFIED_WOODED_BADLANDS_PLATEAU: i32 = 166
+pub const Biome.MODIFIED_BADLANDS_PLATEAU: i32 = 167
+pub const Biome.BAMBOO_JUNGLE: i32 = 168
+pub const Biome.BAMBOO_JUNGLE_HILLS: i32 = 169
+pub const Biome.SOUL_SAND_VALLEY: i32 = 170
+pub const Biome.CRIMSON_FOREST: i32 = 171
+pub const Biome.WARPED_FOREST: i32 = 172
+pub const Biome.BASALT_DELTAS: i32 = 173
+pub const Biome.DRIPSTONE_CAVES: i32 = 174
+pub const Biome.LUSH_CAVES: i32 = 175
+pub const Biome.MEADOW: i32 = 177
+pub const Biome.GROVE: i32 = 178
+pub const Biome.SNOWY_SLOPES: i32 = 179
+pub const Biome.JAGGED_PEAKS: i32 = 180
+pub const Biome.FROZEN_PEAKS: i32 = 181
+pub const Biome.STONY_PEAKS: i32 = 182
+pub const Biome.OLD_GROWTH_BIRCH_FOREST: i32 = 155
+pub const Biome.OLD_GROWTH_PINE_TAIGA: i32 = 32
+pub const Biome.OLD_GROWTH_SPRUCE_TAIGA: i32 = 160
+pub const Biome.SNOWY_PLAINS: i32 = 12
+pub const Biome.SPARSE_JUNGLE: i32 = 23
+pub const Biome.STONY_SHORE: i32 = 25
+pub const Biome.WINDSWEPT_HILLS: i32 = 3
+pub const Biome.WINDSWEPT_FOREST: i32 = 34
+pub const Biome.WINDSWEPT_GRAVELLY_HILLS: i32 = 131
+pub const Biome.WINDSWEPT_SAVANNA: i32 = 163
+pub const Biome.WOODED_BADLANDS: i32 = 38
+pub const Biome.DEEP_DARK: i32 = 183
+pub const Biome.MANGROVE_SWAMP: i32 = 184
+pub const Biome.CHERRY_GROVE: i32 = 185
+pub const Biome.PALE_GARDEN: i32 = 186
+pub const Biome.SULFUR_CAVES: i32 = 187
+pub const Biome.DAPPLED_FOREST: i32 = 188
+pub const Biome.ICE_CAVES: i32 = 189
+
+// ── Queries ────────────────────────────────────────────────────────────────────
+
+@inline
+priv fn biome_is_end_island(id: i32) -> bool { id >= Biome.SMALL_END_ISLANDS && id <= Biome.END_BARRENS }
+
+@inline
+priv fn biome_is_modern_nether(id: i32) -> bool { id >= Biome.SOUL_SAND_VALLEY && id <= Biome.BASALT_DELTAS }
+
+/// The first version with a biome that was added after 1.18, or `.None` for older biomes.
+priv fn biome_added_since_1_19(id: i32) -> Option<Version> {
+    match id {
+        Biome.DEEP_DARK | Biome.MANGROVE_SWAMP => .Some(Version.V1_19_2)
+        Biome.CHERRY_GROVE => .Some(Version.V1_20)
+        Biome.PALE_GARDEN => .Some(Version.V1_21_4)
+        Biome.SULFUR_CAVES => .Some(Version.V26_2)
+        Biome.DAPPLED_FOREST => .Some(Version.V26_3)
+        Biome.ICE_CAVES => .Some(Version.V26_4)
+        _ => .None
+    }
+}
+
+priv fn biome_exists_1_18(version: Version, id: i32) -> bool {
+    if biome_is_modern_nether(id) || biome_is_end_island(id) { return true }
+    if biome_added_since_1_19(id) is .Some(added) { return version >= added }
+    match id {
+        Biome.OCEAN | Biome.PLAINS | Biome.DESERT | Biome.MOUNTAINS | Biome.FOREST | Biome.TAIGA => true
+        Biome.SWAMP | Biome.RIVER | Biome.NETHER_WASTES | Biome.THE_END | Biome.FROZEN_OCEAN => true
+        Biome.FROZEN_RIVER | Biome.SNOWY_TUNDRA | Biome.MUSHROOM_FIELDS | Biome.BEACH | Biome.JUNGLE => true
+        Biome.JUNGLE_EDGE | Biome.DEEP_OCEAN | Biome.STONE_SHORE | Biome.SNOWY_BEACH => true
+        Biome.BIRCH_FOREST | Biome.DARK_FOREST | Biome.SNOWY_TAIGA | Biome.GIANT_TREE_TAIGA => true
+        Biome.WOODED_MOUNTAINS | Biome.SAVANNA | Biome.SAVANNA_PLATEAU | Biome.BADLANDS => true
+        Biome.WOODED_BADLANDS_PLATEAU | Biome.WARM_OCEAN | Biome.LUKEWARM_OCEAN | Biome.COLD_OCEAN => true
+        Biome.DEEP_LUKEWARM_OCEAN | Biome.DEEP_COLD_OCEAN | Biome.DEEP_FROZEN_OCEAN => true
+        Biome.SUNFLOWER_PLAINS | Biome.GRAVELLY_MOUNTAINS | Biome.FLOWER_FOREST | Biome.ICE_SPIKES => true
+        Biome.TALL_BIRCH_FOREST | Biome.GIANT_SPRUCE_TAIGA | Biome.SHATTERED_SAVANNA => true
+        Biome.ERODED_BADLANDS | Biome.BAMBOO_JUNGLE | Biome.DRIPSTONE_CAVES | Biome.LUSH_CAVES => true
+        Biome.MEADOW | Biome.GROVE | Biome.SNOWY_SLOPES | Biome.STONY_PEAKS | Biome.JAGGED_PEAKS => true
+        Biome.FROZEN_PEAKS => true
+        _ => false
+    }
+}
+
+/// Beta 1.7 counts areas below sea level as oceans.
+priv fn biome_exists_beta_1_7(id: i32) -> bool {
+    match id {
+        Biome.PLAINS | Biome.DESERT | Biome.FOREST | Biome.TAIGA | Biome.SWAMP | Biome.SNOWY_TUNDRA => true
+        Biome.SAVANNA | Biome.SEASONAL_FOREST | Biome.RAINFOREST | Biome.SHRUBLAND => true
+        Biome.OCEAN | Biome.FROZEN_OCEAN => true
+        _ => false
+    }
+}
+
+priv fn biome_exists_layered(version: Version, id: i32) -> bool {
+    if version <= Version.B1_8 {
+        match id {
+            Biome.FROZEN_OCEAN | Biome.FROZEN_RIVER | Biome.SNOWY_TUNDRA | Biome.MUSHROOM_FIELDS => { return false }
+            Biome.MUSHROOM_FIELD_SHORE | Biome.THE_END => { return false }
+            _ => {}
+        }
+    }
+    if version <= Version.V1_0 {
+        match id {
+            Biome.SNOWY_MOUNTAINS | Biome.BEACH | Biome.DESERT_HILLS | Biome.WOODED_HILLS => { return false }
+            Biome.TAIGA_HILLS | Biome.MOUNTAIN_EDGE => { return false }
+            _ => {}
+        }
+    }
+
+    if id >= Biome.OCEAN && id <= Biome.MOUNTAIN_EDGE { return true }
+    if id >= Biome.JUNGLE && id <= Biome.JUNGLE_HILLS { return version >= Version.V1_2 }
+    if id >= Biome.JUNGLE_EDGE && id <= Biome.BADLANDS_PLATEAU { return version >= Version.V1_7 }
+    if biome_is_end_island(id) { return version >= Version.V1_9 }
+    if id >= Biome.WARM_OCEAN && id <= Biome.DEEP_FROZEN_OCEAN { return version >= Version.V1_13 }
+    if biome_is_modern_nether(id) { return version >= Version.V1_16_1 }
+
+    match id {
+        Biome.THE_VOID => version >= Version.V1_9
+        Biome.BAMBOO_JUNGLE | Biome.BAMBOO_JUNGLE_HILLS => version >= Version.V1_14
+        Biome.DRIPSTONE_CAVES | Biome.LUSH_CAVES => version >= Version.V1_17
+        Biome.TALL_BIRCH_HILLS => version >= Version.V1_7
+        // Every other mutated biome is what some base biome mutates to.
+        _ => id >= 128 && Biome.mutated(Version.V1_7, id - 128) == id && version >= Version.V1_7
+    }
+}
+
+/// Whether the biome id exists in the given version.
+pub fn Biome.exists(version: Version, id: i32) -> bool {
+    if version >= Version.V1_18 { return biome_exists_1_18(version, id) }
+    if version <= Version.B1_7 { return biome_exists_beta_1_7(id) }
+    biome_exists_layered(version, id)
+}
+
+/// Whether the biome generates in the Overworld of the given version.
+pub fn Biome.is_overworld(version: Version, id: i32) -> bool {
+    if !Biome.exists(version, id) { return false }
+    if biome_is_end_island(id) || biome_is_modern_nether(id) { return false }
+    match id {
+        Biome.NETHER_WASTES | Biome.THE_END | Biome.DEEP_WARM_OCEAN | Biome.THE_VOID => false
+        Biome.FROZEN_OCEAN => version <= Version.V1_6 || version >= Version.V1_13
+        Biome.MOUNTAIN_EDGE => version <= Version.V1_6
+        Biome.TALL_BIRCH_FOREST => version <= Version.V1_8 || version >= Version.V1_11
+        Biome.DRIPSTONE_CAVES | Biome.LUSH_CAVES => version >= Version.V1_18
+        _ => true
+    }
+}
+
+pub fn Biome.dimension(id: i32) -> Dimension {
+    if biome_is_end_island(id) || id == Biome.THE_END { return .End }
+    if biome_is_modern_nether(id) || id == Biome.NETHER_WASTES { return .Nether }
+    .Overworld
+}
+
+/// The mutated variant of a biome, or `Biome.NONE`.
+pub fn Biome.mutated(version: Version, id: i32) -> i32 {
+    // Minecraft bug MC-98995 affects birch forests in 1.9 and 1.10.
+    let birch_bug = version >= Version.V1_9 && version <= Version.V1_10
+    match id {
+        Biome.BIRCH_FOREST => if birch_bug { Biome.TALL_BIRCH_HILLS } else { Biome.TALL_BIRCH_FOREST }
+        Biome.BIRCH_FOREST_HILLS => if birch_bug { Biome.NONE } else { Biome.TALL_BIRCH_HILLS }
+        Biome.PLAINS | Biome.DESERT | Biome.MOUNTAINS | Biome.FOREST | Biome.TAIGA | Biome.SWAMP => id + 128
+        Biome.SNOWY_TUNDRA | Biome.JUNGLE | Biome.JUNGLE_EDGE | Biome.DARK_FOREST | Biome.SNOWY_TAIGA => id + 128
+        Biome.GIANT_TREE_TAIGA | Biome.GIANT_TREE_TAIGA_HILLS | Biome.WOODED_MOUNTAINS => id + 128
+        Biome.SAVANNA | Biome.SAVANNA_PLATEAU | Biome.BADLANDS => id + 128
+        Biome.WOODED_BADLANDS_PLATEAU | Biome.BADLANDS_PLATEAU => id + 128
+        _ => Biome.NONE
+    }
+}
+
+/// The category of a biome as a base biome id, or `Biome.NONE` if it has none.
+pub fn Biome.category(version: Version, id: i32) -> i32 {
+    match id {
+        Biome.BEACH | Biome.SNOWY_BEACH => Biome.BEACH
+        Biome.DESERT | Biome.DESERT_HILLS | Biome.DESERT_LAKES => Biome.DESERT
+        Biome.MOUNTAINS | Biome.MOUNTAIN_EDGE | Biome.WOODED_MOUNTAINS => Biome.MOUNTAINS
+        Biome.GRAVELLY_MOUNTAINS | Biome.MODIFIED_GRAVELLY_MOUNTAINS => Biome.MOUNTAINS
+        Biome.FOREST | Biome.WOODED_HILLS | Biome.BIRCH_FOREST | Biome.BIRCH_FOREST_HILLS => Biome.FOREST
+        Biome.DARK_FOREST | Biome.FLOWER_FOREST | Biome.TALL_BIRCH_FOREST | Biome.TALL_BIRCH_HILLS => Biome.FOREST
+        Biome.DARK_FOREST_HILLS | Biome.DAPPLED_FOREST => Biome.FOREST
+        Biome.SNOWY_TUNDRA | Biome.SNOWY_MOUNTAINS | Biome.ICE_SPIKES => Biome.SNOWY_TUNDRA
+        Biome.JUNGLE | Biome.JUNGLE_HILLS | Biome.JUNGLE_EDGE | Biome.MODIFIED_JUNGLE => Biome.JUNGLE
+        Biome.MODIFIED_JUNGLE_EDGE | Biome.BAMBOO_JUNGLE | Biome.BAMBOO_JUNGLE_HILLS => Biome.JUNGLE
+        Biome.BADLANDS | Biome.ERODED_BADLANDS => Biome.BADLANDS
+        Biome.MODIFIED_WOODED_BADLANDS_PLATEAU | Biome.MODIFIED_BADLANDS_PLATEAU => Biome.BADLANDS
+        Biome.WOODED_BADLANDS_PLATEAU | Biome.BADLANDS_PLATEAU => {
+            if version <= Version.V1_15 { Biome.BADLANDS } else { Biome.BADLANDS_PLATEAU }
+        }
+        Biome.MUSHROOM_FIELDS | Biome.MUSHROOM_FIELD_SHORE => Biome.MUSHROOM_FIELDS
+        Biome.STONE_SHORE => Biome.STONE_SHORE
+        Biome.PLAINS | Biome.SUNFLOWER_PLAINS => Biome.PLAINS
+        Biome.RIVER | Biome.FROZEN_RIVER => Biome.RIVER
+        Biome.SAVANNA | Biome.SAVANNA_PLATEAU => Biome.SAVANNA
+        Biome.SHATTERED_SAVANNA | Biome.SHATTERED_SAVANNA_PLATEAU => Biome.SAVANNA
+        Biome.SWAMP | Biome.SWAMP_HILLS => Biome.SWAMP
+        Biome.TAIGA | Biome.TAIGA_HILLS | Biome.SNOWY_TAIGA | Biome.SNOWY_TAIGA_HILLS => Biome.TAIGA
+        Biome.GIANT_TREE_TAIGA | Biome.GIANT_TREE_TAIGA_HILLS | Biome.TAIGA_MOUNTAINS => Biome.TAIGA
+        Biome.SNOWY_TAIGA_MOUNTAINS | Biome.GIANT_SPRUCE_TAIGA | Biome.GIANT_SPRUCE_TAIGA_HILLS => Biome.TAIGA
+        Biome.NETHER_WASTES | Biome.SOUL_SAND_VALLEY | Biome.CRIMSON_FOREST => Biome.NETHER_WASTES
+        Biome.WARPED_FOREST | Biome.BASALT_DELTAS => Biome.NETHER_WASTES
+        _ => if Biome.is_oceanic(id) { Biome.OCEAN } else { Biome.NONE }
+    }
+}
+
+@inline
+priv fn biome_is_badlands_plateau(id: i32) -> bool {
+    id == Biome.WOODED_BADLANDS_PLATEAU || id == Biome.BADLANDS_PLATEAU
+}
+
+pub fn Biome.are_similar(version: Version, a: i32, b: i32) -> bool {
+    if a == b { return true }
+    if version <= Version.V1_15 && biome_is_badlands_plateau(a) { return biome_is_badlands_plateau(b) }
+    Biome.category(version, a) == Biome.category(version, b)
+}
+
+pub fn Biome.is_badlands(id: i32) -> bool {
+    match id {
+        Biome.BADLANDS | Biome.ERODED_BADLANDS | Biome.WOODED_BADLANDS_PLATEAU | Biome.BADLANDS_PLATEAU => true
+        Biome.MODIFIED_WOODED_BADLANDS_PLATEAU | Biome.MODIFIED_BADLANDS_PLATEAU => true
+        _ => false
+    }
+}
+
+@inline
+pub fn Biome.is_shallow_ocean(id: i32) -> bool {
+    match id {
+        Biome.OCEAN | Biome.FROZEN_OCEAN | Biome.WARM_OCEAN | Biome.LUKEWARM_OCEAN | Biome.COLD_OCEAN => true
+        _ => false
+    }
+}
+
+@inline
+pub fn Biome.is_deep_ocean(id: i32) -> bool {
+    match id {
+        Biome.DEEP_OCEAN | Biome.DEEP_WARM_OCEAN | Biome.DEEP_LUKEWARM_OCEAN => true
+        Biome.DEEP_COLD_OCEAN | Biome.DEEP_FROZEN_OCEAN => true
+        _ => false
+    }
+}
+
+@inline
+pub fn Biome.is_oceanic(id: i32) -> bool { Biome.is_shallow_ocean(id) || Biome.is_deep_ocean(id) }
+
+pub fn Biome.is_snowy(id: i32) -> bool {
+    match id {
+        Biome.FROZEN_OCEAN | Biome.FROZEN_RIVER | Biome.SNOWY_TUNDRA | Biome.SNOWY_MOUNTAINS => true
+        Biome.SNOWY_BEACH | Biome.SNOWY_TAIGA | Biome.SNOWY_TAIGA_HILLS => true
+        Biome.ICE_SPIKES | Biome.SNOWY_TAIGA_MOUNTAINS => true
+        _ => false
+    }
+}
+
+// ── Terrain shape ──────────────────────────────────────────────────────────────
+
+/// How a biome shapes the terrain up to 1.17.
+@derive(Copy)
+pub struct BiomeTerrain {
+    pub depth: f64
+    pub scale: f64
+    /// The lowest height at which grass is certain to generate, or 0 for biomes without that limit.
+    pub grass: i32
+}
+
+/// The terrain shape of a biome, or `.None` for biomes that only exist since 1.18 or outside of the Overworld.
+pub fn Biome.terrain(id: i32) -> Option<BiomeTerrain> {
+    match id {
+        Biome.OCEAN => .Some(BiomeTerrain { depth: -1.0, scale: 0.1, grass: 62 })
+        Biome.PLAINS => .Some(BiomeTerrain { depth: 0.125, scale: 0.05, grass: 62 })
+        Biome.DESERT => .Some(BiomeTerrain { depth: 0.125, scale: 0.05, grass: 0 })
+        Biome.MOUNTAINS => .Some(BiomeTerrain { depth: 1.0, scale: 0.5, grass: 62 })
+        Biome.FOREST => .Some(BiomeTerrain { depth: 0.1, scale: 0.2, grass: 62 })
+        Biome.TAIGA => .Some(BiomeTerrain { depth: 0.2, scale: 0.2, grass: 62 })
+        Biome.SWAMP => .Some(BiomeTerrain { depth: -0.2, scale: 0.1, grass: 62 })
+        Biome.RIVER => .Some(BiomeTerrain { depth: -0.5, scale: 0.0, grass: 60 })
+        Biome.FROZEN_OCEAN => .Some(BiomeTerrain { depth: -1.0, scale: 0.1, grass: 62 })
+        Biome.FROZEN_RIVER => .Some(BiomeTerrain { depth: -0.5, scale: 0.0, grass: 60 })
+        Biome.SNOWY_TUNDRA => .Some(BiomeTerrain { depth: 0.125, scale: 0.05, grass: 62 })
+        Biome.SNOWY_MOUNTAINS => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 62 })
+        Biome.MUSHROOM_FIELDS => .Some(BiomeTerrain { depth: 0.2, scale: 0.3, grass: 0 })
+        Biome.MUSHROOM_FIELD_SHORE => .Some(BiomeTerrain { depth: 0.0, scale: 0.025, grass: 0 })
+        Biome.BEACH => .Some(BiomeTerrain { depth: 0.0, scale: 0.025, grass: 64 })
+        Biome.DESERT_HILLS => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 0 })
+        Biome.WOODED_HILLS => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 62 })
+        Biome.TAIGA_HILLS => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 62 })
+        Biome.MOUNTAIN_EDGE => .Some(BiomeTerrain { depth: 0.8, scale: 0.3, grass: 62 })
+        Biome.JUNGLE => .Some(BiomeTerrain { depth: 0.1, scale: 0.2, grass: 62 })
+        Biome.JUNGLE_HILLS => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 62 })
+        Biome.JUNGLE_EDGE => .Some(BiomeTerrain { depth: 0.1, scale: 0.2, grass: 62 })
+        Biome.DEEP_OCEAN => .Some(BiomeTerrain { depth: -1.8, scale: 0.1, grass: 62 })
+        Biome.STONE_SHORE => .Some(BiomeTerrain { depth: 0.1, scale: 0.8, grass: 64 })
+        Biome.SNOWY_BEACH => .Some(BiomeTerrain { depth: 0.0, scale: 0.025, grass: 64 })
+        Biome.BIRCH_FOREST => .Some(BiomeTerrain { depth: 0.1, scale: 0.2, grass: 62 })
+        Biome.BIRCH_FOREST_HILLS => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 62 })
+        Biome.DARK_FOREST => .Some(BiomeTerrain { depth: 0.1, scale: 0.2, grass: 62 })
+        Biome.SNOWY_TAIGA => .Some(BiomeTerrain { depth: 0.2, scale: 0.2, grass: 62 })
+        Biome.SNOWY_TAIGA_HILLS => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 62 })
+        Biome.GIANT_TREE_TAIGA => .Some(BiomeTerrain { depth: 0.2, scale: 0.2, grass: 62 })
+        Biome.GIANT_TREE_TAIGA_HILLS => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 62 })
+        Biome.WOODED_MOUNTAINS => .Some(BiomeTerrain { depth: 1.0, scale: 0.5, grass: 62 })
+        Biome.SAVANNA => .Some(BiomeTerrain { depth: 0.125, scale: 0.05, grass: 62 })
+        Biome.SAVANNA_PLATEAU => .Some(BiomeTerrain { depth: 1.5, scale: 0.025, grass: 62 })
+        Biome.BADLANDS => .Some(BiomeTerrain { depth: 0.1, scale: 0.2, grass: 0 })
+        Biome.WOODED_BADLANDS_PLATEAU => .Some(BiomeTerrain { depth: 1.5, scale: 0.025, grass: 0 })
+        Biome.BADLANDS_PLATEAU => .Some(BiomeTerrain { depth: 1.5, scale: 0.025, grass: 0 })
+        Biome.WARM_OCEAN => .Some(BiomeTerrain { depth: -1.0, scale: 0.1, grass: 0 })
+        Biome.LUKEWARM_OCEAN => .Some(BiomeTerrain { depth: -1.0, scale: 0.1, grass: 62 })
+        Biome.COLD_OCEAN => .Some(BiomeTerrain { depth: -1.0, scale: 0.1, grass: 62 })
+        Biome.DEEP_WARM_OCEAN => .Some(BiomeTerrain { depth: -1.8, scale: 0.1, grass: 0 })
+        Biome.DEEP_LUKEWARM_OCEAN => .Some(BiomeTerrain { depth: -1.8, scale: 0.1, grass: 62 })
+        Biome.DEEP_COLD_OCEAN => .Some(BiomeTerrain { depth: -1.8, scale: 0.1, grass: 62 })
+        Biome.DEEP_FROZEN_OCEAN => .Some(BiomeTerrain { depth: -1.8, scale: 0.1, grass: 62 })
+        Biome.SUNFLOWER_PLAINS => .Some(BiomeTerrain { depth: 0.125, scale: 0.05, grass: 62 })
+        Biome.DESERT_LAKES => .Some(BiomeTerrain { depth: 0.225, scale: 0.25, grass: 0 })
+        Biome.GRAVELLY_MOUNTAINS => .Some(BiomeTerrain { depth: 1.0, scale: 0.5, grass: 62 })
+        Biome.FLOWER_FOREST => .Some(BiomeTerrain { depth: 0.1, scale: 0.4, grass: 62 })
+        Biome.TAIGA_MOUNTAINS => .Some(BiomeTerrain { depth: 0.3, scale: 0.4, grass: 62 })
+        Biome.SWAMP_HILLS => .Some(BiomeTerrain { depth: -0.1, scale: 0.3, grass: 62 })
+        Biome.ICE_SPIKES => .Some(BiomeTerrain { depth: 0.425, scale: 0.45, grass: 0 })
+        Biome.MODIFIED_JUNGLE => .Some(BiomeTerrain { depth: 0.2, scale: 0.4, grass: 62 })
+        Biome.MODIFIED_JUNGLE_EDGE => .Some(BiomeTerrain { depth: 0.2, scale: 0.4, grass: 62 })
+        Biome.TALL_BIRCH_FOREST => .Some(BiomeTerrain { depth: 0.2, scale: 0.4, grass: 62 })
+        Biome.TALL_BIRCH_HILLS => .Some(BiomeTerrain { depth: 0.55, scale: 0.5, grass: 62 })
+        Biome.DARK_FOREST_HILLS => .Some(BiomeTerrain { depth: 0.2, scale: 0.4, grass: 62 })
+        Biome.SNOWY_TAIGA_MOUNTAINS => .Some(BiomeTerrain { depth: 0.3, scale: 0.4, grass: 62 })
+        Biome.GIANT_SPRUCE_TAIGA => .Some(BiomeTerrain { depth: 0.2, scale: 0.2, grass: 62 })
+        Biome.GIANT_SPRUCE_TAIGA_HILLS => .Some(BiomeTerrain { depth: 0.2, scale: 0.2, grass: 62 })
+        Biome.MODIFIED_GRAVELLY_MOUNTAINS => .Some(BiomeTerrain { depth: 1.0, scale: 0.5, grass: 62 })
+        Biome.SHATTERED_SAVANNA => .Some(BiomeTerrain { depth: 0.3625, scale: 1.225, grass: 62 })
+        Biome.SHATTERED_SAVANNA_PLATEAU => .Some(BiomeTerrain { depth: 1.05, scale: 1.212, grass: 62 })
+        Biome.ERODED_BADLANDS => .Some(BiomeTerrain { depth: 0.1, scale: 0.2, grass: 0 })
+        Biome.MODIFIED_WOODED_BADLANDS_PLATEAU => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 0 })
+        Biome.MODIFIED_BADLANDS_PLATEAU => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 0 })
+        Biome.BAMBOO_JUNGLE => .Some(BiomeTerrain { depth: 0.1, scale: 0.2, grass: 62 })
+        Biome.BAMBOO_JUNGLE_HILLS => .Some(BiomeTerrain { depth: 0.45, scale: 0.3, grass: 62 })
+        _ => .None
+    }
+}

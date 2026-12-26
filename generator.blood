@@ -1,0 +1,278 @@
+/// Biome generation for any version, dimension and scale.
+namespace cubiomes
+
+/// Changes to the default generation.
+@derive(Copy)
+pub struct GeneratorOptions {
+    pub large_biomes: bool = false
+    /// Whether Beta 1.7 and earlier get their oceans, which need the much slower terrain noise.
+    pub beta_oceans: bool = true
+    /// Adds the ocean variants of 1.13 and later to the scales above 1:4, where the game has none.
+    pub force_ocean_variants: bool = false
+}
+
+pub enum OverworldNoise {
+    /// Beta 1.7 and earlier.
+    Beta(BetaBiomeNoise)
+    /// Beta 1.8 to 1.17.
+    Layered(LayerStack)
+    /// 1.18 and later.
+    Climate(BiomeNoise)
+}
+
+/// Generates biomes. Call `Generator.set_seed` before anything else.
+pub struct Generator {
+    pub version: Version
+    pub options: GeneratorOptions
+    pub dimension: Dimension = Dimension.Overworld
+    pub seed: u64 = 0
+    /// Seeds the Voronoi zoom to blocks, from 1.15 on.
+    pub sha: u64 = 0
+    pub overworld: OverworldNoise
+    /// The terrain that decides where the oceans of Beta 1.7 and earlier are.
+    pub beta_surface: BetaSurfaceNoise = BetaSurfaceNoise {}
+    pub nether: NetherNoise = NetherNoise {}
+    pub end: EndNoise
+}
+
+pub fn Generator.new(version: Version, options: GeneratorOptions) -> Generator {
+    let overworld = if version <= Version.B1_7 {
+        OverworldNoise.Beta(BetaBiomeNoise {})
+    } else if version <= Version.V1_17 {
+        OverworldNoise.Layered(LayerStack.new(version, options.large_biomes, options.force_ocean_variants))
+    } else {
+        OverworldNoise.Climate(BiomeNoise.new(version))
+    }
+    Generator { version, options, overworld, end: EndNoise.new(version) }
+}
+
+/// Prepares the generator for a dimension of a world.
+pub fn Generator.set_seed(mut generator: Generator, dimension: Dimension, seed: u64) {
+    generator.dimension = dimension
+    generator.seed = seed
+    generator.sha = if generator.version >= Version.V1_15 { voronoi_sha(seed) } else { 0 }
+    match dimension {
+        .Overworld => {
+            let large = generator.options.large_biomes
+            generator.overworld = match move generator.overworld {
+                .Beta(noise) => {
+                    let seeded = noise
+                    seeded.set_seed(seed)
+                    if generator.options.beta_oceans { generator.beta_surface.set_seed(seed) }
+                    .Beta(seeded)
+                }
+                .Layered(stack) => {
+                    let seeded = stack
+                    seeded.set_seed(seed)
+                    .Layered(seeded)
+                }
+                .Climate(noise) => {
+                    let seeded = noise
+                    seeded.set_seed(seed, large)
+                    .Climate(seeded)
+                }
+            }
+        }
+        .Nether => { if generator.version >= Version.V1_16_1 { generator.nether.set_seed(seed) } }
+        .End => { if generator.version >= Version.V1_9 { generator.end.set_seed(seed) } }
+    }
+}
+
+/// The number of cells that `Generator.generate` needs for a range.
+pub fn Generator.buffer_len(generator: Generator, range: Range) -> u64 {
+    match generator.dimension {
+        .Nether => BiomeNoise.buffer_len(range)
+        .End => EndNoise.buffer_len(range)
+        .Overworld => match generator.overworld {
+            .Beta(_) => range.len()
+            .Climate(_) => BiomeNoise.buffer_len(range)
+            .Layered(stack) => {
+                let id = stack.entry(range.scale) ?? LayerId.VORONOI_1
+                std.num.max(range.len(), stack.buffer_len(id, range.size_x, range.size_z))
+            }
+        }
+    }
+}
+
+/// A zeroed buffer for `Generator.generate`.
+pub fn Generator.buffer(generator: Generator, range: Range) -> Vec<i32> {
+    Vec.filled(generator.buffer_len(range), 0i32)
+}
+
+/// Generates the biomes of a range into `out`, which needs `Generator.buffer_len` cells. The cells
+/// after the first `range.len()` are working space.
+pub fn Generator.generate(generator: Generator, mut out: [i32], range: Range)
+    requires range.size_x > 0 requires range.size_y > 0 requires range.size_z > 0
+    requires range.scale == 1 || range.scale == 4 || range.scale == 16 || range.scale == 64 || range.scale == 256 {
+    match generator.dimension {
+        .Nether => {
+            if generator.version >= Version.V1_16_1 {
+                generator.nether.generate(mut out, range, generator.sha)
+            } else {
+                for i in 0..range.len() { out[i] = Biome.NETHER_WASTES }
+            }
+        }
+        .End => generator.end.generate(mut out, range, generator.sha)
+        .Overworld => match generator.overworld {
+            .Beta(noise) => {
+                if generator.options.beta_oceans {
+                    noise.generate_with_oceans(generator.beta_surface, mut out, range)
+                } else {
+                    noise.generate(mut out, range)
+                }
+            }
+            .Climate(noise) => noise.generate(mut out, range, generator.sha)
+            .Layered(stack) => {
+                let id = stack.entry(range.scale) ?? LayerId.VORONOI_1
+                stack.generate(id, mut out, range.area())
+                repeat_plane(mut out, range)
+            }
+        }
+    }
+}
+
+/// The biome at one position. `scale` is usually 1 for blocks or 4 for biome cells.
+pub fn Generator.biome_at(generator: Generator, scale: i32, x: i32, y: i32, z: i32) -> i32 {
+    let range = Range { scale, x, z, size_x: 1, size_z: 1, y }
+    let out = generator.buffer(range)
+    generator.generate(mut out, range)
+    out[0]
+}
+
+// ── Surface heights ────────────────────────────────────────────────────────────
+
+/// Estimates the surface heights, in blocks, of an area at scale 1:4.
+///
+/// If `ids` is not empty, the Overworld also writes its biomes there. `surface` comes from
+/// `SurfaceNoise.new` for the same dimension and seed. It is needed for the End, and for the
+/// Overworld from Beta 1.8 to 1.17. Returns false where there is no estimate: in the Nether, in the
+/// End up to 1.8, and without a `surface` that is needed.
+pub fn Generator.approximate_heights(generator: Generator, surface: Option<SurfaceNoise>, mut heights: [f32], mut ids: [i32], area: Area) -> bool {
+    match generator.dimension {
+        .Nether => false
+        .End => {
+            if generator.version <= Version.V1_8 { return false }
+            if surface is .Some(noise) {
+                generator.end.generate_heights(noise, mut heights, area, 4, 0)
+                return true
+            }
+            false
+        }
+        .Overworld => match generator.overworld {
+            .Climate(noise) => {
+                noise.heights(mut heights, mut ids, area)
+                true
+            }
+            .Beta(noise) => {
+                if generator.options.beta_oceans {
+                    beta_heights(noise, generator.beta_surface, mut heights, area)
+                } else {
+                    let surface = BetaSurfaceNoise {}
+                    surface.set_seed(generator.seed)
+                    beta_heights(noise, surface, mut heights, area)
+                }
+                true
+            }
+            .Layered(_) => {
+                if surface is .Some(noise) {
+                    layered_heights(generator, noise, mut heights, mut ids, area)
+                    return true
+                }
+                false
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn beta_heights(noise: BetaBiomeNoise, surface: BetaSurfaceNoise, mut heights: [f32], area: Area) {
+    let at: u64 = 0
+    for j in 0..area.height {
+        for i in 0..area.width {
+            heights[at] = surface.surface_height(noise, (area.x + i) * 4 + 2, (area.z + j) * 4 + 2).to_f32()
+            at += 1
+        }
+    }
+}
+
+/// 10 / sqrt(x^2 + z^2 + 0.2), the weights of the biomes around a column.
+priv const BIOME_KERNEL: [f32; 25] = [
+    3.492151499, 4.385290146, 4.879500389, 4.385290146, 3.492151499,
+    4.385290146, 6.741998196, 9.128708839, 6.741998196, 4.385290146,
+    4.879500389, 9.128708839, 22.36067963, 9.128708839, 4.879500389,
+    4.385290146, 6.741998196, 9.128708839, 6.741998196, 4.385290146,
+    3.492151499, 4.385290146, 4.879500389, 4.385290146, 3.492151499,
+]
+
+@overflow(wrap)
+priv fn layered_heights(generator: Generator, surface: SurfaceNoise, mut heights: [f32], mut ids: [i32], area: Area) {
+    let range = Range { scale: 4, x: area.x - 2, z: area.z - 2, size_x: area.width + 5, size_z: area.height + 5 }
+    let biomes = generator.buffer(range)
+    generator.generate(mut biomes, range)
+    let stride = range.size_x.to_u64()
+    let at: u64 = 0
+    for j in 0..area.height {
+        for i in 0..area.width {
+            let start = j.to_u64() * stride + i.to_u64()
+            let shape = blended_terrain(biomes[start..], stride)
+            heights[at] = layered_height(surface, area.x + i, area.z + j, shape.0, shape.1).to_f32()
+            if ids.len() > 0 { ids[at] = biomes[start + 2 * stride + 2] }
+            at += 1
+        }
+    }
+}
+
+/// The depth and scale of the terrain, averaged over the 5x5 cells that start at `biomes[0]`.
+priv fn blended_terrain(biomes: [i32], stride: u64) -> (f64, f64) {
+    let flat = BiomeTerrain { depth: 0.0, scale: 0.0, grass: 0 }
+    let center = Biome.terrain(biomes[2 * stride + 2]) ?? flat
+    let weight_total = 0.0
+    let scale = 0.0
+    let depth = 0.0
+    for j in 0..5u64 {
+        for i in 0..5u64 {
+            let terrain = Biome.terrain(biomes[j * stride + i]) ?? flat
+            let weight = (BIOME_KERNEL[j * 5 + i].to_f64() / (terrain.depth + 2.0)).to_f32()
+            if terrain.depth > center.depth { weight = weight * 0.5 }
+            scale += terrain.scale * weight.to_f64()
+            depth += terrain.depth * weight.to_f64()
+            weight_total += weight.to_f64()
+        }
+    }
+    scale = scale / weight_total * 0.9 + 0.1
+    depth = (depth / weight_total * 4.0 - 1.0) / 8.0
+    (depth * 17.0 / 64.0, 96.0 / scale)
+}
+
+/// Searches a column for the height at which the density changes sign.
+@overflow(wrap)
+priv fn layered_height(surface: SurfaceNoise, x: i32, z: i32, depth: f64, scale: f64) -> f64 {
+    let offset = surface.octaves_depth.sample_smeared((x * 200).to_f64(), 10.0, (z * 200).to_f64(), 1.0, 0.0, true) * (65535.0 / 8000.0)
+    if offset < 0.0 { offset = -0.3 * offset }
+    offset = std.num.min(offset * 3.0 - 2.0, 1.0) * (17.0 / 64.0)
+    offset *= if offset < 0.0 { 1.0 / 28.0 } else { 1.0 / 40.0 }
+
+    // The surface is between y_min, with a density of density_min, and y_max. Each step narrows it.
+    let density_min = 0.0
+    let density_max = 0.0
+    let y_min = 0i32
+    let y_max = 32i32
+    let y_test = 8i32
+    while y_max - y_min > 1 {
+        let density: [f64; 2] = [0.0, 0.0]
+        for k in 0..2i32 {
+            let y = y_test + k
+            let falloff = scale * (1.0 - (2 * y).to_f64() / 32.0 + offset - 0.46875 + depth)
+            let value = surface.sample(x, y, z) + (if falloff > 0.0 { 4.0 * falloff } else { falloff })
+            density[k.to_u64()] = value
+            if value >= 0.0 && y > y_min { y_min = y; density_min = value }
+            if value < 0.0 && y < y_max { y_max = y; density_max = value }
+        }
+        // Extrapolate to where the density would be zero, rounding away from the tested height.
+        let step = density[0] / (density[0] - density[1])
+        y_test += (if step <= 0.0 { step.floor() } else { step.ceil() }).to_i32()
+        if y_test <= y_min { y_test = y_min + 1 }
+        if y_test >= y_max { y_test = y_max - 1 }
+    }
+    8.0 * (density_min / (density_min - density_max) + y_min.to_f64())
+}

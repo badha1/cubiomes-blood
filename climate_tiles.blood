@@ -1,0 +1,116 @@
+/// Generates the climate of whole areas, with exactly the results of `BiomeNoise.sample_climate`.
+namespace cubiomes
+
+/// The side of a tile in cells.
+priv const TILE_SIDE: i32 = 32
+
+/// The largest position error with which a climate value is still computed from a tile.
+priv const POSITION_ERROR_MAX: f64 = 0.000000000002
+
+/// More than the difference that such a position error and `NOISE_ERROR` make to a climate value.
+/// No climate noise changes by more than a quarter per cell.
+priv const CLIMATE_ERROR: f64 = 0.000000000001
+
+/// The climate of a tile, without the depth, which is the only part that depends on the height.
+priv struct ClimateTile {
+    /// Temperature, humidity, continentalness, erosion and weirdness.
+    values: [[f32; 1024]; 5] = [[0.0; 1024]; 5]
+    offset: [f32; 1024] = [0.0; 1024]
+    positions: TilePositions = TilePositions {}
+    corners: TileCorners = TileCorners {}
+    samples: [f64; 1024] = [0.0; 1024]
+}
+
+/// Where the cells of a tile are: cell (i, j) is sampled at `x + i * step` and `z + j * step`.
+@derive(Copy)
+priv struct TileGrid { x: i32, z: i32, step: i32, width: i32, height: i32 }
+
+@inline
+priv fn TileGrid.position(grid: TileGrid, at: u64) -> (f64, f64) {
+    let i = (at % grid.width.to_u64()).to_i32()
+    let j = (at / grid.width.to_u64()).to_i32()
+    ((grid.x + i * grid.step).to_f64(), (grid.z + j * grid.step).to_f64())
+}
+
+/// Samples the climate of a tile. `skip_shift` leaves out the local distortion.
+priv fn fill_climate_tile(mut tile: ClimateTile, noise: BiomeNoise, grid: TileGrid, skip_shift: bool) {
+    fill_terrain_tile(mut tile, noise, grid, skip_shift)
+    let count = (grid.width * grid.height).to_u64()
+    tile.sample_climate(noise.temperature, 0, noise, grid, count, skip_shift)
+    tile.sample_climate(noise.humidity, 1, noise, grid, count, skip_shift)
+}
+
+/// Like `fill_climate_tile`, but leaves out the temperature and humidity, which the terrain doesn't need.
+priv fn fill_terrain_tile(mut tile: ClimateTile, noise: BiomeNoise, grid: TileGrid, skip_shift: bool) {
+    let count = (grid.width * grid.height).to_u64()
+    assert count >= 1 && count <= TILE_LEN
+    for i in 0..count {
+        let p = grid.position(i)
+        tile.positions.x[i] = p.0
+        tile.positions.z[i] = p.1
+    }
+    measure_positions(mut tile.positions, count)
+    if !skip_shift { tile.distort(noise, grid, count) }
+    tile.sample_climate(noise.continentalness, 2, noise, grid, count, skip_shift)
+    tile.sample_climate(noise.erosion, 3, noise, grid, count, skip_shift)
+    tile.sample_climate(noise.weirdness, 4, noise, grid, count, skip_shift)
+    for i in 0..count {
+        let w = tile.values[4][i]
+        tile.offset[i] = terrain_offset(noise, [tile.values[2][i], tile.values[3][i], peaks_and_valleys(w), w])
+    }
+}
+
+/// Moves the positions by the local distortion.
+priv fn ClimateTile.distort(mut tile: ClimateTile, noise: BiomeNoise, grid: TileGrid, count: u64) requires count <= 1024 {
+    let shift_x: [f64; 1024] = [0.0; 1024]
+    sample_tile(mut tile.corners, mut shift_x, tile.positions, count, noise.shift, .Xz)
+    // The second sample has the z position on its x axis and the x position on its y axis.
+    let turned = TilePositions {}
+    for i in 0..count {
+        turned.x[i] = tile.positions.z[i]
+        turned.z[i] = tile.positions.x[i]
+    }
+    measure_positions(mut turned, count)
+    sample_tile(mut tile.corners, mut tile.samples, turned, count, noise.shift, .Xy)
+
+    for i in 0..count {
+        let x = tile.positions.x[i]
+        let z = tile.positions.z[i]
+        let x_low = x + (shift_x[i] - NOISE_ERROR) * 4.0
+        let x_high = x + (shift_x[i] + NOISE_ERROR) * 4.0
+        let z_low = z + (tile.samples[i] - NOISE_ERROR) * 4.0
+        let z_high = z + (tile.samples[i] + NOISE_ERROR) * 4.0
+        if x_high - x_low < POSITION_ERROR_MAX && z_high - z_low < POSITION_ERROR_MAX {
+            tile.positions.x[i] = x + shift_x[i] * 4.0
+            tile.positions.z[i] = z + tile.samples[i] * 4.0
+        } else {
+            // Far from the origin the error could round to another position.
+            let exact = climate_shifted(noise, x, z)
+            tile.positions.x[i] = exact.0
+            tile.positions.z[i] = exact.1
+        }
+    }
+    measure_positions(mut tile.positions, count)
+}
+
+/// Samples one climate parameter into `values[index]`.
+priv fn ClimateTile.sample_climate(mut tile: ClimateTile, parameter: DoublePerlinNoise, index: u64, noise: BiomeNoise, grid: TileGrid, count: u64, skip_shift: bool) requires count <= 1024 requires index < 5 {
+    sample_tile(mut tile.corners, mut tile.samples, tile.positions, count, parameter, .Xz)
+    for i in 0..count {
+        let sample = tile.samples[i]
+        let value = (sample - CLIMATE_ERROR).to_f32()
+        if value != (sample + CLIMATE_ERROR).to_f32() {
+            let p = grid.position(i)
+            if !skip_shift { p = climate_shifted(noise, p.0, p.1) }
+            value = parameter.sample(p.0, 0.0, p.1).to_f32()
+        }
+        tile.values[index][i] = value
+    }
+}
+
+/// The climate point of one cell.
+@inline @overflow(wrap)
+priv fn climate_tile_point(tile: ClimateTile, at: u64, y: i32) -> [i64; 6] {
+    let depth = (1.0 - (y * 4).to_f64() / 128.0 - 83.0 / 160.0 + tile.offset[at].to_f64()).to_f32()
+    [climate_scaled(tile.values[0][at]), climate_scaled(tile.values[1][at]), climate_scaled(tile.values[2][at]), climate_scaled(tile.values[3][at]), climate_scaled(depth), climate_scaled(tile.values[4][at])]
+}

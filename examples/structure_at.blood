@@ -1,0 +1,25 @@
+/// Finds a seed with a Pillager Outpost in the chunk at the origin.
+namespace examples.structure_at
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let version = cubiomes.Version.V1_18
+        let kind = cubiomes.StructureKind.Outpost
+        let generator = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
+        for low in 0..1000000u64 {
+            // The attempt depends only on the region and the lower 48 bits of the seed.
+            let attempt = cubiomes.structure_attempt(kind, version, low, 0, 0)
+            let .Some(pos) = attempt else { continue }
+            if pos.x >= 16 || pos.z >= 16 { continue }
+
+            // The upper 16 bits decide whether the biome fits.
+            for high in 0..65536u64 {
+                let seed = low | (high << 48)
+                generator.set_seed(cubiomes.Dimension.Overworld, seed)
+                if !generator.is_viable_structure(kind, pos.x, pos.z) { continue }
+                std.sys.Stdio.write_out(std.bytes.of_str("Seed ${seed.to_i64()} has a Pillager Outpost at (${pos.x}, ${pos.z}).\n"))?
+                return
+            }
+        }
+    }
+}

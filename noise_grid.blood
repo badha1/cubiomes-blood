@@ -1,0 +1,173 @@
+/// Fast sampling of Perlin noise in rows of a plane.
+///
+/// Within a row, an octave between two lattice corners is a polynomial of the position between them.
+/// Its coefficients are needed once per run of cells, which leaves a few additions and
+/// multiplications per cell.
+///
+/// The results are approximate, see `GRID_ERROR`. A caller must sample exactly where that matters.
+namespace cubiomes
+
+/// More than the largest error of a row that sums up to eight octaves, if their amplitudes add up to
+/// at most 4.
+priv const GRID_ERROR: f32 = 0.00001
+
+/// The cells between two lattice corners in a row.
+@derive(Copy)
+priv struct GridRun {
+    first: u64
+    end: u64
+    /// The lattice cell on the x axis.
+    cell: u8
+    /// The coefficients on the near and on the far edge of the lattice cell, see `add_grid_run`, and how
+    /// they change with the distance from that edge.
+    near: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    near_slope: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    far: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    far_slope: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+}
+
+/// One octave on a grid.
+priv struct GridOctave {
+    gradients: PlaneGradients
+    scale: f64
+    /// The rows between the same lattice corners share their gradients.
+    floor_z: f64 = std.f64.NAN
+    runs: Vec<GridRun>
+    /// Where each column is between its lattice corners.
+    parts: Vec<f32>
+    fades: Vec<f32>
+}
+
+/// Prepares an octave for columns at the given positions, which don't decrease. `factor` scales them.
+@overflow(wrap)
+priv fn new_grid_octave(noise: PerlinNoise, gradients: PlaneGradients, factor: f64, columns: [f64]) -> GridOctave {
+    let len = columns.len()
+    let octave = GridOctave {
+        gradients, scale: factor * noise.lacunarity
+        runs: Vec.new(), parts: Vec.with_capacity(len), fades: Vec.with_capacity(len)
+    }
+    let floor_before = std.f64.NAN
+    for i in 0..len {
+        let position = columns[i] * octave.scale + noise.a
+        let floor = position.floor()
+        if floor != floor_before {
+            octave.runs.push(GridRun { first: i, end: i, cell: floor.to_i32().to_u8() })
+            floor_before = floor
+        }
+        octave.runs[octave.runs.len() - 1].end = i + 1
+        octave.parts.push((position - floor).to_f32())
+        octave.fades.push(fade(position - floor).to_f32())
+    }
+    octave
+}
+
+/// Adds the octave in the row at `z`, times `amplitude`, to `sums`. Runs without any column that needs the
+/// value are left out: `needed` has the number of such columns before each one, and in total. If it is
+/// empty, there is no run to leave out.
+@overflow(wrap)
+priv fn add_grid_row(mut octave: GridOctave, mut sums: [f32], noise: PerlinNoise, z: f64, amplitude: f64, needed: [u32]) {
+    let position = z * octave.scale + noise.c
+    let floor = position.floor()
+    if floor != octave.floor_z {
+        octave.floor_z = floor
+        let cell_z = floor.to_i32().to_u8()
+        for i in 0..octave.runs.len() {
+            let cell_x = octave.runs[i].cell
+            let near = edge_coefficients(octave.gradients, noise, cell_x, cell_z)
+            let far = edge_coefficients(octave.gradients, noise, cell_x, cell_z + 1)
+            octave.runs[i].near = near.0
+            octave.runs[i].near_slope = near.1
+            octave.runs[i].far = far.0
+            octave.runs[i].far_slope = far.1
+        }
+    }
+    let part = position - floor
+    let near_part = std.simd.f32x4.splat(part.to_f32())
+    let far_part = std.simd.f32x4.splat((part - 1.0).to_f32())
+    let far_weight = std.simd.f32x4.splat(fade(part).to_f32())
+    let scale = std.simd.f32x4.splat(amplitude.to_f32())
+    let skips = needed.len() > 0 && needed[needed.len() - 1] + 1 < needed.len().to_u32()
+    for i in 0..octave.runs.len() {
+        let first = octave.runs[i].first
+        let end = octave.runs[i].end
+        if skips && needed[first] == needed[end] { continue }
+        let near = std.simd.f32x4.fma(octave.runs[i].near_slope, near_part, octave.runs[i].near)
+        let far = std.simd.f32x4.fma(octave.runs[i].far_slope, far_part, octave.runs[i].far)
+        let coefficients = std.simd.f32x4.fma(far - near, far_weight, near) * scale
+        add_grid_run(mut sums, octave.parts, octave.fades, first, end, coefficients)
+    }
+}
+
+/// The coefficients on the edge of a lattice cell that starts at a corner, and how they change with the
+/// distance from the edge.
+@overflow(wrap)
+priv fn edge_coefficients(gradients: PlaneGradients, noise: PerlinNoise, x: u8, z: u8) -> (simd<f32, 4>, simd<f32, 4>) {
+    let left = corner_gradients(noise.d, .Xz, gradients.cell, x, z)
+    let right = corner_gradients(noise.d, .Xz, gradients.cell, x + 1, z)
+    let left_base = gradients.base[left.0] + gradients.base[left.1]
+    let left_x = gradients.slope_x[left.0] + gradients.slope_x[left.1]
+    let left_z = gradients.slope_z[left.0] + gradients.slope_z[left.1]
+    let right_x = gradients.slope_x[right.0] + gradients.slope_x[right.1]
+    // The right corner is one further, so that its distance is one less.
+    let right_base = gradients.base[right.0] + gradients.base[right.1] - right_x
+    let right_z = gradients.slope_z[right.0] + gradients.slope_z[right.1]
+    let edge: [f32; 4] = [left_base.to_f32(), left_x.to_f32(), (right_base - left_base).to_f32(), (right_x - left_x).to_f32()]
+    let slope: [f32; 4] = [left_z.to_f32(), 0.0, (right_z - left_z).to_f32(), 0.0]
+    (std.simd.f32x4.from_array(edge), std.simd.f32x4.from_array(slope))
+}
+
+/// Adds the polynomial `c0 + c1 * part + fade * (c2 + c3 * part)` to a run of cells.
+@inline @overflow(wrap)
+priv fn add_grid_run(mut sums: [f32], parts: [f32], fades: [f32], first: u64, end: u64, coefficients: simd<f32, 4>) {
+    let c0 = coefficients.lane(0)
+    let c1 = coefficients.lane(1)
+    let c2 = coefficients.lane(2)
+    let c3 = coefficients.lane(3)
+    let at = first
+    while at + 4 <= end {
+        let part = std.simd.f32x4.load_slice(parts, at)
+        let left = std.simd.f32x4.fma(std.simd.f32x4.splat(c1), part, std.simd.f32x4.splat(c0))
+        let right = std.simd.f32x4.fma(std.simd.f32x4.splat(c3), part, std.simd.f32x4.splat(c2))
+        let value = std.simd.f32x4.fma(right, std.simd.f32x4.load_slice(fades, at), left)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sums, at) + value, mut sums, at)
+        at += 4
+    }
+    while at < end {
+        sums[at] += c0 + c1 * parts[at] + fades[at] * (c2 + c3 * parts[at])
+        at += 1
+    }
+}
+
+/// A `DoublePerlinNoise` on a grid.
+priv struct NoiseGrid { octaves: Vec<GridOctave> }
+
+/// Prepares a noise for columns at `x + i * step`.
+@overflow(wrap)
+priv fn new_noise_grid(noise: DoublePerlinNoise, x: i32, step: i32, len: u64) -> NoiseGrid {
+    let grid = NoiseGrid { octaves: Vec.new() }
+    let columns: Vec<f64> = Vec.with_capacity(len)
+    for i in 0..len { columns.push((x + i.to_i32() * step).to_f64()) }
+    for i in 0..noise.octaves_a.octaves.len() {
+        let octave = plane_gradients(noise.octaves_a.octaves[i], .Xz)
+        grid.octaves.push(new_grid_octave(noise.octaves_a.octaves[i], octave, 1.0, columns))
+    }
+    for i in 0..noise.octaves_b.octaves.len() {
+        let octave = plane_gradients(noise.octaves_b.octaves[i], .Xz)
+        grid.octaves.push(new_grid_octave(noise.octaves_b.octaves[i], octave, 337.0 / 331.0, columns))
+    }
+    grid
+}
+
+/// Samples the row at `z` into `values`. `noise` must be the one that the grid was made for.
+priv fn sample_grid_row(mut grid: NoiseGrid, mut values: [f32], noise: DoublePerlinNoise, z: i32) {
+    std.slice.fill(mut values, 0.0)
+    let count = noise.octaves_a.octaves.len()
+    for i in 0..count {
+        let amplitude = noise.octaves_a.octaves[i].amplitude * noise.amplitude
+        add_grid_row(mut grid.octaves[i], mut values, noise.octaves_a.octaves[i], z.to_f64(), amplitude, [])
+    }
+    for i in 0..noise.octaves_b.octaves.len() {
+        let amplitude = noise.octaves_b.octaves[i].amplitude * noise.amplitude
+        add_grid_row(mut grid.octaves[count + i], mut values, noise.octaves_b.octaves[i], z.to_f64(), amplitude, [])
+    }
+}

@@ -1,0 +1,140 @@
+/// Structures with few pieces, whose chests are at fixed places.
+namespace cubiomes
+
+fn treasure_piece(loot: ChestSeeds, origin: Pos3) -> Piece {
+    let pos = Pos3 { x: origin.x + 9, y: 90, z: origin.z + 9 }
+    let piece = Piece { name: "BTP", pos }
+    piece.add_chests(loot, [(Pos { x: pos.x, z: pos.z }, "chests/buried_treasure")], ChestDraws {})
+    piece
+}
+
+fn desert_pyramid_piece(loot: ChestSeeds, origin: Pos3) -> Piece {
+    let piece = Piece { name: "TeDP", pos: origin }
+    let table = "chests/desert_pyramid"
+    let chests = [
+        (turned_from(origin, 0, 8, 10), table.clone()), (turned_from(origin, 0, 10, 8), table.clone())
+        (turned_from(origin, 0, 10, 12), table.clone()), (turned_from(origin, 0, 12, 10), table.clone())
+    ]
+    piece.add_chests(loot, chests, ChestDraws { has_ground: loot.version >= Version.V1_18 })
+    piece
+}
+
+/// The chests are placed between the blocks of the walls, which draw random numbers too.
+fn jungle_temple_piece(loot: ChestSeeds, origin: Pos3) -> Piece {
+    let piece = Piece { name: "TeJP", pos: origin }
+    let r = loot.random(Pos { x: origin.x, z: origin.z })
+    r.skip(1511)
+    piece.chests.push(Chest { pos: turned_from(origin, 0, 4, 2), table: "chests/jungle_temple_dispenser", seed: r.next_long() })
+    piece.chests.push(Chest { pos: turned_from(origin, 0, 10, 4), table: "chests/jungle_temple_dispenser", seed: r.next_long() })
+    piece.chests.push(Chest { pos: turned_from(origin, 0, 9, 4), table: "chests/jungle_temple", seed: r.next_long() })
+    r.skip(11)
+    piece.chests.push(Chest { pos: turned_from(origin, 0, 8, 11), table: "chests/jungle_temple", seed: r.next_long() })
+    piece
+}
+
+/// The chest of an igloo's basement by `rotation * 2`, plus one if it is mirrored.
+priv const IGLOO_CHESTS: [Pos; 4] = [Pos { x: 1, z: 4 }, Pos { x: 5, z: 6 }, Pos { x: 4, z: 3 }, Pos { x: 2, z: 7 }]
+
+fn igloo_pieces(loot: ChestSeeds, variant: StructureVariant, origin: Pos3) -> Vec<Piece> requires variant.rotation >= 0 && variant.rotation <= 1 {
+    let pieces: Vec<Piece> = [Piece { name: "igloo/top", pos: Pos3 { x: origin.x, y: 90, z: origin.z } }]
+    if !variant.has_basement { return pieces }
+    for i in 1..=variant.size { pieces.push(Piece { name: "igloo/middle", pos: Pos3 { x: origin.x + 2, y: 90 - i * 3, z: origin.z + 4 } }) }
+    let bottom = Piece { name: "igloo/bottom", pos: Pos3 { x: origin.x, y: 87 - variant.size * 3, z: origin.z - 2 } }
+    let chest = IGLOO_CHESTS[(variant.rotation * 2 + (if variant.is_mirrored { 1 } else { 0 })).to_u64()]
+    bottom.add_chests(loot, [(Pos { x: origin.x + chest.x, z: origin.z + chest.z }, "chests/igloo_chest")], ChestDraws { has_template: true })
+    pieces.push(move bottom)
+    pieces
+}
+
+fn outpost_piece(loot: ChestSeeds, variant: StructureVariant, origin: Pos3) -> Piece {
+    let piece = Piece { name: "pillager_outpost/watchtower", pos: origin, rotation: variant.rotation }
+    piece.add_chests(loot, [(turned_from(origin, variant.rotation, 10, 10), "chests/pillager_outpost")], ChestDraws {})
+    piece
+}
+
+/// The piece next to the start that always has chests.
+fn bastion_piece(loot: ChestSeeds, variant: StructureVariant, origin: Pos3) -> Piece requires variant.start >= 0 && variant.start < 4 {
+    let rotation = variant.rotation
+    let name = match variant.start {
+        0 => "bastion/units/walls/wall_base"
+        1 => "bastion/hoglin_stable/ramparts/ramparts_3"
+        2 => "bastion/treasure/ramparts/mid_wall_main"
+        _ => "bastion/bridge/starting_pieces/entrance"
+    }
+    let piece = Piece { name, pos: origin, rotation }
+    let other = "chests/bastion_other"
+    match variant.start {
+        0 => piece.add_chests(loot, [(turned_from(origin, rotation, -6, 20), other.clone()), (turned_from(origin, rotation, -6, 21), other.clone())], ChestDraws {})
+        1 => piece.add_chests(loot, [(turned_from(origin, rotation, -4, 29), other.clone())], ChestDraws {})
+        2 => piece.add_chests(loot, [(turned_from(origin, rotation, 17, -23), other.clone()), (turned_from(origin, rotation, 19, -25), other.clone())], ChestDraws {})
+        _ => piece.add_chests(loot, [(turned_from(origin, rotation, 9, 4), "chests/bastion_bridge")], ChestDraws {})
+    }
+    piece
+}
+
+/// The chest is roughly in the chunk at the middle of the template. Its position is only that chunk.
+@overflow(wrap)
+fn ruined_portal_piece(loot: ChestSeeds, variant: StructureVariant, x: i32, z: i32) -> Piece {
+    let pos = Pos { x: (x + variant.offset.x + variant.extent.x / 2) & -16, z: (z + variant.offset.z + variant.extent.z / 2) & -16 }
+    let piece = Piece { name: "RUPO", pos: Pos3 { x: pos.x, y: 0, z: pos.z }, rotation: variant.rotation }
+    piece.add_chests(loot, [(pos, "chests/ruined_portal")], ChestDraws {})
+    piece
+}
+
+// ── Shipwrecks ─────────────────────────────────────────────────────────────────
+
+/// A chest of a shipwreck: what is in it, and where it is.
+@derive(Copy)
+priv struct ShipChest { cargo: Cargo = Cargo.Nothing, x: i32 = 0, z: i32 = 0 }
+
+@derive(Copy, Eq)
+priv enum Cargo { Nothing, Supply, Map, Treasure }
+
+@derive(Copy)
+priv struct Ship { size: Pos3, chests: [ShipChest; 3] }
+
+priv const SHIP_NAMES: [str; 10] = [
+    "with_mast", "upsidedown_full", "upsidedown_fronthalf", "upsidedown_backhalf", "sideways_full", "sideways_fronthalf",
+    "sideways_backhalf", "rightsideup_full", "rightsideup_fronthalf", "rightsideup_backhalf",
+]
+
+priv const SHIPS: [Ship; 10] = [
+    Ship { size: Pos3 { x: 9, y: 21, z: 28 }, chests: [ShipChest { cargo: Cargo.Supply, x: 4, z: 9 }, ShipChest { cargo: Cargo.Map, x: 5, z: 18 }, ShipChest { cargo: Cargo.Treasure, x: 6, z: 24 }] },
+    Ship { size: Pos3 { x: 9, y: 9, z: 28 }, chests: [ShipChest { cargo: Cargo.Treasure, x: 2, z: 24 }, ShipChest { cargo: Cargo.Map, x: 3, z: 17 }, ShipChest { cargo: Cargo.Supply, x: 4, z: 8 }] },
+    Ship { size: Pos3 { x: 9, y: 9, z: 22 }, chests: [ShipChest { cargo: Cargo.Map, x: 3, z: 17 }, ShipChest { cargo: Cargo.Supply, x: 4, z: 8 }, ShipChest {}] },
+    Ship { size: Pos3 { x: 9, y: 9, z: 16 }, chests: [ShipChest { cargo: Cargo.Treasure, x: 2, z: 12 }, ShipChest { cargo: Cargo.Map, x: 3, z: 5 }, ShipChest {}] },
+    Ship { size: Pos3 { x: 9, y: 9, z: 28 }, chests: [ShipChest { cargo: Cargo.Treasure, x: 3, z: 24 }, ShipChest { cargo: Cargo.Supply, x: 5, z: 8 }, ShipChest { cargo: Cargo.Map, x: 6, z: 19 }] },
+    Ship { size: Pos3 { x: 9, y: 9, z: 24 }, chests: [ShipChest { cargo: Cargo.Supply, x: 5, z: 8 }, ShipChest {}, ShipChest {}] },
+    Ship { size: Pos3 { x: 9, y: 9, z: 17 }, chests: [ShipChest { cargo: Cargo.Treasure, x: 3, z: 13 }, ShipChest { cargo: Cargo.Map, x: 6, z: 8 }, ShipChest {}] },
+    Ship { size: Pos3 { x: 9, y: 9, z: 28 }, chests: [ShipChest { cargo: Cargo.Supply, x: 4, z: 8 }, ShipChest { cargo: Cargo.Map, x: 5, z: 18 }, ShipChest { cargo: Cargo.Treasure, x: 6, z: 24 }] },
+    Ship { size: Pos3 { x: 9, y: 9, z: 24 }, chests: [ShipChest { cargo: Cargo.Supply, x: 4, z: 8 }, ShipChest {}, ShipChest {}] },
+    Ship { size: Pos3 { x: 9, y: 9, z: 16 }, chests: [ShipChest { cargo: Cargo.Map, x: 5, z: 6 }, ShipChest { cargo: Cargo.Treasure, x: 6, z: 12 }, ShipChest {}] },
+]
+
+/// Beached ships are never upside down. Their numbers count only the others.
+priv const BEACHED_SHIPS: [i32; 11] = [0, 4, 5, 6, 7, 8, 9, 10, 17, 18, 19]
+
+/// The 20 ships are 10 intact ones, followed by the same ones in a degraded state.
+fn shipwreck_piece(loot: ChestSeeds, variant: StructureVariant, origin: Pos3) -> Piece requires variant.start >= 0 && variant.start < 20 {
+    let is_beached = !Biome.is_oceanic(variant.biome)
+    let number = (if is_beached { BEACHED_SHIPS[variant.start.to_u64()] } else { variant.start }).to_u64()
+    let ship = SHIPS[number % 10]
+    let suffix = if number < 10 { "" } else { "_degraded" }
+    let pos = Pos3 { x: origin.x + variant.offset.x, y: origin.y, z: origin.z + variant.offset.z }
+    let piece = Piece {
+        name: "shipwreck/${SHIP_NAMES[number % 10]}$suffix", pos
+        bounds: Bounds.turned(pos, ship.size, variant.rotation), rotation: variant.rotation
+    }
+    let chests: Vec<(Pos, str)> = Vec.new()
+    for chest in ship.chests {
+        let table = match chest.cargo {
+            .Nothing => break
+            .Supply => "chests/shipwreck_supply"
+            .Map => "chests/shipwreck_map"
+            .Treasure => "chests/shipwreck_treasure"
+        }
+        chests.push((turned_from(pos, variant.rotation, chest.x, chest.z), table.clone()))
+    }
+    piece.add_chests(loot, chests, ChestDraws { has_ground: is_beached, has_template: chests.len() > 1 })
+    piece
+}

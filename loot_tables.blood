@@ -1,0 +1,26 @@
+/// The game's own loot tables.
+namespace cubiomes
+
+/// The loot table with the given name, such as `chests/igloo_chest` or the `table` of a `Chest`, as it is
+/// in the given version. `None` if there is no such table, or if the library doesn't know it for the
+/// version. The first versions with loot tables here are 1.13 and those that added the structure.
+pub fn LootTable.builtin(name: str, version: Version) -> Option<LootTable> {
+    let table: Option<Option<LootTable>> = try LootTable.parse(name, version, LOOT_SOURCES)
+    // A test reads all the built-in tables, so that none of them fails here.
+    assert table is .Some(_)
+    table ?? .None
+}
+
+/// How many different loot tables the chests of a structure use.
+pub fn StructureKind.loot_table_count(kind: StructureKind, version: Version) -> u64 {
+    match kind {
+        .Village => if version < Version.V1_14 { 1 } else { 16 }
+        .TrialChambers => 13
+        .Bastion => 4
+        .Shipwreck | .AbandonedCamp | .Stronghold => 3
+        .JungleTemple | .OceanRuin | .AncientCity => 2
+        .DesertPyramid | .Igloo | .Mansion | .Outpost | .RuinedPortal | .RuinedPortalNether | .Treasure
+        | .Mineshaft | .Fortress | .EndCity => 1
+        _ => 0
+    }
+}

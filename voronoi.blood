@@ -1,0 +1,304 @@
+/// The Voronoi zoom from 1:4 cells to blocks.
+///
+/// Each cell has a randomly displaced center, and a block takes the biome of the nearest center.
+/// Since 1.15 this is a 3D access algorithm that is seeded with the first 8 bytes of the SHA-256
+/// hash of the world seed.
+namespace cubiomes
+
+/// The spacing between cell centers, in the fixed-point units of the distances since 1.15.
+priv const CELL_SPACING: i32 = 10 * 1024
+/// The spacing between blocks, in the same units.
+priv const BLOCK_SPACING: i32 = 2560
+
+/// A cell center, relative to the block at the origin of the cell being filled.
+@derive(Copy)
+priv struct VoronoiCenter { x: i32, y: i32, z: i32 }
+
+/// The displacement of a 1:4 cell's center since 1.15.
+@inline @overflow(wrap)
+priv fn voronoi_center(sha: u64, x: i32, y: i32, z: i32) -> VoronoiCenter {
+    let a = x.to_u64()
+    let b = y.to_u64()
+    let c = z.to_u64()
+    let s = step_seed(step_seed(step_seed(sha, a), b), c)
+    s = step_seed(step_seed(step_seed(s, a), b), c)
+    let s_y = step_seed(s, sha)
+    let s_z = step_seed(s_y, sha)
+    VoronoiCenter { x: voronoi_offset(s) * 9, y: voronoi_offset(s_y) * 9, z: voronoi_offset(s_z) * 9 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn voronoi_offset(s: u64) -> i32 { ((s >> 24) & 1023).to_i32() - 512 }
+
+@inline(always) @overflow(wrap)
+priv fn VoronoiCenter.distance(center: VoronoiCenter, x: i32, y: i32, z: i32) -> i64 {
+    let dx = (center.x + x).to_i64()
+    let dy = (center.y + y).to_i64()
+    let dz = (center.z + z).to_i64()
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Maps a block position to the 1:4 cell that gives its biome.
+@overflow(wrap)
+pub fn voronoi_access(sha: u64, block_x: i32, block_y: i32, block_z: i32) -> (i32, i32, i32) {
+    let x = block_x - 2
+    let y = block_y - 2
+    let z = block_z - 2
+    let nearest = (0i32, 0i32, 0i32)
+    let distance_min = std.i64.MAX
+    for i in 0..8i32 {
+        let bx = (i >> 2) & 1
+        let by = (i >> 1) & 1
+        let bz = i & 1
+        let cell_x = (x >> 2) + bx
+        let cell_y = (y >> 2) + by
+        let cell_z = (z >> 2) + bz
+        let center = voronoi_center(sha, cell_x, cell_y, cell_z)
+        let distance = center.distance((x & 3) * BLOCK_SPACING - CELL_SPACING * bx, (y & 3) * BLOCK_SPACING - CELL_SPACING * by, (z & 3) * BLOCK_SPACING - CELL_SPACING * bz)
+        if distance < distance_min {
+            distance_min = distance
+            nearest = (cell_x, cell_y, cell_z)
+        }
+    }
+    nearest
+}
+
+/// Fills a range of blocks from its `voronoi_source` cells, which start at `out[range.len()]`.
+priv fn voronoi_volume(sha: u64, mut out: [i32], range: Range, source: Range) {
+    voronoi_zoom(sha, mut out, range.len(), range, source, source.plane_len(), false)
+}
+
+/// Applies the 1.15 Voronoi zoom to a plane at block height `y`.
+///
+/// The cells of `parent` are read from `out[source..]` and must cover `area`. The coordinates of
+/// `area` and `y` already include the -2 block offset.
+@overflow(wrap)
+pub fn voronoi_plane(sha: u64, mut out: [i32], source: u64, area: Area, y: i32, parent: Area) {
+    let range = Range { scale: 1, x: area.x + 2, z: area.z + 2, size_x: area.width, size_z: area.height, y: y + 2, size_y: 1 }
+    // The biomes don't change with the height, so both layers of cells read the same plane.
+    let cells = Range { scale: 4, x: parent.x, z: parent.z, size_x: parent.width, size_z: parent.height, y: y >> 2, size_y: 2 }
+    voronoi_zoom(sha, mut out, source, range, cells, 0, true)
+}
+
+/// Fills a range of blocks from cells at `out[start..]`, whose layers are `layer_stride` apart.
+///
+/// The blocks between eight cell centers are filled together. Most of them lie between cells of the
+/// same biome and need no distances.
+@overflow(wrap)
+priv fn voronoi_zoom(sha: u64, mut out: [i32], start: u64, range: Range, source: Range, layer_stride: u64, x_last: bool) {
+    let row_stride = source.size_x.to_u64()
+    for iy in 0..source.size_y - 1 {
+        for iz in 0..source.size_z - 1 {
+            let row = start + iy.to_u64() * layer_stride + iz.to_u64() * row_stride
+            let centers = [VoronoiCenter { x: 0, y: 0, z: 0 }; 8]
+            // The number of the cell whose centers are known, to reuse them for the next one.
+            let known: i32 = -2
+            for ix in 0..source.size_x - 1 {
+                let at = row + ix.to_u64()
+                let cell = (source.x + ix, source.y + iy, source.z + iz)
+                let block = (cell.0 * 4 + 2 - range.x, cell.1 * 4 + 2 - range.y, cell.2 * 4 + 2 - range.z)
+                let values: [i32; 8] = [0; 8]
+                let is_uniform = true
+                for k in 0..8u64 {
+                    values[k] = out[at + (k >> 2) + ((k >> 1) & 1) * layer_stride + (k & 1) * row_stride]
+                    is_uniform = is_uniform && values[k] == values[0]
+                }
+                if is_uniform {
+                    voronoi_fill_cell(mut out, range, block, values[0])
+                } else {
+                    if known == ix - 1 {
+                        for k in 0..4u64 { centers[k] = VoronoiCenter { x: centers[k + 4].x + CELL_SPACING, y: centers[k + 4].y, z: centers[k + 4].z } }
+                    } else {
+                        voronoi_centers(sha, cell.0, cell.1, cell.2, 0, mut centers[0..4])
+                    }
+                    voronoi_centers(sha, cell.0 + 1, cell.1, cell.2, CELL_SPACING, mut centers[4..8])
+                    known = ix
+                    voronoi_split_cell(mut out, range, block, centers, values, x_last)
+                }
+            }
+        }
+    }
+}
+
+/// The centers of the four cells with the given x: (y, z), (y, z + 1), (y + 1, z), (y + 1, z + 1).
+@inline @overflow(wrap)
+priv fn voronoi_centers(sha: u64, x: i32, y: i32, z: i32, shift_x: i32, mut centers: [VoronoiCenter]) {
+    for k in 0..4i32 {
+        let center = voronoi_center(sha, x, y + (k >> 1), z + (k & 1))
+        centers[k.to_u64()] = VoronoiCenter { x: center.x - shift_x, y: center.y - (k >> 1) * CELL_SPACING, z: center.z - (k & 1) * CELL_SPACING }
+    }
+}
+
+/// Writes one value to the 4x4x4 blocks from `block` that lie inside the range.
+@inline @overflow(wrap)
+priv fn voronoi_fill_cell(mut out: [i32], range: Range, block: (i32, i32, i32), value: i32) {
+    let blocks = std.simd.i32x4.splat(value)
+    for y in std.num.max(block.1, 0)..std.num.min(block.1 + 4, range.size_y) {
+        for z in std.num.max(block.2, 0)..std.num.min(block.2 + 4, range.size_z) {
+            voronoi_write(mut out, range, block.0, y, z, blocks)
+        }
+    }
+}
+
+/// Gives each of the 4x4x4 blocks from `block` the value of the nearest center.
+///
+/// The first center wins a tie. The centers are ordered by x, y and then z, or by z, x and then y
+/// if `x_last` is set. The squared distances stay below 2^30.
+@overflow(wrap)
+priv fn voronoi_split_cell(mut out: [i32], range: Range, block: (i32, i32, i32), centers: [VoronoiCenter; 8], values: [i32; 8], x_last: bool) {
+    let offsets = std.simd.i32x4.from_array([0, BLOCK_SPACING, 2 * BLOCK_SPACING, 3 * BLOCK_SPACING])
+    let zero = std.simd.i32x4.splat(0)
+    let squares = [zero; 8]
+    let candidates = [zero; 8]
+    let order: [u64; 8] = if x_last { [0, 2, 4, 6, 1, 3, 5, 7] } else { [0, 1, 2, 3, 4, 5, 6, 7] }
+    for k in 0..8u64 {
+        let dx = std.simd.i32x4.splat(centers[order[k]].x) + offsets
+        squares[k] = dx * dx
+        candidates[k] = std.simd.i32x4.splat(values[order[k]])
+    }
+    for y in std.num.max(block.1, 0)..std.num.min(block.1 + 4, range.size_y) {
+        for z in std.num.max(block.2, 0)..std.num.min(block.2 + 4, range.size_z) {
+            let nearest = std.simd.i32x4.splat(std.i32.MAX)
+            let blocks = zero
+            for k in 0..8u64 {
+                let dy = centers[order[k]].y + (y - block.1) * BLOCK_SPACING
+                let dz = centers[order[k]].z + (z - block.2) * BLOCK_SPACING
+                let distances = squares[k] + std.simd.i32x4.splat(dy * dy + dz * dz)
+                let is_nearer = distances < nearest
+                nearest = std.simd.i32x4.select(is_nearer, distances, nearest)
+                blocks = std.simd.i32x4.select(is_nearer, candidates[k], blocks)
+            }
+            voronoi_write(mut out, range, block.0, y, z, blocks)
+        }
+    }
+}
+
+/// Writes the four blocks from `x` that lie inside the range.
+@inline(always) @overflow(wrap)
+priv fn voronoi_write(mut out: [i32], range: Range, x: i32, y: i32, z: i32, blocks: simd<i32, 4>) {
+    let row = (y.to_u64() * range.size_z.to_u64() + z.to_u64()) * range.size_x.to_u64()
+    if x >= 0 && x + 4 <= range.size_x {
+        std.simd.i32x4.store_slice(blocks, mut out, row + x.to_u64())
+        return
+    }
+    for i in std.num.max(x, 0)..std.num.min(x + 4, range.size_x) { out[row + i.to_u64()] = std.simd.i32x4.lane(blocks, (i - x).to_u64()) }
+}
+
+/// The spacings up to 1.14, whose units are four times smaller.
+priv const CELL_SPACING_114: i32 = 40 * 1024
+priv const BLOCK_SPACING_114: i32 = 10 * 1024
+
+/// A cell center of the 2D Voronoi zoom up to 1.14.
+@inline @overflow(wrap)
+priv fn voronoi_center_114(start_seed: u64, start_salt: u64, cell_x: i32, cell_z: i32, shift_x: i32, shift_z: i32) -> VoronoiCenter {
+    let cell = chunk_seed(start_seed, cell_x * 4, cell_z * 4)
+    let x = (first_int(cell, 1024) - 512) * 36
+    let z = (first_int(step_seed(cell, start_salt), 1024) - 512) * 36
+    VoronoiCenter { x: -(x + shift_x), y: 0, z: -(z + shift_z) }
+}
+
+/// Applies the 2D Voronoi zoom of 1.14 and earlier. The areas are those of `voronoi_plane`.
+@overflow(wrap)
+priv fn voronoi_plane_114(start_seed: u64, start_salt: u64, mut out: [i32], source: u64, area: Area, parent: Area) {
+    let stride = parent.width.to_u64()
+    for pj in 0..parent.height - 1 {
+        let cell_z = parent.z + pj
+        let z = cell_z * 4 - area.z
+        for pi in 0..parent.width - 1 {
+            let at = source + pj.to_u64() * stride + pi.to_u64()
+            let cell_x = parent.x + pi
+            let x = cell_x * 4 - area.x
+            let values = [out[at], out[at + 1], out[at + stride], out[at + stride + 1]]
+            if values[0] == values[1] && values[0] == values[2] && values[0] == values[3] {
+                voronoi_fill(mut out, area, x, z, values[0])
+            } else {
+                let centers = [
+                    voronoi_center_114(start_seed, start_salt, cell_x, cell_z, 0, 0),
+                    voronoi_center_114(start_seed, start_salt, cell_x + 1, cell_z, CELL_SPACING_114, 0),
+                    voronoi_center_114(start_seed, start_salt, cell_x, cell_z + 1, 0, CELL_SPACING_114),
+                    voronoi_center_114(start_seed, start_salt, cell_x + 1, cell_z + 1, CELL_SPACING_114, CELL_SPACING_114),
+                ]
+                for j in std.num.max(z, 0)..std.num.min(z + 4, area.height) {
+                    for i in std.num.max(x, 0)..std.num.min(x + 4, area.width) {
+                        let k = voronoi_nearest_114(centers, (i - x) * BLOCK_SPACING_114, (j - z) * BLOCK_SPACING_114)
+                        out[j.to_u64() * area.width.to_u64() + i.to_u64()] = values[k]
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The index of the center nearest to a block. Any tie for the nearest goes to the last center.
+@inline @overflow(wrap)
+priv fn voronoi_nearest_114(centers: [VoronoiCenter; 4], x: i32, z: i32) -> u64 {
+    let da = centers[0].distance(x, 0, z)
+    let db = centers[1].distance(x, 0, z)
+    let dc = centers[2].distance(x, 0, z)
+    let dd = centers[3].distance(x, 0, z)
+    if da < db && da < dc && da < dd { return 0 }
+    if db < da && db < dc && db < dd { return 1 }
+    if dc < da && dc < db && dc < dd { return 2 }
+    3
+}
+
+/// Writes one value to the 4x4 blocks from (x, z) that lie inside the area.
+@inline @overflow(wrap)
+priv fn voronoi_fill(mut out: [i32], area: Area, x: i32, z: i32, value: i32) {
+    for j in std.num.max(z, 0)..std.num.min(z + 4, area.height) {
+        for i in std.num.max(x, 0)..std.num.min(x + 4, area.width) { out[j.to_u64() * area.width.to_u64() + i.to_u64()] = value }
+    }
+}
+
+priv const SHA_ROUND: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+priv const SHA_INITIAL: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]
+
+@inline(always) @overflow(wrap)
+priv fn rotate_right(x: u32, n: u32) -> u32 { (x >> n) | (x << (32 - n)) }
+
+@inline(always)
+priv fn swap_bytes(x: u32) -> u32 {
+    (x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24)
+}
+
+/// The first 8 bytes of the SHA-256 hash of the world seed, which seed the Voronoi zoom. The
+/// message is a single block of 8 bytes, so this only runs the compression function once.
+@overflow(wrap)
+pub fn voronoi_sha(world_seed: u64) -> u64 {
+    let m: [u32; 64] = [0; 64]
+    m[0] = swap_bytes(world_seed.to_u32())
+    m[1] = swap_bytes((world_seed >> 32).to_u32())
+    m[2] = 0x80000000
+    m[15] = 64
+    for i in 16..64u64 {
+        let x = m[i - 15]
+        let y = m[i - 2]
+        let sigma_0 = rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3)
+        let sigma_1 = rotate_right(y, 17) ^ rotate_right(y, 19) ^ (y >> 10)
+        m[i] = m[i - 7] + m[i - 16] + sigma_0 + sigma_1
+    }
+
+    let s = SHA_INITIAL
+    for i in 0..64u64 {
+        let sum_1 = rotate_right(s[4], 6) ^ rotate_right(s[4], 11) ^ rotate_right(s[4], 25)
+        let choice = (s[4] & s[5]) ^ (~s[4] & s[6])
+        let sum_0 = rotate_right(s[0], 2) ^ rotate_right(s[0], 13) ^ rotate_right(s[0], 22)
+        let majority = (s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2])
+        let x = s[7] + SHA_ROUND[i] + m[i] + sum_1 + choice
+        s = [x + sum_0 + majority, s[0], s[1], s[2], s[3] + x, s[4], s[5], s[6]]
+    }
+    let first = swap_bytes(s[0] + SHA_INITIAL[0]).to_u64()
+    let second = swap_bytes(s[1] + SHA_INITIAL[1]).to_u64()
+    first | (second << 32)
+}

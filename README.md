@@ -1,21 +1,15 @@
 # cubiomes
 
-Cubiomes is a standalone library, written in C, that mimics the biome and feature generation of *Minecraft: Java Edition*. It is intended as a powerful tool to devise very fast, custom seedfinding applications and large-scale map viewers with minimal memory usage.
+Cubiomes is a standalone library, written in [Blood](https://github.com/anomalyco/blood), that mimics the biome and feature generation of *Minecraft: Java Edition*. It is intended as a powerful tool to devise very fast, custom seedfinding applications and large-scale map viewers with minimal memory usage.
 
 ## Relationship to upstream
 
-This project is an active fork of [Cubiomes by Cubitect](https://github.com/Cubitect/cubiomes). I have opened several pull requests with additions and fixes to upstream, but it seems it has unfortunately been abandoned. This fork now independently continues development.
+This is a port to Blood of [xpple's fork](https://github.com/xpple/cubiomes) of [Cubiomes by Cubitect](https://github.com/Cubitect/cubiomes). Both of those are C libraries. The port has its own API and no C interface, so C programs and the [Java bindings](https://github.com/xpple/cubiomes/tree/java-bindings) need the C version.
 
-If you are looking for an up-to-date version of [Cubiomes Viewer](https://github.com/Cubitect/cubiomes-viewer) that uses this library, these two exist:
+If you are looking for an up-to-date version of [Cubiomes Viewer](https://github.com/Cubitect/cubiomes-viewer), these two exist. They use the C library:
 
 - https://github.com/MinecraftAtHome/cubiomes-viewer
 - https://github.com/SunnySlopes/cubiomes-viewer
-
-I dropped support for Make in favour of CMake. Additionally, if you are on Windows, please use MinGW, UCRT64, Clang, or GCC to compile the project. MSVC is **not** supported. If you have questions about this, feel free to send me a message request on Discord (handle: `xpple`).
-
-## Java bindings
-
-I have set up the automatic creation of Java bindings based on commits to the master branch. The Java bindings are [published to Maven Central](https://central.sonatype.com/artifact/dev.xpple/cubiomes) and support all major operating systems and CPU architectures. See the [java-bindings](https://github.com/xpple/cubiomes/tree/java-bindings) branch for more information.
 
 ## Features
 
@@ -43,190 +37,110 @@ There are many more features than the above, if you need something, chances are 
 
 ## Audience
 
-You should be familiar with the C programming language. A basic understanding of the Minecraft biome generation process would also be helpful.
+You should be familiar with the Blood programming language. A basic understanding of the Minecraft biome generation process would also be helpful. The best documentation is the code itself. `blood map` lists what the library offers and `blood show cubiomes.Generator` prints one part of it.
 
-I have made an effort to document the code with Doxygen comments, but the best documentation remains the code itself.
+## API stability
 
-## API and ABI stability
-
-I unfortunately do not offer any API and ABI stability guarantees. I try to avoid breaking things unnecessarily, but in general the changing nature of Minecraft versions requires me to make breaking changes. This means that you should keep a few things in mind:
-
-- Never rely on the stability of the values of enum constants. Serialise and deserialise using string representations. Usually bit flags are an exception.
-- Pin cubiomes to a fixed commit. When updating, check for changes and recompile everything.
-- Compile your application with `-fwrapv` and at least `-Wall -Wextra`.
+There are no API stability guarantees, because new Minecraft versions regularly require breaking changes. Pin cubiomes to a fixed version, and store versions, biomes and structures by name instead of by number.
 
 ## Getting Started
 
-This section is meant to give you a quick starting point with small example programs if you want to use this library to find your own biome-dependent features. You can also have a look at the [`tests`](https://github.com/xpple/cubiomes/tree/master/tests) directory for some more examples.
+You need [Blood](https://github.com/anomalyco/blood) on macOS 15 or later (Apple silicon) or on Linux. `workspace.blood` pins the compiler version, and Blood downloads that version if you don't have it.
 
-All terminal commands seen below are for Unix/Linux systems; Windows is similar, barring some minor adjustments.
+The programs below are in [`examples`](examples). Run one from the root of this repository:
+
+```shell
+$ blood run examples.biome_at.main
+Seed 262 has Mushroom Fields at block position (0, 0).
+```
+
+To use the library in a package of your own, add it with `blood pkg add github:karlaugustnybo/cubiomes-blood@v0.1.0`.
 
 ### Biome Generator
 
-Let's create a simple program called `find_biome_at.c` which tests seeds for a Mushroom Fields biome at a predefined location.
+This program tests seeds for a Mushroom Fields biome at a predefined location.
 
-```C
-// check the biome at a block position
-#include "generator.h"
-#include <stdio.h>
+```blood
+/// Finds a seed with Mushroom Fields at the origin.
+namespace examples.biome_at
 
-int main()
-{
-    // Set up a biome generator that reflects the biome generation of
-    // Minecraft 1.18.
-    Generator g;
-    setupGenerator(&g, MC_1_18, 0);
-
-    // Seeds are internally represented as unsigned 64-bit integers.
-    uint64_t seed;
-    for (seed = 0; ; seed++)
-    {
-        // Apply the seed to the generator for the Overworld dimension.
-        applySeed(&g, DIM_OVERWORLD, seed);
-
-        // To get the biome at a single block position, we can use getBiomeAt().
-        int scale = 1; // scale=1: block coordinates, scale=4: biome coordinates
-        int x = 0, y = 63, z = 0;
-        int biomeID = getBiomeAt(&g, scale, x, y, z);
-        if (biomeID == mushroom_fields)
-        {
-            printf("Seed %" PRId64 " has a Mushroom Fields biome at "
-                "block position (%d, %d).\n", (int64_t) seed, x, z);
-            break;
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        // Set up a generator for the biomes of Minecraft 1.18.
+        let generator = cubiomes.Generator.new(cubiomes.Version.V1_18, cubiomes.GeneratorOptions {})
+        for seed in 0..1000000u64 {
+            generator.set_seed(cubiomes.Dimension.Overworld, seed)
+            // Scale 1 stands for block coordinates and scale 4 for biome coordinates.
+            if generator.biome_at(1, 0, 63, 0) == cubiomes.Biome.MUSHROOM_FIELDS {
+                std.sys.Stdio.write_out(std.bytes.of_str("Seed ${seed.to_i64()} has Mushroom Fields at block position (0, 0).\n"))?
+                return
+            }
         }
     }
-
-    return 0;
 }
-```
-
-You can compile this code by creating a shared library (`libcubiomes.so`, `libcubiomes.dylib` or `cubiomes.dll` depending on your OS) or an archive (`(lib)cubiomes_static.a`) using the CMake build script:
-
-```shell
-$ cd cubiomes
-$ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-$ cmake --build build
-```
-
-Then you can compile your program, while linking the archive or shared library, using either of the following commands.
-
-```shell
-$ gcc find_biome_at.c -Lbuild -Wl,-rpath,build -lcubiomes -O3 -Wall -Wextra -fwrapv -lm # dynamic
-$ gcc find_biome_at.c -Lbuild -lcubiomes_static -O3 -Wall -Wextra -fwrapv -lm # static
-```
-
-Both commands assume that your source code is saved as `find_biome_at.c` in the Cubiomes working directory.
-
-The option `-fwrapv` enforces two's complement for signed integer overflow, which is otherwise undefined behavior. It is not really necessary for this example, but it is a common pitfall when dealing with code that emulates the behavior of Java.
-
-If the archive fails to generate, or the compilation claims the library's functions are undefined or missing, run `cmake --build build --target clean` to delete the failed archive, then retry the process.
-
-Running the program should output:
-```shell
-$ ./a.out
-Seed 262 has a Mushroom Fields biome at block position (0, 0).
 ```
 
 ### Biome Generation in a Range
 
-We can also generate biomes for an area or volume using `genBiomes()`. This will utilize whatever optimizations are available for the generator, which can be much faster than generating each position individually. (The layered generators for versions up to 1.17 will benefit significantly more from this than the noise-based ones.)
+We can also generate biomes for an area or volume using `Generator.generate`. This uses whatever optimizations are available for the generator, which can be much faster than generating each position individually.
 
-Before we can generate the biomes for an area or volume, we need to define the bounds with a `Range` structure and allocate the necessary buffer using `allocCache()`. The `Range` is described by a scale, position, and size, where each cell inside the `Range` represents an amount of `scale` blocks in the horizontal axes. The vertical direction is treated separately and always follows the biome coordinate scaling of 1:4, except for when `scale == 1`, in which case the vertical scaling is also 1:1.
+The bounds are a `Range`, and `Generator.buffer` allocates the memory for it. The `Range` has a scale, position, and size, where each cell represents `scale` blocks along the horizontal axes. The vertical direction is separate and always has a scale of 1:4, except when `scale` is 1, in which case the vertical scale is also 1:1.
 
-The only supported values for `scale` are 1, 4, 16, 64, and (for the Overworld) 256. For versions up to 1.17, the scale is matched to an appropriate biome layer and will influence the biomes that can generate.
+`Generator.generate_parallel` does the same on all cores, and `Generator.approximate_heights_parallel` estimates surface heights that way. They need `std.tasks.PoolTasks`, as the Quad-Witch-Huts example below shows. They pay off for areas that take longer than about a tenth of a millisecond.
 
-```C
-// generate an image of the world
-#include "generator.h"
-#include "util.h"
+The only supported values for `scale` are 1, 4, 16, 64, and (for the Overworld) 256. For versions up to 1.17, the scale is matched to an appropriate biome layer and influences the biomes that can generate.
 
-int main()
-{
-    Generator g;
-    setupGenerator(&g, MC_1_18, LARGE_BIOMES);
+```blood
+/// Draws a biome map around the origin into `map.ppm`.
+namespace examples.biome_map
 
-    uint64_t seed = 123LL;
-    applySeed(&g, DIM_OVERWORLD, seed);
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let generator = cubiomes.Generator.new(cubiomes.Version.V1_18, cubiomes.GeneratorOptions { large_biomes: true })
+        generator.set_seed(cubiomes.Dimension.Overworld, 123)
 
-    Range r;
-    // 1:16, a.k.a. horizontal chunk scaling
-    r.scale = 16;
-    // Define the position and size for a horizontal area:
-    r.x = -60, r.z = -60;   // position (x,z)
-    r.sx = 120, r.sz = 120; // size (width,height)
-    // Set the vertical range as a plane near sea level at scale 1:4.
-    r.y = 15, r.sy = 1;
+        // An area of 120x120 chunks. The height is in steps of four blocks unless the scale is 1, so this
+        // is a plane near sea level.
+        let range = cubiomes.Range { scale: 16, x: -60, z: -60, size_x: 120, size_z: 120, y: 15, size_y: 1 }
+        // The cell (x, y, z) of the range is at `biomes[(y * size_z + z) * size_x + x]`.
+        let biomes = generator.buffer(range)
+        generator.generate(mut biomes, range)
 
-    // Allocate the necessary cache for this range.
-    int *biomeIds = allocCache(&g, r);
-
-    // Generate the area inside biomeIds, indexed as:
-    // biomeIds[i_y*r.sx*r.sz + i_z*r.sx + i_x]
-    // where (i_x, i_y, i_z) is a position relative to the range cuboid.
-    genBiomes(&g, biomeIds, r);
-
-    // Map the biomes to an image buffer, with 4 pixels per biome cell.
-    int pix4cell = 4;
-    int imgWidth = pix4cell*r.sx, imgHeight = pix4cell*r.sz;
-    unsigned char biomeColors[256][3];
-    initBiomeColors(biomeColors);
-    unsigned char *rgb = (unsigned char *) malloc(3*imgWidth*imgHeight);
-    biomesToImage(rgb, biomeColors, biomeIds, r.sx, r.sz, pix4cell, 2);
-
-    // Save the RGB buffer to a PPM image file.
-    savePPM("map.ppm", rgb, imgWidth, imgHeight);
-
-    // Clean up.
-    free(biomeIds);
-    free(rgb);
-
-    return 0;
+        let cells = biomes[0..range.plane_len()]
+        let image = cubiomes.BiomeColors.default().image(cells, 120, 120, 4, false)
+        std.sys.Fs.write("map.ppm", image.to_ppm())?
+    }
 }
 ```
 
 ### Structure Generation
 
-The generation of structures can usually be regarded as a two-stage process: generation attempts and biome checks. For most structures, Minecraft divides the world into a grid of regions (usually 32x32 chunks) and performs one generation attempt in each. We can use `getStructurePos()` to get the position of such a generation attempt, and then test whether a structure will actually generate there with `isViableStructurePos()`; however, this is more expensive to compute (requiring many microseconds instead of nanoseconds).
+The generation of structures can usually be regarded as a two-stage process: generation attempts and biome checks. For most structures, Minecraft divides the world into a grid of regions (usually 32x32 chunks) and performs one generation attempt in each. `structure_attempt` gives the position of such an attempt, and `Generator.is_viable_structure` tests whether a structure will actually generate there. The latter is more expensive (microseconds instead of nanoseconds).
 
-Note: some structures (in particular desert pyramids, jungle temples, and woodland mansions) in 1.18 no longer depend solely on the biomes and can also fail to generate based on the surface height near the generation attempt. Currently, cubiomes does not do these block-level world generation checks, and may therefore yield false positive positions. See also [#19](https://github.com/xpple/cubiomes/issues/19).
+Note: some structures (in particular desert pyramids, jungle temples, and woodland mansions) in 1.18 no longer depend solely on the biomes and can also fail to generate based on the surface height near the generation attempt. Cubiomes does not do these block-level checks, and may therefore yield false positive positions. See also [#19](https://github.com/xpple/cubiomes/issues/19) of the C version.
 
-```C
-// find a seed with a certain structure at the origin chunk
-#include "finders.h"
-#include <stdio.h>
+```blood
+/// Finds a seed with a Pillager Outpost in the chunk at the origin.
+namespace examples.structure_at
 
-int main()
-{
-    int structType = Outpost;
-    int mc = MC_1_18;
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let version = cubiomes.Version.V1_18
+        let kind = cubiomes.StructureKind.Outpost
+        let generator = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
+        for low in 0..1000000u64 {
+            // The attempt depends only on the region and the lower 48 bits of the seed.
+            let attempt = cubiomes.structure_attempt(kind, version, low, 0, 0)
+            let .Some(pos) = attempt else { continue }
+            if pos.x >= 16 || pos.z >= 16 { continue }
 
-    Generator g;
-    setupGenerator(&g, mc, 0);
-
-    uint64_t lower48;
-    for (lower48 = 0; ; lower48++)
-    {
-        // The structure position depends only on the region coordinates and
-        // the lower 48-bits of the world seed.
-        Pos p;
-        if (!getStructurePos(structType, mc, lower48, 0, 0, &p))
-            continue;
-
-        // Look for a seed with the structure at the origin chunk.
-        if (p.x >= 16 || p.z >= 16)
-            continue;
-
-        // Look for a full 64-bit seed with viable biomes.
-        uint64_t upper16;
-        for (upper16 = 0; upper16 < 0x10000; upper16++)
-        {
-            uint64_t seed = lower48 | (upper16 << 48);
-            applySeed(&g, DIM_OVERWORLD, seed);
-            if (isViableStructurePos(structType, &g, p.x, p.z, 0))
-            {
-                printf("Seed %" PRId64 " has a Pillager Outpost at (%d, %d).\n",
-                    (int64_t) seed, p.x, p.z);
-                return 0;
+            // The upper 16 bits decide whether the biome fits.
+            for high in 0..65536u64 {
+                let seed = low | (high << 48)
+                generator.set_seed(cubiomes.Dimension.Overworld, seed)
+                if !generator.is_viable_structure(kind, pos.x, pos.z) { continue }
+                std.sys.Stdio.write_out(std.bytes.of_str("Seed ${seed.to_i64()} has a Pillager Outpost at (${pos.x}, ${pos.z}).\n"))?
+                return
             }
         }
     }
@@ -235,118 +149,97 @@ int main()
 
 ### Quad-Witch-Huts
 
-A commonly desired feature is Quad-Witch-Huts or similar multi-structure clusters. To test for these types of seeds, we can look a little deeper into how the generation attempts are determined. Notice that the positions depend only on the structure type, region coordinates, and the lower 48 bits of the seed. Also, once we have found a seed with the desired generation attempts, we can move them around by transforming the 48-bit seed using `moveStructure()`. This means there is a set of seed bases that can function as a starting point to generate all other seeds with similar structure placement.
+A commonly desired feature is Quad-Witch-Huts or similar multi-structure clusters. To test for these types of seeds, we can look a little deeper into how the generation attempts are determined. Notice that the positions depend only on the structure type, region coordinates, and the lower 48 bits of the seed. Also, once we have found a seed with the desired generation attempts, we can move them around by transforming the 48-bit seed using `move_structure`. This means there is a set of seed bases that can function as a starting point to generate all other seeds with similar structure placement.
 
-The function `searchAll48()` can be used to find a complete set of 48-bit seed bases for a custom criterion. Given that in general, it can take a very long time to check all 2^48 seeds (days or weeks), the function provides some functionality to save the results to disk which can be loaded again using `loadSavedSeeds()`. Luckily, it is possible in some cases to reduce the search space even further: for Swamp Huts and structures with a similar structure configuration, there are only a handful of constellations where the structures are close enough together to run simultaneously. Conveniently, these constellations differ uniquely at the lower 20 bits. (This is hard to prove, or at least I haven't found a rigorous proof that doesn't rely on brute forcing.) By specifying a list of lower 20-bit values, we can reduce the search space to the order of 2^28, which can be checked in a reasonable amount of time.
+`search_seeds` finds the complete set of 48-bit seed bases for a custom criterion, on all processor cores. It can take a very long time to check all 2^48 seeds (days or weeks), so `search_seeds_to_file` saves its progress and continues where it stopped. Luckily, it is possible in some cases to reduce the search space even further: for Swamp Huts and structures with a similar structure configuration, there are only a handful of constellations where the structures are close enough together to run simultaneously. Conveniently, these constellations differ uniquely at the lower 20 bits. (This is hard to prove; no rigorous proof that doesn't rely on brute forcing is known to us.) By specifying a list of lower 20-bit values, we can reduce the search space to the order of 2^28, which can be checked in a reasonable amount of time.
 
-```C
-// find seeds with a quad-witch-hut about the origin
-#include "quadbase.h"
-#include <stdio.h>
+```blood
+/// Prints seeds with four Swamp Huts around the origin that are close enough to run at the same time.
+namespace examples.quad_huts
 
-int check(uint64_t s48, void *data)
-{
-    const StructureConfig sconf = *(const StructureConfig*) data;
-    return isQuadBase(sconf, s48 - sconf.salt, 128);
-}
+const SEED_COUNT_MAX: u64 = 10
 
-int main()
-{
-    int styp = Swamp_Hut;
-    int mc = MC_1_18;
-    uint64_t basecnt = 0;
-    uint64_t *bases = NULL;
-    int threads = 8;
-    Generator g;
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let version = cubiomes.Version.V1_18
+        let kind = cubiomes.StructureKind.SwampHut
+        let .Some(config) = cubiomes.StructureConfig.of(kind, version) else { return }
+        let .Some(check) = cubiomes.QuadBaseCheck.of(kind, config, 128) else { return }
 
-    StructureConfig sconf;
-    getStructureConfig(styp, mc, &sconf);
+        // The positions depend on the lower 48 bits of a seed. The best constellations share a few
+        // combinations of their lower 20 bits, so that only 2^28 seeds are left to test for each. This
+        // looks at the first part of them; leave out `end` to find them all.
+        let low_bits = cubiomes.LowBits.for_salt(cubiomes.QUAD_LOW_20_IDEAL, config.salt)
+        let bases = cubiomes.search_seeds(cubiomes.SeedSpace { low_bits: .Some(low_bits), end: 1 << 44 }, check)
 
-    printf("Preparing seed bases...\n");
-    // Get all 48-bit quad-witch-hut bases, but consider only the best 20-bit
-    // constellations where the structures are the closest together.
-    int err = searchAll48(&bases, &basecnt, NULL, threads,
-        low20QuadIdeal, 20, check, &sconf);
-
-    if (err || !bases)
-    {
-        printf("Failed to generate seed bases.\n");
-        exit(1);
-    }
-
-    setupGenerator(&g, mc, 0);
-
-    uint64_t i;
-    for (i = 0; i < basecnt; i++)
-    {
-        // The quad bases by themselves have structures in regions (0,0)-(1,1)
-        // so we can move them by -1 regions to have them around the origin.
-        uint64_t s48 = moveStructure(bases[i] - sconf.salt, -1, -1);
-
-        Pos pos[4];
-        getStructurePos(styp, mc, s48, -1, -1, &pos[0]);
-        getStructurePos(styp, mc, s48, -1,  0, &pos[1]);
-        getStructurePos(styp, mc, s48,  0, -1, &pos[2]);
-        getStructurePos(styp, mc, s48,  0,  0, &pos[3]);
-
-        uint64_t high;
-        for (high = 0; high < 0x10000; high++)
-        {
-            uint64_t seed = s48 | (high << 48);
-            applySeed(&g, DIM_OVERWORLD, seed);
-
-            if (isViableStructurePos(styp, &g, pos[0].x, pos[0].z, 0) &&
-                isViableStructurePos(styp, &g, pos[1].x, pos[1].z, 0) &&
-                isViableStructurePos(styp, &g, pos[2].x, pos[2].z, 0) &&
-                isViableStructurePos(styp, &g, pos[3].x, pos[3].z, 0))
-            {
-                printf("%" PRId64 "\n", (int64_t) seed);
+        let generator = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
+        let count: u64 = 0
+        for base in bases {
+            // A base has its huts in the regions (0, 0) to (1, 1). This moves them around the origin.
+            let low = cubiomes.move_structure(base, -1, -1)
+            let huts: Vec<cubiomes.Pos> = []
+            for (x, z) in [(-1i32, -1i32), (-1, 0), (0, -1), (0, 0)] {
+                if cubiomes.structure_attempt(kind, version, low, x, z) is .Some(pos) { huts.push(pos) }
+            }
+            for high in 0..65536u64 {
+                let seed = (low & 0xffffffffffff) | (high << 48)
+                generator.set_seed(cubiomes.Dimension.Overworld, seed)
+                if !huts.all({ pos => generator.is_viable_structure(kind, pos.x, pos.z) }) { continue }
+                std.sys.Stdio.write_out(std.bytes.of_str("${seed.to_i64()}\n"))?
+                count += 1
+                if count == SEED_COUNT_MAX { return }
             }
         }
     }
-
-    free(bases);
-    return 0;
 }
 ```
 
 ### Strongholds and Spawn
 
-Strongholds, as well as the world spawn point, actually search until they find a suitable location, rather than checking a single spot like most other structures. This causes them to be particularly slow to find. Furthermore, the positions of strongholds have to be generated in a certain order, which can be done in iteratively with `initFirstStronghold()` and `nextStronghold()`. For the world spawn, the exact coordinate is found after a search for a grass or podzol block prior to 1.18, or for any top-solid nonwaterlogged block in 1.18+. This library cannot model individual blocks, so the search relies on heuristics such as biomes and climate-dependent world heights. Alternatively, we can simply use `estimateSpawn()` and terminate the search after the first biome/climate check under the assumption that grass/a top-solid nonwaterlogged block is nearby.
+Strongholds, as well as the world spawn point, actually search until they find a suitable location, rather than checking a single spot like most other structures. This makes them particularly slow to find. Furthermore, the positions of strongholds have to be generated in a certain order, which `StrongholdFinder` does one at a time. For the world spawn, the exact coordinate is found after a search for a grass or podzol block prior to 1.18, or for any top-solid nonwaterlogged block in 1.18+. This library cannot model individual blocks, so the search relies on heuristics such as biomes and climate-dependent world heights.
 
-```C
-// find spawn and the first N strongholds
-#include "finders.h"
-#include <stdio.h>
+```blood
+/// Prints the spawn point and the first strongholds of a seed.
+namespace examples.strongholds
 
-int main()
-{
-    int mc = MC_1_18;
-    uint64_t seed = 3055141959546LL;
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let version = cubiomes.Version.V1_18
+        let seed: u64 = 3055141959546
+        // The first position is known to within 112 blocks without looking at biomes.
+        let finder = cubiomes.StrongholdFinder.new(version, seed)
+        let estimate = finder.approximate
 
-    // Only the first stronghold has a position that can be estimated
-    // (+/-112 blocks) without biome check.
-    StrongholdIter sh;
-    Pos pos = initFirstStronghold(&sh, mc, seed);
+        let generator = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
+        generator.set_seed(cubiomes.Dimension.Overworld, seed)
+        let spawn = generator.spawn()
 
-    printf("Seed: %" PRId64 "\n", (int64_t) seed);
-    printf("Estimated position of first stronghold: (%d, %d)\n", pos.x, pos.z);
-
-    Generator g;
-    setupGenerator(&g, mc, 0);
-    applySeed(&g, DIM_OVERWORLD, seed);
-
-    pos = getSpawn(&g);
-    printf("Spawn: (%d, %d)\n", pos.x, pos.z);
-
-    int i, N = 12;
-    for (i = 1; i <= N; i++)
-    {
-        if (nextStronghold(&sh, &g) <= 0)
-            break;
-        printf("Stronghold #%-3d: (%6d, %6d)\n", i, sh.pos.x, sh.pos.z);
+        std.sys.Stdio.write_out(std.bytes.of_str("Seed: $seed\n"))?
+        std.sys.Stdio.write_out(std.bytes.of_str("Estimated position of the first stronghold: (${estimate.x}, ${estimate.z})\n"))?
+        std.sys.Stdio.write_out(std.bytes.of_str("Spawn: (${spawn.x}, ${spawn.z})\n"))?
+        for i in 1..=12u64 {
+            let pos = finder.next(generator)
+            std.sys.Stdio.write_out(std.bytes.of_str("Stronghold #$i: (${pos.x}, ${pos.z})\n"))?
+        }
     }
-
-    return 0;
 }
 ```
+
+## Development
+
+```shell
+$ blood check
+$ blood test
+```
+
+Some files in `tables` are generated. These commands write them again:
+
+| Table | Source | Command |
+| --- | --- | --- |
+| `loot_sources.blood` | The JSON files in `loot/loot_tables` | `blood run loot_tables.main -- loot/loot_tables tables/loot_sources.blood` |
+| `btree*.blood` | A dump of the game's biome tree from [this mixin](docs/MultiNoiseBiomeSourceMixin.java) | `blood run biome_tree.main -- dump.txt 262 26.2 tables/btree262.blood` |
+| `xoroshiro_jumps.blood` | None | `blood run xoroshiro_jumps.main -- tables/xoroshiro_jumps.blood` |
+
+## License
+
+Cubiomes has the [MIT license](LICENSE). The loot code derives from a library with [its own copyright notice](loot/LICENSE_loot_library.h.txt).

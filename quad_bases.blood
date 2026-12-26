@@ -1,0 +1,539 @@
+/// Quad bases: seeds where the structures of four adjacent regions are in reach of one position.
+///
+/// Only the relative positions matter, so it is enough to check the regions (0, 0), (0, 1), (1, 0)
+/// and (1, 1) and to move the structures to the desired place with `move_structure`.
+///
+/// The generator that picks the chunk inside each region does modular arithmetic on 48-bit numbers,
+/// which restricts the lower bits of seeds with nearly perfect positions. That is difficult to
+/// prove, but it leaves 28 free bits, few enough to find every quad-hut candidate by brute force.
+/// Each seed found this way stands for a whole set: the regions can be moved and the upper 16 bits
+/// of the world seed are free.
+namespace cubiomes
+
+/// The lower 20 bits of the very best constellations. As in the other lists, the salt of the
+/// structure type has to be subtracted before use.
+pub const QUAD_LOW_20_IDEAL: [u64; 3] = [0x43f18, 0xc751a, 0xf520a]
+
+/// The lower 20 bits of the classic constellations.
+pub const QUAD_LOW_20_CLASSIC: [u64; 4] = [0x43f18, 0x79a0a, 0xc751a, 0xf520a]
+
+/// The lower 20 bits for structures without a size, in regions of 32 chunks with attempts in the
+/// first 24, within 128 blocks.
+pub const QUAD_LOW_20_POINT: [u64; 129] = [
+    0x00eeb, 0x0371d, 0x047c9, 0x067c9, 0x06cac, 0x08730, 0x08749, 0x08ccf, 0x10cae, 0x10caf,
+    0x11de9, 0x1272d, 0x12732, 0x17569, 0x17908, 0x182c8, 0x18aa8, 0x18e4b, 0x19108, 0x208fb,
+    0x227b9, 0x2418a, 0x24739, 0x26739, 0x26776, 0x28d88, 0x30c58, 0x32d85, 0x32d8a, 0x35a05,
+    0x36076, 0x36077, 0x367b4, 0x367b9, 0x37959, 0x38237, 0x3ca95, 0x3ee19, 0x40247, 0x43a1a,
+    0x43f18, 0x487c9, 0x487ce, 0x4a7ed, 0x500e7, 0x50aa7, 0x50e4f, 0x5624a, 0x57018, 0x5701d,
+    0x57d69, 0x58eef, 0x64073, 0x647b0, 0x647b5, 0x647d4, 0x647d9, 0x65118, 0x66cba, 0x68739,
+    0x740d4, 0x75618, 0x762b3, 0x76e5a, 0x787b9, 0x79a0a, 0x7a18a, 0x8067b, 0x81db9, 0x82749,
+    0x84c2b, 0x86eeb, 0x86eec, 0x87f1d, 0x8819a, 0x89718, 0x90444, 0x9371a, 0x967ec, 0x96caf,
+    0xa0a40, 0xa3d05, 0xa3d0a, 0xa5918, 0xa591d, 0xa5a08, 0xa87d9, 0xaac3b, 0xaed8d, 0xb2236,
+    0xb2237, 0xb4732, 0xb5e18, 0xb5e1d, 0xb7618, 0xba2d6, 0xba2d7, 0xc0e4c, 0xc27c9, 0xc4cab,
+    0xc4cac, 0xc6749, 0xc6d9a, 0xc751a, 0xc8768, 0xd2ecb, 0xd2eee, 0xd7108, 0xd717a, 0xe2739,
+    0xe55a5, 0xe6478, 0xe82d3, 0xe9918, 0xe991d, 0xeacbb, 0xee1c4, 0xf19d9, 0xf2053, 0xf22cb,
+    0xf31d9, 0xf511a, 0xf5205, 0xf520a, 0xf5708, 0xf6739, 0xfa0f3, 0xfc68d, 0xfe575,
+]
+
+/// The lower 20 bits for structures of (8, 51, 10) blocks: a witch farm that uses fall damage. It
+/// can require a perfect player position.
+pub const QUAD_LOW_20_HUT_NORMAL: [u64; 10] = [
+    0x43f18, 0x65118, 0x75618, 0x79a0a, 0x89718, 0x9371a, 0xa5a08, 0xb5e18, 0xc751a, 0xf520a,
+]
+
+/// The lower 20 bits for structures of (8, 8, 10) blocks: a witch farm without a drop chute.
+pub const QUAD_LOW_20_HUT_BARELY: [u64; 28] = [
+    0x1272d, 0x17908, 0x367b9, 0x43f18, 0x487c9, 0x487ce, 0x50aa7, 0x647b5, 0x65118, 0x75618,
+    0x79a0a, 0x89718, 0x9371a, 0x967ec, 0xa3d0a, 0xa5918, 0xa591d, 0xa5a08, 0xb5e18, 0xc6749,
+    0xc6d9a, 0xc751a, 0xd7108, 0xd717a, 0xe2739, 0xe9918, 0xee1c4, 0xf520a,
+]
+
+/// The quality of a quad-hut constellation, best first.
+@derive(Copy, Eq)
+pub enum QuadHutClass { Ideal, Classic, Normal, Barely }
+
+/// Classifies a quad-hut seed by its lower 20 bits, with the salt already added.
+pub fn QuadHutClass.of(low_20: u64) -> Option<QuadHutClass> {
+    if has_value(QUAD_LOW_20_IDEAL, low_20) { return .Some(.Ideal) }
+    if has_value(QUAD_LOW_20_CLASSIC, low_20) { return .Some(.Classic) }
+    if has_value(QUAD_LOW_20_HUT_NORMAL, low_20) { return .Some(.Normal) }
+    if has_value(QUAD_LOW_20_HUT_BARELY, low_20) { return .Some(.Barely) }
+    .None
+}
+
+priv fn has_value(values: [u64], wanted: u64) -> bool {
+    for value in values { if value == wanted { return true } }
+    false
+}
+
+// ── Checks ─────────────────────────────────────────────────────────────────────
+
+/// A size in blocks. It includes the space around a structure where mobs must not despawn, such as
+/// a drop chute. A smaller size accepts more seeds.
+@derive(Copy, Eq)
+pub struct QuadSize {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum QuadPlacement {
+    /// The chunk is drawn uniformly.
+    Uniform
+    /// The chunk is the mean of two draws, as for monuments, mansions and End cities.
+    Triangular
+}
+
+/// A test for quad bases of one structure type.
+@derive(Copy)
+pub struct QuadBaseCheck {
+    priv placement: QuadPlacement
+    priv salt: u64
+    priv region_size: i32
+    priv chunk_range: i32
+    priv size: QuadSize
+    /// The radius in blocks of the sphere that has to enclose all four structures.
+    priv radius_max: i32
+}
+
+/// The test for a structure type with its usual size, or `None` if four structures of the type
+/// are not known to make a quad base in this placement.
+///
+/// Outposts also need a one in five roll and no village nearby, which this does not test. They are
+/// too large for a perfect base within 128 blocks.
+pub fn QuadBaseCheck.of(kind: StructureKind, config: StructureConfig, radius_max: i32) -> Option<QuadBaseCheck> {
+    let size: QuadSize = match kind {
+        .SwampHut => QuadSize { x: 8, y: 8, z: 10 }
+        .Outpost => QuadSize { x: 72, y: 54, z: 72 }
+        .Monument => QuadSize { x: 58, y: 23, z: 58 }
+        // Fortresses before 1.16 are placed by a different algorithm.
+        .Fortress => { if config.region_size == 27 && config.chunk_range == 23 { QuadSize {} } else { return .None } }
+        .Treasure | .Mineshaft | .DesertWell | .Geode | .NetherFossil | .EndGateway | .EndIsland | .Stronghold => { return .None }
+        _ => QuadSize {}
+    }
+    .Some(match kind {
+        .Monument | .EndCity | .Mansion => QuadBaseCheck.triangular(config, size, radius_max)
+        _ => QuadBaseCheck.uniform(config, size, radius_max)
+    })
+}
+
+/// The test for structures of any size that are placed uniformly in their region.
+pub fn QuadBaseCheck.uniform(config: StructureConfig, size: QuadSize, radius_max: i32) -> QuadBaseCheck {
+    quad_base_check(.Uniform, config, size, radius_max)
+}
+
+/// The test for structures of any size that are placed mostly near the center of their region.
+///
+/// Good bases of this kind are very rare, and the search takes much longer because the lower 20
+/// bits do not restrict it.
+pub fn QuadBaseCheck.triangular(config: StructureConfig, size: QuadSize, radius_max: i32) -> QuadBaseCheck {
+    quad_base_check(.Triangular, config, size, radius_max)
+}
+
+priv fn quad_base_check(placement: QuadPlacement, config: StructureConfig, size: QuadSize, radius_max: i32) -> QuadBaseCheck
+requires radius_max >= 0 && radius_max <= 1024
+{
+    QuadBaseCheck {
+        placement, salt: config.salt.to_u64(), region_size: config.region_size
+        chunk_range: config.chunk_range, size, radius_max
+    }
+}
+
+/// The radius of the smallest sphere around a block that encloses the structures of the regions
+/// (0, 0) to (1, 1), or `None` if it is not below the maximum. Smaller is better. Only the lower
+/// 48 bits of the seed matter.
+@inline
+pub fn QuadBaseCheck.radius(check: QuadBaseCheck, seed: u64) -> Option<f32> {
+    match check.placement {
+        .Uniform => check.uniform_radius(seed)
+        .Triangular => check.triangular_radius(seed)
+    }
+}
+
+/// The seeds of the regions differ by these constants; see `move_structure`.
+priv const REGION_STEP_X: u64 = 341873128712
+priv const REGION_STEP_Z: u64 = 132897987541
+
+/// Nearly all seeds fail one of the first draws, so each draw is tested before the next is made.
+@inline @overflow(wrap)
+priv fn QuadBaseCheck.uniform_radius(check: QuadBaseCheck, seed: u64) -> Option<f32> {
+    let salted = seed + check.salt
+    let side = check.region_size
+    let range = check.chunk_range
+    let reach = check.radius_max / 8
+    let gap = side - range + 1
+    if reach < gap { return .None }
+    let margin = side - (reach * reach - gap * gap).to_f32().sqrt().to_i32()
+
+    // The two structures on the diagonal have to be close enough together.
+    let r = JavaRandom.new(salted)
+    let x0 = r.next_int(range)
+    if x0 <= margin { return .None }
+    let z0 = r.next_int(range)
+    if z0 <= margin { return .None }
+    r = JavaRandom.new(salted + REGION_STEP_X + REGION_STEP_Z)
+    let x1 = r.next_int(range)
+    if x1 >= x0 - margin { return .None }
+    let z1 = r.next_int(range)
+    if z1 >= z0 - margin { return .None }
+    if square_sum(x1 + side - x0, z1 + side - z0) > reach * reach { return .None }
+
+    // The same goes for the other diagonal.
+    r = JavaRandom.new(salted + REGION_STEP_X)
+    let x2 = r.next_int(range)
+    if x2 >= range - margin { return .None }
+    let z2 = r.next_int(range)
+    if z2 <= margin { return .None }
+    r = JavaRandom.new(salted + REGION_STEP_Z)
+    let x3 = r.next_int(range)
+    if x3 <= margin { return .None }
+    let z3 = r.next_int(range)
+    if z3 >= range - margin { return .None }
+    if square_sum(x2 + side - x3, z3 + side - z2) > reach * reach { return .None }
+
+    check.enclosing_radius([Pos { x: x0, z: z0 }, Pos { x: x1, z: z1 }, Pos { x: x2, z: z2 }, Pos { x: x3, z: z3 }])
+}
+
+@inline @overflow(wrap)
+priv fn square_sum(x: i32, z: i32) -> i32 { x * x + z * z }
+
+@inline @overflow(wrap)
+priv fn QuadBaseCheck.triangular_radius(check: QuadBaseCheck, seed: u64) -> Option<f32> {
+    let salted = seed + check.salt
+    let range = check.chunk_range
+    // Positions are doubled until the end, because a chunk is half the sum of two draws.
+    let margin = 2 * check.region_size + (std.num.min(check.size.x, check.size.z) - 2 * check.radius_max + 7) / 8
+
+    let r = JavaRandom.new(salted)
+    let x0 = next_int_sum(mut r, range)
+    if x0 <= margin { return .None }
+    let z0 = next_int_sum(mut r, range)
+    if z0 <= margin { return .None }
+    r = JavaRandom.new(salted + REGION_STEP_X + REGION_STEP_Z)
+    let x1 = next_int_sum(mut r, range)
+    if x1 > x0 - margin { return .None }
+    let z1 = next_int_sum(mut r, range)
+    if z1 > z0 - margin { return .None }
+
+    r = JavaRandom.new(salted + REGION_STEP_X)
+    let x2 = next_int_sum(mut r, range)
+    if x2 > x0 - margin { return .None }
+    let z2 = next_int_sum(mut r, range)
+    if z2 <= margin { return .None }
+    r = JavaRandom.new(salted + REGION_STEP_Z)
+    let x3 = next_int_sum(mut r, range)
+    if x3 <= margin { return .None }
+    let z3 = next_int_sum(mut r, range)
+    if z3 > z0 - margin { return .None }
+
+    check.enclosing_radius([
+        Pos { x: x0 >> 1, z: z0 >> 1 }, Pos { x: x1 >> 1, z: z1 >> 1 }
+        Pos { x: x2 >> 1, z: z2 >> 1 }, Pos { x: x3 >> 1, z: z3 >> 1 }
+    ])
+}
+
+@inline
+priv fn next_int_sum(mut r: JavaRandom, range: i32) -> i32 {
+    let first = r.next_int(range)
+    first + r.next_int(range)
+}
+
+/// Finds the best center by trying every block that is in reach of the inner corners.
+///
+/// `chunks` has the chunks inside the regions (0, 0), (1, 1), (1, 0) and (0, 1), in that order.
+@overflow(wrap)
+priv fn QuadBaseCheck.enclosing_radius(check: QuadBaseCheck, chunks: [Pos; 4]) -> Option<f32> {
+    let side = check.region_size
+    let size = check.size
+    let reach = check.radius_max
+    // The outermost corner of each structure as seen from the center.
+    let corners: [Pos; 4] = [
+        Pos { x: chunks[0].x << 4, z: chunks[0].z << 4 }
+        Pos { x: ((side + chunks[1].x) << 4) + size.x, z: ((side + chunks[1].z) << 4) + size.z }
+        Pos { x: ((side + chunks[2].x) << 4) + size.x, z: chunks[2].z << 4 }
+        Pos { x: chunks[3].x << 4, z: ((side + chunks[3].z) << 4) + size.z }
+    ]
+    let x_min = std.num.max(corners[1].x, corners[2].x) - reach
+    let z_min = std.num.max(corners[1].z, corners[3].z) - reach
+    let x_max = std.num.min(corners[0].x, corners[3].x) + reach
+    let z_max = std.num.min(corners[0].z, corners[2].z) + reach
+    let square_min = std.i32.MAX
+    for z in z_min..=z_max {
+        for x in x_min..=x_max {
+            let square: i32 = 0
+            for corner in corners { square = std.num.max(square, square_sum(x - corner.x, z - corner.z)) }
+            square_min = std.num.min(square_min, square)
+        }
+    }
+    if square_min == std.i32.MAX { return .None }
+    let radius = (square_min.to_f32() + (size.y * size.y).to_f32() / 4.0).sqrt()
+    if radius < reach.to_f32() { .Some(radius) } else { .None }
+}
+
+/// Whether the seed has one of the classic constellations: all four structures within two chunks
+/// of the shared corner, for regions of 32 chunks with attempts in the first 24.
+@inline @overflow(wrap)
+pub fn is_classic_quad_base(config: StructureConfig, seed: u64) -> bool {
+    let salted = seed + config.salt.to_u64()
+    let r = JavaRandom.new(salted)
+    if r.next_int(24) < 22 { return false }
+    if r.next_int(24) < 22 { return false }
+    r = JavaRandom.new(salted + REGION_STEP_X + REGION_STEP_Z)
+    if r.next_int(24) > 1 { return false }
+    if r.next_int(24) > 1 { return false }
+    r = JavaRandom.new(salted + REGION_STEP_X)
+    if r.next_int(24) > 1 { return false }
+    if r.next_int(24) < 22 { return false }
+    r = JavaRandom.new(salted + REGION_STEP_Z)
+    if r.next_int(24) < 22 { return false }
+    r.next_int(24) <= 1
+}
+
+// ── Finding quad bases in a world ──────────────────────────────────────────────
+
+/// Seeds restricted to a list of lower bits.
+///
+/// `bits` has to be in ascending order, and `bit_count` is the number of bits in each value.
+pub struct LowBits {
+    pub bits: Vec<u64>
+    pub bit_count: u64
+}
+
+/// Lower 20 bits from one of the lists above, for a structure type with the given salt.
+@overflow(wrap)
+pub fn LowBits.for_salt(constellations: [u64], salt: i32) -> LowBits {
+    let bits: Vec<u64> = []
+    for low in constellations { bits.push((low - salt.to_u64()) & 0xfffff) }
+    bits.sort_u64()
+    LowBits { bits, bit_count: 20 }
+}
+
+/// Finds quad bases of the world seed in an area of regions, at most `count_max`. A result is the
+/// region with the lowest coordinates of the four.
+///
+/// It only finds bases whose seed, once moved to the origin, ends in one of `low_bits`. The upper
+/// edges of the area are included. The results are grouped by the lower bits.
+pub fn QuadBaseCheck.scan(check: QuadBaseCheck, seed: u64, low_bits: LowBits, area: Area, count_max: u64) -> Vec<Pos>
+requires low_bits.bit_count >= 1 && low_bits.bit_count <= 48
+{
+    let found: Vec<Pos> = []
+    let inverse = modular_inverse(REGION_STEP_Z, 1 << low_bits.bit_count)
+    for low in low_bits.bits {
+        check.scan_low(mut found, seed, low, low_bits.bit_count, inverse, area, count_max)
+        if found.len() >= count_max { break }
+    }
+    found
+}
+
+/// For each column of regions, solves for the rows whose moved seed ends in `low`.
+@overflow(wrap)
+priv fn QuadBaseCheck.scan_low(
+    check: QuadBaseCheck, mut found: Vec<Pos>, seed: u64, low: u64, bit_count: u64, inverse: u64, area: Area, count_max: u64
+) {
+    let step = 1i64 << bit_count.to_i64()
+    let mask = step.to_u64() - 1
+    let target = low & mask
+    let z_min = area.z.to_i64()
+    let z_max = z_min + area.height.to_i64()
+    // Most columns have no such row at all. The lowest bits of the distance to the first one tell
+    // that for four columns at a time.
+    let hint_mask = std.simd.i32x4.splat((mask & 0x3fffffff).to_i32())
+    let distance_max = std.simd.i32x4.splat(area.height)
+    let columns_left = area.width + 1
+    let first = area.x
+    while columns_left > 0 {
+        let column = seed + REGION_STEP_X * first.to_u64()
+        let distance = (target - column) * inverse - z_min.to_u64()
+        let next = 0 - REGION_STEP_X * inverse
+        let distances = std.simd.i32x4.from_array([
+            distance.to_i32(), (distance + next).to_i32(), (distance + 2 * next).to_i32(), (distance + 3 * next).to_i32()
+        ])
+        let nexts = std.simd.i32x4.splat((4 * next).to_i32())
+        // Skips to the next group with a hint.
+        while columns_left > 0 && std.simd.boolx4.bitmask((distances & hint_mask) <= distance_max) == 0 {
+            distances = distances + nexts
+            first += 4
+            columns_left -= 4
+        }
+        for x in first..first + std.num.min(columns_left, 4) {
+            let column = seed + REGION_STEP_X * x.to_u64()
+            let z = (z_min & ~(step - 1)) | (((target - column) * inverse) & mask).to_i64()
+            if z < z_min { z += step }
+            while z <= z_max {
+                if found.len() >= count_max { return }
+                let moved = move_structure(seed, -x, (-z).to_i32())
+                if moved & mask == target && check.radius(moved).is_some() { found.push(Pos { x, z: z.to_i32() }) }
+                z += step
+            }
+        }
+        first += 4
+        columns_left -= 4
+    }
+}
+
+// ── The best position ──────────────────────────────────────────────────────────
+
+/// The place to stand in a quad base.
+@derive(Copy, Eq)
+pub struct AfkSpot {
+    pub pos: Pos
+    /// The number of blocks of the structures' floor plans in reach.
+    pub spaces: i32
+}
+
+priv struct AfkSearch {
+    structures: [Pos; 4]
+    size: QuadSize
+    /// For each distance along x, how far one may be away along z, or -1 if it is too far already.
+    reach: [i32; 129]
+    x_min: i32
+    z_min: i32
+    width: i32
+    height: i32
+    visited: Vec<bool>
+    best: i32 = 0
+    /// The number and the sum of the positions that are as good as the best.
+    tied: i64 = 0
+    x_sum: i64 = 0
+    z_sum: i64 = 0
+}
+
+/// Finds the block with the most spawning spaces in reach, counted over the floor plans of four
+/// structures of the same size whose full height has to be within 128 blocks.
+///
+/// Equally good neighbouring positions are averaged, for instance if all four structures fit with
+/// some tolerance.
+pub fn optimal_afk(structures: [Pos; 4], size: QuadSize) -> AfkSpot
+requires size.x >= 0 && size.x <= 256
+requires size.z >= 0 && size.z <= 256
+{
+    let search = AfkSearch.new(structures, size)
+    let single = size.x * size.z
+    let spot = AfkSpot { pos: Pos { x: structures[0].x + size.x / 2, z: structures[0].z + size.z / 2 }, spaces: single }
+    // The search starts from the midpoints of the structures, the most promising first.
+    let starts: Vec<(Pos, i32)> = []
+    for (a, b) in AFK_PAIRS {
+        let middle = search.nearest(Pos {
+            x: (structures[a].x + structures[b].x) / 2, z: (structures[a].z + structures[b].z) / 2
+        })
+        starts.push((middle, search.spaces_in_reach(middle)))
+    }
+    for _ in 0..AFK_PAIRS.len() {
+        let top: u64 = 0
+        for i in 1..starts.len() {
+            if starts[i].1 > starts[top].1 { top = i }
+        }
+        let (start, spaces) = starts[top]
+        if spaces <= single { break }
+        starts[top].1 = 0
+        search.climb(start, spaces)
+        // A start inside an area that was already searched adds nothing.
+        if search.best > spot.spaces && search.tied > 0 {
+            spot = AfkSpot { pos: search.mean(), spaces: search.best }
+            if spot.spaces >= 3 * single { break }
+        }
+    }
+    spot
+}
+
+priv const AFK_PAIRS: [(u64, u64); 6] = [(0, 2), (1, 3), (0, 1), (2, 3), (0, 3), (1, 2)]
+
+/// In reverse, because the last one pushed is visited first.
+priv const AFK_NEIGHBOURS: [(i32, i32); 8] = [(1, 1), (1, -1), (-1, 1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1)]
+
+priv fn AfkSearch.new(structures: [Pos; 4], size: QuadSize) -> AfkSearch {
+    let low = structures[0]
+    let high = structures[0]
+    for p in structures {
+        low = Pos { x: std.num.min(low.x, p.x), z: std.num.min(low.z, p.z) }
+        high = Pos { x: std.num.max(high.x, p.x), z: std.num.max(high.z, p.z) }
+    }
+    let width = high.x - low.x
+    let height = high.z - low.z
+    // Structures of a quad base are at most a few hundred blocks apart; the map must stay small.
+    assert width <= 4096
+    assert height <= 4096
+    AfkSearch {
+        structures, size, reach: afk_reach(size.y)
+        x_min: low.x + size.x / 2, z_min: low.z + size.z / 2, width, height
+        visited: Vec.filled((width * height).to_u64(), false)
+    }
+}
+
+/// The nearest position in the searched area. Midpoints of the corners of large structures that
+/// stand close together can lie outside it.
+priv fn AfkSearch.nearest(search: AfkSearch, p: Pos) -> Pos {
+    let x_max = search.x_min + std.num.max(search.width - 1, 0)
+    let z_max = search.z_min + std.num.max(search.height - 1, 0)
+    Pos {
+        x: std.num.min(std.num.max(p.x, search.x_min), x_max)
+        z: std.num.min(std.num.max(p.z, search.z_min), z_max)
+    }
+}
+
+priv fn AfkSearch.spaces_in_reach(search: AfkSearch, center: Pos) -> i32 {
+    let count: i32 = 0
+    for i in 0..search.structures.len() {
+        let west = search.structures[i].x - center.x
+        let north = search.structures[i].z - center.z
+        let east = west + search.size.x - 1
+        let south = north + search.size.z - 1
+        let farthest_x = std.num.max(-west, east)
+        if farthest_x <= 128 && std.num.max(-north, south) <= search.reach[farthest_x.to_u64()] {
+            count += search.size.x * search.size.z
+            continue
+        }
+        for x in std.num.max(west, -128)..=std.num.min(east, 128) {
+            let reach = search.reach[x.abs().to_u64()]
+            count += std.num.max(std.num.min(south, reach) - std.num.max(north, -reach) + 1, 0)
+        }
+    }
+    count
+}
+
+/// The distances for structures of a height, all of which has to be within 128 blocks.
+priv fn afk_reach(height: i32) -> [i32; 129] {
+    let square_max = 128.0 * 128.0 - (height * height).to_f64() / 4.0
+    let reach: [i32; 129] = [-1; 129]
+    let across: i32 = 128
+    for along in 0..129i32 {
+        while across >= 0 && (along * along + across * across).to_f64() > square_max { across -= 1 }
+        reach[along.to_u64()] = across
+    }
+    reach
+}
+
+/// Visits the positions connected to `start` that are at least as good as the best so far.
+priv fn AfkSearch.climb(mut search: AfkSearch, start: Pos, spaces: i32) {
+    search.best = spaces
+    search.tied = 0
+    search.x_sum = 0
+    search.z_sum = 0
+    let pending: Vec<Pos> = [start]
+    while pending.try_pop() is .Some(p) {
+        let x = p.x - search.x_min
+        let z = p.z - search.z_min
+        if x < 0 || z < 0 || x >= search.width || z >= search.height { continue }
+        let cell = (z * search.width + x).to_u64()
+        if search.visited[cell] { continue }
+        search.visited[cell] = true
+        let reached = search.spaces_in_reach(p)
+        if reached < search.best { continue }
+        if reached > search.best {
+            search.best = reached
+            search.tied = 0
+            search.x_sum = 0
+            search.z_sum = 0
+        }
+        search.tied += 1
+        search.x_sum += p.x.to_i64()
+        search.z_sum += p.z.to_i64()
+        for (dx, dz) in AFK_NEIGHBOURS { pending.push(Pos { x: p.x + dx, z: p.z + dz }) }
+    }
+}
+
+priv fn AfkSearch.mean(search: AfkSearch) -> Pos {
+    let tied = search.tied.to_f64()
+    Pos { x: (search.x_sum.to_f64() / tied).round().to_i32(), z: (search.z_sum.to_f64() / tied).round().to_i32() }
+}

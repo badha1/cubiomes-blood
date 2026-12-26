@@ -1,0 +1,571 @@
+/// Bounds for the climate and the sea level terrain of Beta, a row of columns at a time.
+///
+/// Nearly all cells are far enough from the border between two biomes, and from the coast, that a rough
+/// value decides them. These rows leave out the octaves that take the most time and add the least, and
+/// keep track of how much that can matter. What stays undecided has to be sampled exactly.
+namespace cubiomes
+
+/// The relative error of a row in 32-bit numbers, compared to the sum of the amplitudes. It is about four
+/// times the largest that the rounding of all steps can add up to.
+priv const BETA_ROW_ERROR: f64 = 0.000008
+/// More than what 2D simplex noise can reach, which is 1.
+priv const SIMPLEX_MAX: f64 = 1.05
+
+// ── Climate ────────────────────────────────────────────────────────────────────
+
+/// Columns, in ascending order.
+struct BetaColumns {
+    /// Relative to `start`. A few more follow the last column, so that whole vectors can be loaded.
+    offsets: Vec<f32>
+    start: i32
+    count: u64
+}
+
+@overflow(wrap)
+priv fn beta_columns(positions: [i32]) -> BetaColumns requires positions.len() >= 1 {
+    let count = positions.len()
+    let offsets: Vec<f32> = Vec.with_capacity(count + 4)
+    for i in 0..count { offsets.push((positions[i] - positions[0]).to_f32()) }
+    for _ in 0..4u64 { offsets.push(std.f32.MAX) }
+    BetaColumns { offsets, start: positions[0], count }
+}
+
+/// A row of the two climate noises. The detail noise adds little to them, and is only sampled where a
+/// biome depends on it.
+struct BetaClimateRow {
+    columns: BetaColumns
+    temperature: Vec<f32>
+    humidity: Vec<f32>
+    detail: Vec<f32>
+    /// The columns whose biome depends on the detail noise, in ascending order.
+    undecided: Vec<u64>
+}
+
+fn new_beta_climate_row(positions: [i32]) -> BetaClimateRow requires positions.len() >= 1 {
+    let len = positions.len() + 4
+    BetaClimateRow { columns: beta_columns(positions), temperature: Vec.filled(len, 0.0f32), humidity: Vec.filled(len, 0.0f32), detail: Vec.filled(len, 0.0f32), undecided: Vec.with_capacity(len) }
+}
+
+fn BetaClimateRow.sample(mut row: BetaClimateRow, noise: BetaBiomeNoise, z: i32) {
+    std.slice.fill(mut row.temperature, 0.0)
+    std.slice.fill(mut row.humidity, 0.0)
+    for i in 0..noise.temperature.octaves.len() { add_simplex_row(mut row.temperature, row.columns, noise.temperature.octaves[i], z, []) }
+    for i in 0..noise.humidity.octaves.len() { add_simplex_row(mut row.humidity, row.columns, noise.humidity.octaves[i], z, []) }
+}
+
+/// Writes the biomes of a sampled row at `z` to `out` from `at` on: an ocean where `lands` is false.
+/// `positions` are the columns that the row was made for.
+@overflow(wrap)
+fn BetaClimateRow.fill_biomes(mut row: BetaClimateRow, noise: BetaBiomeNoise, mut out: [i32], at: u64, positions: [i32], z: i32, lands: [bool]) {
+    row.undecided.clear()
+    let first: u64 = 0
+    while first < positions.len() {
+        let cells = row.table_cells(first)
+        for lane in 0..std.num.min(4u64, positions.len() - first) {
+            let i = first + lane
+            let table = BetaTableCells { first_t: cells[0][lane], last_t: cells[1][lane], first_h: cells[2][lane], last_h: cells[3][lane] }
+            if (if lands[i] { table.biome() } else { table.ocean() }) is .Some(biome) {
+                out[at + i] = biome
+            } else {
+                row.undecided.push(i)
+            }
+        }
+        first += 4
+    }
+    if row.undecided.is_empty() { return }
+    std.slice.fill(mut row.detail, 0.0)
+    for i in 0..noise.detail.octaves.len() { add_simplex_row(mut row.detail, row.columns, noise.detail.octaves[i], z, row.undecided) }
+    for k in 0..row.undecided.len() {
+        let i = row.undecided[k]
+        let climate = row.bounds(i, row.detail[i].to_f64(), BETA_DETAIL_ERROR).table_cells()
+        out[at + i] = if (if lands[i] { climate.biome() } else { climate.ocean() }) is .Some(biome) {
+            biome
+        } else {
+            let exact = noise.sample_climate(positions[i], z)
+            if lands[i] { exact.biome() } else { exact.ocean() }
+        }
+    }
+}
+
+/// The fields of `BetaTableCells` for four columns from `first` on, with whatever detail noise there is.
+/// This is `bounds` in 32-bit numbers, with the constants put together.
+@inline
+priv fn BetaClimateRow.table_cells(row: BetaClimateRow, first: u64) -> [[i32; 4]; 4] {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let size = std.simd.f32x4.splat(63.0)
+    let rounding = std.simd.f32x4.splat(BETA_TABLE_ERROR.to_f32())
+    let coldness = std.simd.f32x4.fma(std.simd.f32x4.load_slice(row.temperature, first), std.simd.f32x4.splat(-0.1485), std.simd.f32x4.splat(0.302))
+    let coldness_error = std.simd.f32x4.splat((BETA_CLIMATE_ERROR * 0.15 + BETA_DETAIL_MAX * 0.011).to_f32())
+    let distance = std.simd.f32x4.select(coldness < zero, zero - coldness, coldness)
+    let farthest = distance + coldness_error
+    let nearest = distance - coldness_error
+    nearest = std.simd.f32x4.select(nearest > zero, nearest, zero)
+    let coldest = one - farthest * farthest
+    coldest = std.simd.f32x4.select(coldest > zero, coldest, zero)
+    let warmest = one - nearest * nearest
+    warmest = std.simd.f32x4.select(warmest > zero, warmest, zero)
+    let humidity = std.simd.f32x4.fma(std.simd.f32x4.load_slice(row.humidity, first), std.simd.f32x4.splat(0.1497), std.simd.f32x4.splat(0.5))
+    let humidity_error = std.simd.f32x4.splat((BETA_CLIMATE_ERROR * 0.15 + BETA_DETAIL_MAX * 0.0022).to_f32())
+    let driest = humidity - humidity_error
+    driest = std.simd.f32x4.select(driest > zero, driest, zero)
+    driest = std.simd.f32x4.select(driest < one, driest, one)
+    let wettest = humidity + humidity_error
+    wettest = std.simd.f32x4.select(wettest > zero, wettest, zero)
+    wettest = std.simd.f32x4.select(wettest < one, wettest, one)
+    [
+        std.simd.i32x4.to_array(std.simd.f32x4.to_i32(coldest * size - rounding))
+        std.simd.i32x4.to_array(std.simd.f32x4.to_i32(warmest * size + rounding))
+        std.simd.i32x4.to_array(std.simd.f32x4.to_i32(driest * size - rounding))
+        std.simd.i32x4.to_array(std.simd.f32x4.to_i32(wettest * size + rounding))
+    ]
+}
+
+/// The triangle of the simplex lattice that a position is in, and the position in it.
+@derive(Copy)
+priv struct SimplexTriangle { cell_x: i32, cell_z: i32, is_right: bool, x: f64, z: f64 }
+
+@inline @overflow(wrap)
+priv fn simplex_triangle(x: f64, z: f64) -> SimplexTriangle {
+    let skewed = (x + z) * SIMPLEX_SKEW
+    let cell_x = (x + skewed).floor()
+    let cell_z = (z + skewed).floor()
+    let unskewed = (cell_x + cell_z) * SIMPLEX_UNSKEW
+    let x0 = x - (cell_x - unskewed)
+    let z0 = z - (cell_z - unskewed)
+    SimplexTriangle { cell_x: cell_x.to_i32(), cell_z: cell_z.to_i32(), is_right: x0 > z0, x: x0, z: z0 }
+}
+
+/// The x at which a row leaves a triangle: where it gets to the next cell on either axis, or to the right
+/// half of its own.
+@inline @overflow(wrap)
+priv fn SimplexTriangle.end_x(triangle: SimplexTriangle, z: f64) -> f64 {
+    let cell_x = triangle.cell_x.to_f64()
+    let cell_z = triangle.cell_z.to_f64()
+    let end = (cell_x + 1.0 - z * SIMPLEX_SKEW) * (1.0 / (1.0 + SIMPLEX_SKEW))
+    let end_z = (cell_z + 1.0 - z * (1.0 + SIMPLEX_SKEW)) * (1.0 / SIMPLEX_SKEW)
+    if end_z < end { end = end_z }
+    if !triangle.is_right {
+        let half = z + cell_x - cell_z
+        if half < end { end = half }
+    }
+    end
+}
+
+/// Adds an octave of 2D simplex noise in the row at `z`, times its amplitude. Only the `wanted` columns,
+/// which are in ascending order, are sure to get it, unless there are none: then all do.
+///
+/// The noise is continuous between triangles. A column that rounding puts into the triangle beside its own
+/// gets nearly the same value.
+@overflow(wrap)
+priv fn add_simplex_row(mut sums: [f32], columns: BetaColumns, noise: PerlinNoise, z: i32, wanted: [u64]) {
+    let scale = noise.lacunarity
+    let origin = columns.start.to_f64() * scale + noise.a
+    let position_z = z.to_f64() * scale + noise.b
+    let factor = std.simd.f32x4.splat((70.0 * noise.amplitude).to_f32())
+    let scales = std.simd.f32x4.splat(scale.to_f32())
+    let blocks_per_unit = 1.0 / scale
+    let first: u64 = 0
+    let wanted_next: u64 = 0
+    while first < columns.count {
+        if wanted.len() > 0 {
+            while wanted_next < wanted.len() && wanted[wanted_next] < first { wanted_next += 1 }
+            if wanted_next == wanted.len() { return }
+            first = wanted[wanted_next]
+        }
+        let offset_first = columns.offsets[first]
+        let triangle = simplex_triangle(offset_first.to_f64() * scale + origin, position_z)
+        let end = ((triangle.end_x(position_z) - origin) * blocks_per_unit).to_f32()
+        // The first column always belongs to the run, whatever the rounding.
+        let last = std.simd.f32x4.splat(if end > offset_first { end } else { offset_first })
+        let start = std.simd.f32x4.splat(offset_first)
+        let corners = triangle.corners(noise)
+        let at = first
+        while at < columns.count {
+            let offset = std.simd.f32x4.load_slice(columns.offsets, at)
+            let is_inside = offset <= last
+            let along = (offset - start) * scales
+            let value = corner_values(corners[0], along) + corner_values(corners[1], along) + corner_values(corners[2], along)
+            let before = std.simd.f32x4.load_slice(sums, at)
+            std.simd.f32x4.store_slice(std.simd.f32x4.select(is_inside, std.simd.f32x4.fma(value, factor, before), before), mut sums, at)
+            let inside = is_inside.bitmask().to_u64()
+            if inside != 15 {
+                at += std.u64.popcount(inside)
+                break
+            }
+            at += 4
+        }
+        first = at
+    }
+}
+
+@inline @overflow(wrap)
+priv fn SimplexTriangle.corners(triangle: SimplexTriangle, noise: PerlinNoise) -> [SimplexCorner; 3] {
+    let offset_x: i32 = if triangle.is_right { 1 } else { 0 }
+    let offset_z = 1 - offset_x
+    let x = triangle.cell_x
+    let z = triangle.cell_z
+    [
+        simplex_corner(noise, x, z, triangle.x, triangle.z)
+        simplex_corner(noise, x + offset_x, z + offset_z,
+            triangle.x - offset_x.to_f64() + SIMPLEX_UNSKEW, triangle.z - offset_z.to_f64() + SIMPLEX_UNSKEW)
+        simplex_corner(noise, x + 1, z + 1, triangle.x - 1.0 + 2.0 * SIMPLEX_UNSKEW, triangle.z - 1.0 + 2.0 * SIMPLEX_UNSKEW)
+    ]
+}
+
+/// What a lattice corner adds along a row: the fourth power of `falloff - x * x`, if that is positive,
+/// times `slope * x + base`.
+@derive(Copy)
+priv struct SimplexCorner { x: f32, falloff: f32, slope: f32, base: f32 }
+
+@inline @overflow(wrap)
+priv fn simplex_corner(noise: PerlinNoise, cell_x: i32, cell_z: i32, x: f64, z: f64) -> SimplexCorner {
+    let gradient = noise.d[noise.d[cell_z.to_u8()] + cell_x.to_u8()] % 12
+    SimplexCorner {
+        x: x.to_f32()
+        falloff: (0.5 - z * z).to_f32()
+        slope: GRADIENT_X[gradient].to_f32()
+        base: (GRADIENT_Y[gradient] * z).to_f32()
+    }
+}
+
+@inline(always)
+priv fn corner_values(corner: SimplexCorner, along: simd<f32, 4>) -> simd<f32, 4> {
+    let x = along + std.simd.f32x4.splat(corner.x)
+    let falloff = std.simd.f32x4.splat(corner.falloff) - x * x
+    let zero = std.simd.f32x4.splat(0.0)
+    let positive = std.simd.f32x4.select(falloff > zero, falloff, zero)
+    let squared = positive * positive
+    squared * squared * std.simd.f32x4.fma(std.simd.f32x4.splat(corner.slope), x, std.simd.f32x4.splat(corner.base))
+}
+
+/// The lowest and highest value that something can have.
+@derive(Copy)
+struct Bounds64 { min: f64, max: f64 }
+
+@inline(always)
+priv fn bounds_around(value: f64, error: f64) -> Bounds64 { Bounds64 { min: value - error, max: value + error } }
+
+/// Bounds for a climate.
+@derive(Copy)
+struct BetaClimateBounds { temperature: Bounds64, humidity: Bounds64 }
+
+/// How far the detail noise can be from zero: the amplitudes are 0.55 and 1.1.
+priv const BETA_DETAIL_MAX: f64 = 1.65 * SIMPLEX_MAX
+/// The error of a sampled detail noise.
+priv const BETA_DETAIL_ERROR: f64 = 1.65 * BETA_ROW_ERROR
+/// The errors of the values in a `BetaClimateRow`, whose amplitudes add up to 8.25.
+priv const BETA_CLIMATE_ERROR: f64 = 8.25 * BETA_ROW_ERROR
+
+/// The climate at a column of the row, for detail noise from `detail - detail_error` to
+/// `detail + detail_error`. See `BetaBiomeNoise.sample_climate`.
+@inline
+fn BetaClimateRow.bounds(row: BetaClimateRow, i: u64, detail: f64, detail_error: f64) -> BetaClimateBounds {
+    let detail_value = detail * 1.1 + 0.5
+    let coldness = 1.0 - ((row.temperature[i].to_f64() * 0.15 + 0.7) * 0.99 + detail_value * 0.01)
+    let coldness_error = BETA_CLIMATE_ERROR * 0.15 + detail_error * 0.011
+    let humidity = (row.humidity[i].to_f64() * 0.15 + 0.5) * 0.998 + detail_value * 0.002
+    let humidity_error = BETA_CLIMATE_ERROR * 0.15 + detail_error * 0.0022
+    // The temperature is a parabola of the coldness, with its top where that is zero.
+    let distance = if coldness < 0.0 { -coldness } else { coldness }
+    let nearest = if distance > coldness_error { distance - coldness_error } else { 0.0 }
+    let farthest = distance + coldness_error
+    BetaClimateBounds {
+        temperature: Bounds64 { min: clamp(1.0 - farthest * farthest, 0.0, 1.0), max: clamp(1.0 - nearest * nearest, 0.0, 1.0) }
+        humidity: Bounds64 { min: clamp(humidity - humidity_error, 0.0, 1.0), max: clamp(humidity + humidity_error, 0.0, 1.0) }
+    }
+}
+
+/// More than the rounding of a climate that is computed in 32 bits, times 63.
+priv const BETA_TABLE_ERROR: f64 = 0.0001
+
+/// The first and last entry of the biome table on each axis that a climate can be in.
+@derive(Copy)
+priv struct BetaTableCells { first_t: i32, last_t: i32, first_h: i32, last_h: i32 }
+
+priv fn BetaClimateBounds.table_cells(climate: BetaClimateBounds) -> BetaTableCells {
+    BetaTableCells {
+        first_t: (climate.temperature.min * 63.0 - BETA_TABLE_ERROR).to_i32()
+        last_t: (climate.temperature.max * 63.0 + BETA_TABLE_ERROR).to_i32()
+        first_h: (climate.humidity.min * 63.0 - BETA_TABLE_ERROR).to_i32()
+        last_h: (climate.humidity.max * 63.0 + BETA_TABLE_ERROR).to_i32()
+    }
+}
+
+/// The biome that all the entries have, or `None` if there are several.
+@inline
+priv fn BetaTableCells.biome(cells: BetaTableCells) -> Option<i32> {
+    let biome = BETA_BIOME_TABLE[(cells.first_h * 64 + cells.first_t).to_u64()]
+    // Most often, the opposite corner tells already.
+    if BETA_BIOME_TABLE[(cells.last_h * 64 + cells.last_t).to_u64()] != biome { return .None }
+    for h in cells.first_h..=cells.last_h {
+        for t in cells.first_t..=cells.last_t {
+            if BETA_BIOME_TABLE[(h * 64 + t).to_u64()] != biome { return .None }
+        }
+    }
+    .Some(BETA_BIOMES[biome])
+}
+
+/// The ocean that all the entries have, or `None` if they are at the border, which is at a temperature
+/// of 0.5.
+@inline
+priv fn BetaTableCells.ocean(cells: BetaTableCells) -> Option<i32> {
+    if cells.last_t < 31 { return .Some(Biome.FROZEN_OCEAN) }
+    if cells.first_t > 31 { return .Some(Biome.OCEAN) }
+    .None
+}
+
+// ── Terrain ────────────────────────────────────────────────────────────────────
+
+/// The noises of a Beta column that decide whether it is above sea level. The last three have a value at
+/// both cell heights around it.
+@derive(Copy, Eq)
+priv enum BetaPart { Scale, Depth, Low, High, Selector }
+
+priv const BETA_PARTS: [(BetaPart, u64); 8] = [
+    (BetaPart.Scale, 0), (BetaPart.Depth, 0), (BetaPart.Selector, 0), (BetaPart.Selector, 1)
+    (BetaPart.Low, 0), (BetaPart.Low, 1), (BetaPart.High, 0), (BetaPart.High, 1)
+]
+
+/// One of the parts for a row of columns.
+struct BetaPartRow {
+    octaves: Vec<GridOctave>
+    /// The octaves before this one are left out of the row.
+    octave_first: u64
+    /// Of those, the ones from here on are worth adding to a cell that the row doesn't decide.
+    octave_refined: u64
+    values: Vec<f32>
+    /// How many of the columns before each one need the values, and in total. Empty if all do.
+    needed: Vec<u32>
+    /// How far the values can be off without and with the refinement.
+    error: f64
+    error_refined: f64
+}
+
+struct BetaTerrainRow { parts: Vec<BetaPartRow> }
+
+/// Prepares rows of terrain noise columns at `x + i * step`.
+fn new_beta_terrain_row(surface: BetaSurfaceNoise, x: f64, step: f64, count: u64, lacunarity_max: f64) -> BetaTerrainRow {
+    let columns: Vec<f64> = Vec.with_capacity(count)
+    for i in 0..count { columns.push(x + i.to_f64() * step) }
+    let row = BetaTerrainRow { parts: Vec.with_capacity(BETA_PARTS.len) }
+    for (part, level) in BETA_PARTS {
+        row.parts.push(match part {
+            .Scale => new_beta_part_row(surface.continent_scale, part, [], level, columns, step, std.f64.INFINITY)
+            .Depth => new_beta_part_row(surface.continent_depth, part, [], level, columns, step, std.f64.INFINITY)
+            .Low => new_beta_part_row(surface.octaves_min, part, surface.levels_min, level, columns, step, lacunarity_max)
+            .High => new_beta_part_row(surface.octaves_max, part, surface.levels_max, level, columns, step, lacunarity_max)
+            .Selector => new_beta_part_row(surface.octaves_main, part, surface.levels_main, level, columns, step, lacunarity_max)
+        })
+    }
+    row
+}
+
+/// The smallest amplitudes that are worth adding to an undecided cell.
+priv fn BetaPart.amplitude_min(part: BetaPart) -> f64 {
+    match part {
+        .Scale => 8.0
+        .Depth => 32.0
+        .Low | .High => 64.0
+        .Selector => 1.0
+    }
+}
+
+/// Octaves whose lattice cells are smaller than this many columns are left out of a row. The lower and the
+/// upper noise have the most octaves, of which each cell needs only some.
+priv fn BetaPart.run_min(part: BetaPart) -> f64 {
+    match part {
+        .Scale | .Depth | .Selector => 1.4
+        .Low | .High => 2.8
+    }
+}
+
+priv fn new_beta_part_row(noise: OctaveNoise, part: BetaPart, levels: [[BetaLevel; 2]], level: u64, columns: [f64], step: f64, lacunarity_max: f64) -> BetaPartRow {
+    let row = BetaPartRow {
+        octaves: Vec.new(), octave_first: noise.octaves.len(), octave_refined: noise.octaves.len()
+        values: Vec.filled(columns.len(), 0.0f32), needed: Vec.new(), error: 0.0, error_refined: 0.0
+    }
+    // From one octave to the next, the lattice cells and the amplitudes get larger.
+    for i in 0..noise.octaves.len() {
+        let lacunarity = noise.octaves[i].lacunarity
+        let amplitude = noise.octaves[i].amplitude
+        if lacunarity > lacunarity_max { continue }
+        let reach = amplitude * (if levels.len() > 0 { BETA_LEVEL_MAX } else { 1.0 })
+        let is_refined = amplitude >= part.amplitude_min()
+        if is_refined && row.octave_refined > i { row.octave_refined = i }
+        if lacunarity * step * part.run_min() <= 1.0 {
+            if row.octave_first > i { row.octave_first = i }
+            let gradients = if levels.len() > 0 {
+                level_gradients(.Xz, levels[i][level].cell, levels[i][level].part, levels[i][level].blend)
+            } else {
+                // These are always sampled at the lattice origin.
+                level_gradients(.Xz, 0, 0.0, 0.0)
+            }
+            row.octaves.push(new_grid_octave(noise.octaves[i], gradients, 1.0, columns))
+            row.error += reach * BETA_ROW_ERROR
+            row.error_refined += reach * BETA_ROW_ERROR
+        } else {
+            row.error += reach
+            row.error_refined += if is_refined { reach * BETA_ROW_ERROR } else { reach }
+        }
+    }
+    row
+}
+
+priv fn BetaPartRow.sample(mut row: BetaPartRow, noise: OctaveNoise, z: f64) {
+    std.slice.fill(mut row.values, 0.0)
+    for i in 0..row.octaves.len() {
+        let octave = row.octave_first + i
+        add_grid_row(mut row.octaves[i], mut row.values, noise.octaves[octave], z, noise.octaves[octave].amplitude, row.needed)
+    }
+}
+
+/// Finds out which columns need the lower or the upper noise in `part`, from the `selector` between them.
+/// Beyond 10 or -10, it takes all of one of them.
+priv fn BetaTerrainRow.set_needed(mut row: BetaTerrainRow, part: u64, selector: u64, is_upper: bool) {
+    let limit = (10.0 + row.parts[selector].error).to_f32()
+    let sign: f32 = if is_upper { -1.0 } else { 1.0 }
+    let count: u32 = 0
+    let columns = row.parts[selector].values.len()
+    row.parts[part].needed.clear()
+    for i in 0..columns {
+        row.parts[part].needed.push(count)
+        count += if row.parts[selector].values[i] * sign < limit { 1 } else { 0 }
+    }
+    row.parts[part].needed.push(count)
+}
+
+/// What the octaves that the row leaves out, but that are worth it, add at a position.
+priv fn BetaPartRow.rest(row: BetaPartRow, noise: OctaveNoise, levels: [[BetaLevel; 2]], level: u64, x: f64, z: f64) -> f64 {
+    let sum = 0.0
+    for i in row.octave_refined..row.octave_first {
+        let f = noise.octaves[i].lacunarity
+        let at = if levels.len() > 0 { levels[i][level] } else { BetaLevel {} }
+        sum += noise.octaves[i].amplitude * noise.octaves[i].sample_beta_level(at, x * f, z * f)
+    }
+    sum
+}
+
+/// Samples the row at `z`.
+fn BetaTerrainRow.sample(mut row: BetaTerrainRow, surface: BetaSurfaceNoise, z: f64) {
+    for i in 0..BETA_PARTS.len {
+        let level = BETA_PARTS[i].1
+        match BETA_PARTS[i].0 {
+            .Scale => row.parts[i].sample(surface.continent_scale, z)
+            .Depth => row.parts[i].sample(surface.continent_depth, z)
+            .Low => {
+                row.set_needed(i, 2 + level, false)
+                row.parts[i].sample(surface.octaves_min, z)
+            }
+            .High => {
+                row.set_needed(i, 2 + level, true)
+                row.parts[i].sample(surface.octaves_max, z)
+            }
+            .Selector => row.parts[i].sample(surface.octaves_main, z)
+        }
+    }
+}
+
+/// Bounds for the parts of a column, in the order of `BETA_PARTS`.
+fn BetaTerrainRow.column(row: BetaTerrainRow, i: u64) -> [Bounds64; 8] {
+    let bounds: [Bounds64; 8] = [Bounds64 { min: 0.0, max: 0.0 }; 8]
+    for k in 0..8u64 { bounds[k] = bounds_around(row.parts[k].values[i].to_f64(), row.parts[k].error) }
+    bounds
+}
+
+/// Closer bounds than those of `column`, for the column at `x` in the row at `z`.
+fn BetaTerrainRow.column_refined(row: BetaTerrainRow, surface: BetaSurfaceNoise, i: u64, x: f64, z: f64) -> [Bounds64; 8] {
+    let bounds: [Bounds64; 8] = [Bounds64 { min: 0.0, max: 0.0 }; 8]
+    for k in 0..8u64 {
+        let level = BETA_PARTS[k].1
+        // Beyond 10 or -10, the selector takes all of the upper or of the lower noise.
+        let is_unused = match BETA_PARTS[k].0 {
+            .Low => bounds[2 + level].min > 10.0
+            .High => bounds[2 + level].max < -10.0
+            _ => false
+        }
+        if is_unused { continue }
+        let rest = match BETA_PARTS[k].0 {
+            .Scale => row.parts[k].rest(surface.continent_scale, [], level, x, z)
+            .Depth => row.parts[k].rest(surface.continent_depth, [], level, x, z)
+            .Low => row.parts[k].rest(surface.octaves_min, surface.levels_min, level, x, z)
+            .High => row.parts[k].rest(surface.octaves_max, surface.levels_max, level, x, z)
+            .Selector => row.parts[k].rest(surface.octaves_main, surface.levels_main, level, x, z)
+        }
+        bounds[k] = bounds_around(row.parts[k].values[i].to_f64() + rest, row.parts[k].error_refined)
+    }
+    bounds
+}
+
+/// More than the rounding of a density, and of what is interpolated from densities.
+priv const BETA_DENSITY_ERROR: f64 = 0.0001
+
+/// Whether a column is above sea level, or `None` if the bounds don't tell. See `BetaColumn.density`,
+/// which this follows with the lowest and highest value of every step.
+fn is_beta_land(column: [Bounds64; 8], climate: BetaClimateBounds) -> Option<bool> {
+    let relief = relief_bounds(column[0], climate)
+    let height = height_bounds(column[1])
+    let surface = Bounds64 { min: 8.5 + height.min * 4.25, max: 8.5 + height.max * 4.25 }
+    // Low land has no relief.
+    if height.min < 0.0 { relief.min = 0.5 }
+    if height.max < 0.0 { relief.max = 0.5 }
+    let weights: [f64; 2] = [0.125, 0.875]
+    let min = 0.0
+    let max = 0.0
+    for i in 0..2u64 {
+        let level = i.to_f64() + 7.0
+        let blend = blend_bounds(column[4 + i], column[6 + i], column[2 + i])
+        min += weights[i] * (blend.min + lift((surface.min - level) * 12.0, relief.max, relief.min))
+        max += weights[i] * (blend.max + lift((surface.max - level) * 12.0, relief.min, relief.max))
+    }
+    if min > BETA_DENSITY_ERROR { return .Some(true) }
+    if max < -BETA_DENSITY_ERROR { return .Some(false) }
+    .None
+}
+
+/// What the distance to the surface adds to the density: a height above the level divided by the first
+/// relief, or one below it divided by the second.
+@inline(always)
+priv fn lift(height: f64, relief_above: f64, relief_below: f64) -> f64 {
+    if height > 0.0 { height * 4.0 / relief_above } else { height / relief_below }
+}
+
+@inline
+priv fn relief_bounds(scale: Bounds64, climate: BetaClimateBounds) -> Bounds64 {
+    let dry_max = 1.0 - climate.temperature.min * climate.humidity.min
+    let dry_min = 1.0 - climate.temperature.max * climate.humidity.max
+    let min = (scale.min + 256.0) / 512.0 * (1.0 - dry_max * dry_max * (dry_max * dry_max))
+    let max = (scale.max + 256.0) / 512.0 * (1.0 - dry_min * dry_min * (dry_min * dry_min))
+    Bounds64 { min: clamp(min, 0.0, 1.0) + 0.5, max: clamp(max, 0.0, 1.0) + 0.5 }
+}
+
+@inline
+priv fn height_bounds(depth: Bounds64) -> Bounds64 {
+    let first = folded_depth(depth.min)
+    let last = folded_depth(depth.max)
+    // The fold is at zero.
+    let min = if depth.min < 0.0 && depth.max > 0.0 { 0.0 } else if first < last { first } else { last }
+    Bounds64 { min: beta_height(min), max: beta_height(if first < last { last } else { first }) }
+}
+
+@inline(always)
+priv fn folded_depth(depth: f64) -> f64 { if depth < 0.0 { depth * -0.3 / 8000.0 } else { depth / 8000.0 } }
+
+/// Rises with the depth.
+@inline(always)
+priv fn beta_height(depth: f64) -> f64 {
+    let height = depth * 3.0 - 2.0
+    if height < 0.0 { height / 2.0 / 1.4 / 2.0 } else { clamp(height, 0.0, 1.0) / 8.0 }
+}
+
+@inline
+priv fn blend_bounds(low: Bounds64, high: Bounds64, selector: Bounds64) -> Bounds64 {
+    let from = clamp((selector.min / 10.0 + 1.0) / 2.0, 0.0, 1.0)
+    let to = clamp((selector.max / 10.0 + 1.0) / 2.0, 0.0, 1.0)
+    // A blend is linear in the selector, so that its extremes are at the ends.
+    let min_from = lerp(from, low.min, high.min)
+    let min_to = lerp(to, low.min, high.min)
+    let max_from = lerp(from, low.max, high.max)
+    let max_to = lerp(to, low.max, high.max)
+    Bounds64 { min: (if min_from < min_to { min_from } else { min_to }) / 512.0, max: (if max_from > max_to { max_from } else { max_to }) / 512.0 }
+}

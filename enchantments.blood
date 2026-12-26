@@ -1,0 +1,446 @@
+/// Which enchantments an item can get, and how the enchanting levels choose between them.
+namespace cubiomes
+
+@derive(Copy, Eq, Ord)
+pub enum Enchantment {
+    // Armor.
+    Protection, FireProtection, BlastProtection, ProjectileProtection, Respiration, AquaAffinity, Thorns, SwiftSneak
+    FeatherFalling, DepthStrider, FrostWalker, SoulSpeed
+    // Swords.
+    Sharpness, Smite, BaneOfArthropods, Knockback, FireAspect, Looting, SweepingEdge
+    // Tools.
+    Efficiency, SilkTouch, Fortune
+    // Fishing rods.
+    LuckOfTheSea, Lure
+    // Bows.
+    Power, Punch, Flame, Infinity
+    // Crossbows.
+    QuickCharge, Multishot, Piercing
+    // Tridents.
+    Impaling, Riptide, Loyalty, Channeling
+    // Maces.
+    Density, Breach, WindBurst
+    // Any item.
+    Mending, Unbreaking, CurseOfVanishing, CurseOfBinding
+    // Spears, from 1.21.11.
+    Lunge
+}
+
+@derive(Copy, Eq)
+pub struct EnchantmentLevel {
+    pub enchantment: Enchantment
+    pub level: i32
+}
+
+/// What decides which enchantments fit an item.
+@derive(Copy, Eq)
+pub enum ItemClass {
+    Other, Helmet, Chestplate, Leggings, Boots, Sword, Pickaxe, Shovel, Axe, Hoe, FishingRod, Bow, Crossbow, Trident, Mace, Book
+    Spear
+}
+
+/// The enchanting levels at which an enchantment is offered: from `min + min_step * (level - 1)` to
+/// `max + max_step * (level - 1)`.
+@derive(Copy)
+priv struct EnchantmentRule {
+    level_max: i32
+    /// The weight in the choice between the enchantments that are offered.
+    weight: i32
+    min: i32
+    min_step: i32 = 0
+    max: i32
+    max_step: i32 = 0
+}
+
+pub fn Enchantment.name(enchantment: Enchantment) -> str {
+    match enchantment {
+        .Protection => "protection"
+        .FireProtection => "fire_protection"
+        .BlastProtection => "blast_protection"
+        .ProjectileProtection => "projectile_protection"
+        .Respiration => "respiration"
+        .AquaAffinity => "aqua_affinity"
+        .Thorns => "thorns"
+        .SwiftSneak => "swift_sneak"
+        .FeatherFalling => "feather_falling"
+        .DepthStrider => "depth_strider"
+        .FrostWalker => "frost_walker"
+        .SoulSpeed => "soul_speed"
+        .Sharpness => "sharpness"
+        .Smite => "smite"
+        .BaneOfArthropods => "bane_of_arthropods"
+        .Knockback => "knockback"
+        .FireAspect => "fire_aspect"
+        .Looting => "looting"
+        .SweepingEdge => "sweeping_edge"
+        .Efficiency => "efficiency"
+        .SilkTouch => "silk_touch"
+        .Fortune => "fortune"
+        .LuckOfTheSea => "luck_of_the_sea"
+        .Lure => "lure"
+        .Power => "power"
+        .Punch => "punch"
+        .Flame => "flame"
+        .Infinity => "infinity"
+        .QuickCharge => "quick_charge"
+        .Multishot => "multishot"
+        .Piercing => "piercing"
+        .Impaling => "impaling"
+        .Riptide => "riptide"
+        .Loyalty => "loyalty"
+        .Channeling => "channeling"
+        .Density => "density"
+        .Breach => "breach"
+        .WindBurst => "wind_burst"
+        .Mending => "mending"
+        .Unbreaking => "unbreaking"
+        .CurseOfVanishing => "curse_of_vanishing"
+        .CurseOfBinding => "curse_of_binding"
+        .Lunge => "lunge"
+    }
+}
+
+/// The enchantment with a resource id, with or without the `minecraft` namespace. The names of the
+/// curses and `sweeping`, the id of sweeping edge before 1.20.5, are accepted as well.
+pub fn Enchantment.parse(id: str) -> Option<Enchantment> {
+    let name = without_namespace(id)
+    let wanted = match name {
+        "sweeping" => "sweeping_edge"
+        "binding_curse" => "curse_of_binding"
+        "vanishing_curse" => "curse_of_vanishing"
+        _ => name
+    }
+    for enchantment in ENCHANTMENTS {
+        if enchantment.name() == wanted { return .Some(enchantment) }
+    }
+    .None
+}
+
+/// The highest level that the game gives to the enchantment.
+pub fn Enchantment.level_max(enchantment: Enchantment) -> i32 { rule_of(enchantment).level_max }
+
+/// Whether an enchanting table never offers the enchantment.
+pub fn Enchantment.is_treasure(enchantment: Enchantment) -> bool {
+    match enchantment {
+        .Mending | .CurseOfBinding | .CurseOfVanishing | .FrostWalker | .SoulSpeed | .SwiftSneak | .WindBurst => true
+        _ => false
+    }
+}
+
+/// Whether an item can't have both enchantments. An enchantment excludes itself. Since 1.21, all the
+/// enchantments that raise damage against some or all targets exclude each other.
+pub fn Enchantment.excludes(first: Enchantment, second: Enchantment, version: Version) -> bool {
+    if first == second { return true }
+    if version >= Version.V1_21_1 && first.raises_damage() && second.raises_damage() { return true }
+    first.excludes_ordered(second) || second.excludes_ordered(first)
+}
+
+priv fn Enchantment.excludes_ordered(first: Enchantment, second: Enchantment) -> bool {
+    match first {
+        .Protection | .FireProtection | .BlastProtection | .ProjectileProtection => match second {
+            .Protection | .FireProtection | .BlastProtection | .ProjectileProtection => true
+            _ => false
+        }
+        .Sharpness | .Smite | .BaneOfArthropods => match second {
+            .Sharpness | .Smite | .BaneOfArthropods => true
+            _ => false
+        }
+        .SilkTouch => match second {
+            .Fortune | .LuckOfTheSea | .Looting => true
+            _ => false
+        }
+        .Riptide => match second {
+            .Channeling | .Loyalty => true
+            _ => false
+        }
+        .DepthStrider => second == Enchantment.FrostWalker
+        .Mending => second == Enchantment.Infinity
+        .Piercing => second == Enchantment.Multishot
+        .Density => second == Enchantment.Breach
+        _ => false
+    }
+}
+
+priv fn Enchantment.raises_damage(enchantment: Enchantment) -> bool {
+    match enchantment {
+        .Sharpness | .Smite | .BaneOfArthropods | .Impaling | .Density | .Breach => true
+        _ => false
+    }
+}
+
+/// The class of the item with the given resource id.
+pub fn ItemClass.of(item: str) -> ItemClass {
+    let name = without_namespace(item)
+    for (suffix, class) in ITEM_CLASS_SUFFIXES {
+        if name.ends_with(suffix) { return class }
+    }
+    match name {
+        "fishing_rod" => .FishingRod
+        "crossbow" => .Crossbow
+        "trident" => .Trident
+        "bow" => .Bow
+        "book" => .Book
+        "mace" => .Mace
+        _ => .Other
+    }
+}
+
+/// Whether the enchantment fits the item. `is_forced` also allows what an enchanting table doesn't
+/// offer but an anvil accepts, such as sharpness on an axe.
+fn Enchantment.fits(enchantment: Enchantment, class: ItemClass, is_forced: bool) -> bool {
+    if class == ItemClass.Book { return true }
+    match enchantment {
+        .CurseOfVanishing | .Unbreaking | .Mending => true
+        .Thorns => class == ItemClass.Chestplate || is_forced && class.is_armor()
+        .CurseOfBinding | .Protection | .FireProtection | .BlastProtection | .ProjectileProtection => class.is_armor()
+        .Respiration | .AquaAffinity => class == ItemClass.Helmet
+        .FeatherFalling | .DepthStrider | .FrostWalker | .SoulSpeed => class == ItemClass.Boots
+        .SwiftSneak => class == ItemClass.Leggings
+        .Sharpness | .Smite | .BaneOfArthropods => class.is_blade() || is_forced && class == ItemClass.Axe
+        .Knockback | .FireAspect | .Looting => class.is_blade()
+        .SweepingEdge => class == ItemClass.Sword
+        .Efficiency | .SilkTouch | .Fortune => class.is_tool()
+        .Power | .Punch | .Flame | .Infinity => class == ItemClass.Bow
+        .Multishot | .QuickCharge | .Piercing => class == ItemClass.Crossbow
+        .LuckOfTheSea | .Lure => class == ItemClass.FishingRod
+        .Impaling | .Riptide | .Loyalty | .Channeling => class == ItemClass.Trident
+        .Density | .Breach | .WindBurst => class == ItemClass.Mace
+        .Lunge => class == ItemClass.Spear
+    }
+}
+
+priv fn ItemClass.is_armor(class: ItemClass) -> bool {
+    match class {
+        .Helmet | .Chestplate | .Leggings | .Boots => true
+        _ => false
+    }
+}
+
+priv fn ItemClass.is_blade(class: ItemClass) -> bool { class == ItemClass.Sword || class == ItemClass.Spear }
+
+priv fn ItemClass.is_tool(class: ItemClass) -> bool {
+    match class {
+        .Pickaxe | .Shovel | .Axe | .Hoe => true
+        _ => false
+    }
+}
+
+/// How well an item takes enchantments: a higher number gives better ones at the same level.
+fn enchantability(item: str) -> i32 {
+    let name = without_namespace(item)
+    let is_armor = ItemClass.of(name).is_armor()
+    if name.starts_with("leather_") && is_armor { return 15 }
+    let is_equipment = is_armor || ItemClass.of(name).is_tool() || ItemClass.of(name) == ItemClass.Sword
+    if !is_equipment { return 1 }
+    if name.starts_with("iron_") { return if is_armor { 9 } else { 14 } }
+    if name.starts_with("golden_") { return if is_armor { 25 } else { 22 } }
+    if name.starts_with("diamond_") { return 10 }
+    1
+}
+
+/// The enchantments that loot can put on an item, in the order in which the game chooses from them.
+/// The enchantments that only their own loot tables give, such as soul speed, are not among them.
+fn loot_enchantments(version: Version, class: ItemClass, is_forced: bool, has_treasure: bool) -> Vec<Enchantment> {
+    // Up to 1.20 the order is that of the game's registry, and since then that of a tag.
+    let is_registry_order = version <= Version.V1_20
+    let order: Vec<Enchantment> = Vec.new()
+    add_enchantments(mut order, ARMOR_ORDER)
+    if is_registry_order {
+        order.push(.FrostWalker)
+        order.push(.CurseOfBinding)
+    }
+    add_enchantments(mut order, TOOL_ORDER)
+    if version >= Version.V1_14 { add_enchantments(mut order, [Enchantment.Multishot, Enchantment.QuickCharge, Enchantment.Piercing]) }
+    if is_registry_order {
+        add_enchantments(mut order, [Enchantment.Mending, Enchantment.CurseOfVanishing])
+    } else {
+        add_enchantments(mut order, [Enchantment.Density, Enchantment.Breach])
+        if version >= Version.V1_21_11 { order.push(.Lunge) }
+        add_enchantments(mut order, TREASURE_ORDER)
+    }
+    order.retain({ enchantment => enchantment.fits(class, is_forced) && (has_treasure || !enchantment.is_treasure()) })
+    order
+}
+
+priv fn add_enchantments(mut order: Vec<Enchantment>, more: [Enchantment]) {
+    for enchantment in more { order.push(enchantment) }
+}
+
+/// One of the enchantments that an enchanting level offers.
+@derive(Copy)
+struct EnchantmentOffer {
+    pub choice: EnchantmentLevel
+    pub weight: i32
+    /// The sum of the weights of the offers before this one.
+    pub weight_before: u64
+    /// Bit n is set if this offer excludes the n-th offer of the same enchanting level.
+    pub excluded: u64
+}
+
+/// What one enchanting level offers.
+struct EnchantmentOffers {
+    pub all: Vec<EnchantmentOffer>
+    /// The number of every offer, repeated as many times as its weight.
+    pub picks: Vec<u8>
+}
+
+/// The number of the offer at the given position, if each of those that are not in the mask is as wide as
+/// its weight.
+@inline
+fn EnchantmentOffers.choose(offers: EnchantmentOffers, unavailable: u64, position: u64) -> u64 {
+    // Where the position would be with the unavailable offers in between.
+    let whole = position
+    let left = unavailable
+    while left != 0 {
+        let offer = offers.all[std.u64.trailing_zeros(left)]
+        if offer.weight_before > whole { break }
+        whole += offer.weight.to_u64()
+        left &= left - 1
+    }
+    offers.picks[whole].to_u64()
+}
+
+/// The sum of the weights of the offers in the mask.
+@inline
+fn EnchantmentOffers.weight_of(offers: EnchantmentOffers, mask: u64) -> i32 {
+    let sum: i32 = 0
+    let left = mask
+    while left != 0 {
+        sum += offers.all[std.u64.trailing_zeros(left)].weight
+        left &= left - 1
+    }
+    sum
+}
+
+/// What the enchanting levels up to `level_max` offer from the given enchantments: each at the highest
+/// level that is within reach. The levels below `level_min` are left empty.
+fn enchantment_offers(enchantments: [Enchantment], level_min: u64, level_max: u64, version: Version) -> Vec<EnchantmentOffers>
+// Every bit of the masks needs a place.
+requires enchantments.len() <= 64 {
+    let rules: Vec<EnchantmentRule> = Vec.with_capacity(enchantments.len())
+    // Bit n is set if the enchantment excludes the n-th one.
+    let exclusions: Vec<u64> = Vec.with_capacity(enchantments.len())
+    for i in 0..enchantments.len() {
+        rules.push(rule_of(enchantments[i]))
+        let excluded: u64 = 0
+        for j in 0..enchantments.len() {
+            if enchantments[i].excludes(enchantments[j], version) { excluded |= 1u64 << j }
+        }
+        exclusions.push(excluded)
+    }
+    let offers_by_level: Vec<EnchantmentOffers> = Vec.with_capacity(level_max + 1)
+    for enchanting_level in 0..=level_max {
+        if enchanting_level < level_min {
+            offers_by_level.push(EnchantmentOffers { all: Vec.new(), picks: Vec.new() })
+            continue
+        }
+        let offers: Vec<EnchantmentOffer> = Vec.with_capacity(enchantments.len())
+        let picks: Vec<u8> = Vec.new()
+        let offered: u64 = 0
+        for i in 0..enchantments.len() {
+            let level = rules[i].level_max
+            while level >= 1 && !rules[i].is_offered(level, enchanting_level.to_i32()) { level -= 1 }
+            if level < 1 { continue }
+            offered |= 1u64 << i
+            offers.push(EnchantmentOffer { choice: EnchantmentLevel { enchantment: enchantments[i], level }, weight: rules[i].weight, weight_before: picks.len(), excluded: exclusions[i] })
+            for _ in 0..rules[i].weight { picks.push((offers.len() - 1).to_u8()) }
+        }
+        // The masks still count the enchantments that are not offered.
+        for i in 0..offers.len() {
+            let left = offers[i].excluded & offered
+            let excluded: u64 = 0
+            while left != 0 {
+                // The bits below the lowest one that is set.
+                let before = (left ^ (left - 1)) >> 1
+                excluded |= 1u64 << std.u64.popcount(offered & before)
+                left &= left - 1
+            }
+            offers[i].excluded = excluded
+        }
+        offers_by_level.push(EnchantmentOffers { all: offers, picks })
+    }
+    offers_by_level
+}
+
+priv fn EnchantmentRule.is_offered(rule: EnchantmentRule, level: i32, enchanting_level: i32) -> bool {
+    let steps = level - 1
+    rule.min + rule.min_step * steps <= enchanting_level && enchanting_level <= rule.max + rule.max_step * steps
+}
+
+priv fn rule_of(enchantment: Enchantment) -> EnchantmentRule {
+    match enchantment {
+        .Protection => EnchantmentRule { level_max: 4, weight: 10, min: 1, min_step: 11, max: 12, max_step: 11 }
+        .FireProtection => EnchantmentRule { level_max: 4, weight: 5, min: 10, min_step: 8, max: 18, max_step: 8 }
+        .BlastProtection => EnchantmentRule { level_max: 4, weight: 2, min: 5, min_step: 8, max: 13, max_step: 8 }
+        .ProjectileProtection => EnchantmentRule { level_max: 4, weight: 5, min: 3, min_step: 6, max: 9, max_step: 6 }
+        .Respiration => EnchantmentRule { level_max: 3, weight: 2, min: 10, min_step: 10, max: 40, max_step: 10 }
+        .AquaAffinity => EnchantmentRule { level_max: 1, weight: 2, min: 1, max: 41 }
+        .Thorns => EnchantmentRule { level_max: 3, weight: 1, min: 10, min_step: 20, max: 60, max_step: 20 }
+        .SwiftSneak => EnchantmentRule { level_max: 3, weight: 2, min: 25, min_step: 25, max: 75, max_step: 25 }
+        .FeatherFalling => EnchantmentRule { level_max: 4, weight: 5, min: 5, min_step: 6, max: 11, max_step: 6 }
+        .DepthStrider => EnchantmentRule { level_max: 3, weight: 2, min: 10, min_step: 10, max: 25, max_step: 10 }
+        .FrostWalker => EnchantmentRule { level_max: 2, weight: 2, min: 10, min_step: 10, max: 25, max_step: 10 }
+        .SoulSpeed => EnchantmentRule { level_max: 3, weight: 1, min: 10, min_step: 10, max: 25, max_step: 10 }
+        .Sharpness => EnchantmentRule { level_max: 5, weight: 10, min: 1, min_step: 11, max: 21, max_step: 11 }
+        .Smite | .BaneOfArthropods => EnchantmentRule { level_max: 5, weight: 5, min: 5, min_step: 8, max: 25, max_step: 8 }
+        .Knockback => EnchantmentRule { level_max: 2, weight: 5, min: 5, min_step: 20, max: 61, max_step: 10 }
+        .FireAspect => EnchantmentRule { level_max: 2, weight: 2, min: 10, min_step: 20, max: 61, max_step: 10 }
+        .Looting | .Fortune | .LuckOfTheSea | .Lure =>
+            EnchantmentRule { level_max: 3, weight: 2, min: 15, min_step: 9, max: 61, max_step: 10 }
+        .SweepingEdge => EnchantmentRule { level_max: 3, weight: 2, min: 5, min_step: 9, max: 20, max_step: 9 }
+        .Efficiency => EnchantmentRule { level_max: 5, weight: 10, min: 1, min_step: 10, max: 61, max_step: 10 }
+        .SilkTouch => EnchantmentRule { level_max: 1, weight: 1, min: 15, max: 61 }
+        .Power => EnchantmentRule { level_max: 5, weight: 10, min: 1, min_step: 10, max: 16, max_step: 10 }
+        .Punch => EnchantmentRule { level_max: 2, weight: 2, min: 12, min_step: 20, max: 37, max_step: 20 }
+        .Flame | .Multishot => EnchantmentRule { level_max: 1, weight: 2, min: 20, max: 50 }
+        .Infinity => EnchantmentRule { level_max: 1, weight: 1, min: 20, max: 50 }
+        .QuickCharge => EnchantmentRule { level_max: 3, weight: 5, min: 12, min_step: 20, max: 50 }
+        .Piercing => EnchantmentRule { level_max: 4, weight: 10, min: 1, min_step: 10, max: 50 }
+        .Impaling => EnchantmentRule { level_max: 5, weight: 2, min: 1, min_step: 8, max: 21, max_step: 8 }
+        .Riptide => EnchantmentRule { level_max: 3, weight: 2, min: 17, min_step: 7, max: 50 }
+        .Loyalty => EnchantmentRule { level_max: 3, weight: 5, min: 12, min_step: 7, max: 50 }
+        .Channeling | .CurseOfVanishing | .CurseOfBinding => EnchantmentRule { level_max: 1, weight: 1, min: 25, max: 50 }
+        .Density => EnchantmentRule { level_max: 5, weight: 5, min: 5, min_step: 8, max: 25, max_step: 8 }
+        .Breach => EnchantmentRule { level_max: 4, weight: 2, min: 15, min_step: 9, max: 65, max_step: 9 }
+        .WindBurst => EnchantmentRule { level_max: 3, weight: 2, min: 15, min_step: 9, max: 65, max_step: 9 }
+        .Mending => EnchantmentRule { level_max: 1, weight: 2, min: 25, max: 75 }
+        .Unbreaking => EnchantmentRule { level_max: 3, weight: 5, min: 5, min_step: 8, max: 61, max_step: 10 }
+        .Lunge => EnchantmentRule { level_max: 3, weight: 5, min: 5, min_step: 8, max: 25, max_step: 8 }
+    }
+}
+
+priv const ITEM_CLASS_SUFFIXES: [(str, ItemClass); 10] = [
+    ("_spear", ItemClass.Spear), ("_pickaxe", ItemClass.Pickaxe), ("_axe", ItemClass.Axe), ("_shovel", ItemClass.Shovel)
+    ("_hoe", ItemClass.Hoe), ("_sword", ItemClass.Sword), ("_helmet", ItemClass.Helmet), ("_chestplate", ItemClass.Chestplate)
+    ("_leggings", ItemClass.Leggings), ("_boots", ItemClass.Boots)
+]
+
+priv const ARMOR_ORDER: [Enchantment; 9] = [
+    Enchantment.Protection, Enchantment.FireProtection, Enchantment.FeatherFalling, Enchantment.BlastProtection
+    Enchantment.ProjectileProtection, Enchantment.Respiration, Enchantment.AquaAffinity, Enchantment.Thorns
+    Enchantment.DepthStrider
+]
+
+priv const TOOL_ORDER: [Enchantment; 21] = [
+    Enchantment.Sharpness, Enchantment.Smite, Enchantment.BaneOfArthropods, Enchantment.Knockback, Enchantment.FireAspect
+    Enchantment.Looting, Enchantment.SweepingEdge, Enchantment.Efficiency, Enchantment.SilkTouch, Enchantment.Unbreaking
+    Enchantment.Fortune, Enchantment.Power, Enchantment.Punch, Enchantment.Flame, Enchantment.Infinity
+    Enchantment.LuckOfTheSea, Enchantment.Lure, Enchantment.Loyalty, Enchantment.Impaling, Enchantment.Riptide
+    Enchantment.Channeling
+]
+
+priv const TREASURE_ORDER: [Enchantment; 4] = [
+    Enchantment.CurseOfBinding, Enchantment.CurseOfVanishing, Enchantment.FrostWalker, Enchantment.Mending
+]
+
+pub const ENCHANTMENTS: [Enchantment; 43] = [
+    Enchantment.Protection, Enchantment.FireProtection, Enchantment.BlastProtection, Enchantment.ProjectileProtection
+    Enchantment.Respiration, Enchantment.AquaAffinity, Enchantment.Thorns, Enchantment.SwiftSneak, Enchantment.FeatherFalling
+    Enchantment.DepthStrider, Enchantment.FrostWalker, Enchantment.SoulSpeed, Enchantment.Sharpness, Enchantment.Smite
+    Enchantment.BaneOfArthropods, Enchantment.Knockback, Enchantment.FireAspect, Enchantment.Looting, Enchantment.SweepingEdge
+    Enchantment.Efficiency, Enchantment.SilkTouch, Enchantment.Fortune, Enchantment.LuckOfTheSea, Enchantment.Lure
+    Enchantment.Power, Enchantment.Punch, Enchantment.Flame, Enchantment.Infinity, Enchantment.QuickCharge
+    Enchantment.Multishot, Enchantment.Piercing, Enchantment.Impaling, Enchantment.Riptide, Enchantment.Loyalty
+    Enchantment.Channeling, Enchantment.Density, Enchantment.Breach, Enchantment.WindBurst, Enchantment.Mending
+    Enchantment.Unbreaking, Enchantment.CurseOfVanishing, Enchantment.CurseOfBinding, Enchantment.Lunge
+]

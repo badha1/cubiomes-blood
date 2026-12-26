@@ -1,0 +1,579 @@
+/// The Overworld biomes of 1.18 and later, which come from six climate parameters.
+namespace cubiomes
+
+// ── Climate parameters ─────────────────────────────────────────────────────────
+
+/// `Shift` is the offset noise that distorts the other parameters. Depth has no noise of its own;
+/// it follows from the terrain splines.
+@derive(Copy, Eq)
+pub enum Climate { Temperature, Humidity, Continentalness, Erosion, Shift, Weirdness }
+
+// A climate point is a `[i64; 6]` with the sampled values times 10000: temperature, humidity, continentalness, erosion, depth, weirdness.
+
+/// How to seed the noise of one climate parameter. `lo` and `hi` are the halves of the MD5 hash of
+/// its name, such as "minecraft:temperature" or "minecraft:temperature_large".
+@derive(Copy)
+priv struct ClimateSeed { lo: u64, hi: u64, octave_min: i32 }
+
+priv fn climate_seed(climate: Climate, large: bool) -> ClimateSeed {
+    match climate {
+        .Shift => ClimateSeed { lo: 0x080518cf6af25384, hi: 0x3f3dfb40a54febd5, octave_min: -3 }
+        .Weirdness => ClimateSeed { lo: 0xefc8ef4d36102b34, hi: 0x1beeeb324a0f24ea, octave_min: -7 }
+        .Temperature => if large {
+            ClimateSeed { lo: 0x944b0073edf549db, hi: 0x4ff44347e9d22b96, octave_min: -12 }
+        } else {
+            ClimateSeed { lo: 0x5c7e6b29735f0d7f, hi: 0xf7d86f1bbc734988, octave_min: -10 }
+        }
+        .Humidity => if large {
+            ClimateSeed { lo: 0x71b8ab943dbd5301, hi: 0xbb63ddcf39ff7a2b, octave_min: -10 }
+        } else {
+            ClimateSeed { lo: 0x81bb4d22e8dc168e, hi: 0xf1c8b4bea16303cd, octave_min: -8 }
+        }
+        .Continentalness => if large {
+            ClimateSeed { lo: 0x9a3f51a113fce8dc, hi: 0xee2dbd157e5dcdad, octave_min: -11 }
+        } else {
+            ClimateSeed { lo: 0x83886c9d0ae3a662, hi: 0xafa638a61b42e8ad, octave_min: -9 }
+        }
+        .Erosion => if large {
+            ClimateSeed { lo: 0x8c984b1f8702a951, hi: 0xead7b1f92bae535f, octave_min: -11 }
+        } else {
+            ClimateSeed { lo: 0xd02491e6058f6fd8, hi: 0x4792512c94c17a80, octave_min: -9 }
+        }
+    }
+}
+
+priv const AMPLITUDES_SHIFT: [f64; 4] = [1.0, 1.0, 1.0, 0.0]
+priv const AMPLITUDES_TEMPERATURE: [f64; 6] = [1.5, 0.0, 1.0, 0.0, 0.0, 0.0]
+priv const AMPLITUDES_HUMIDITY: [f64; 6] = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+priv const AMPLITUDES_CONTINENTALNESS: [f64; 9] = [1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]
+priv const AMPLITUDES_EROSION: [f64; 5] = [1.0, 1.0, 0.0, 1.0, 1.0]
+priv const AMPLITUDES_WEIRDNESS: [f64; 6] = [1.0, 2.0, 1.0, 0.0, 0.0, 0.0]
+
+/// Seeds the noise of one parameter. `positional` holds the first two numbers of the world seed's
+/// generator.
+priv fn climate_init(mut noise: DoublePerlinNoise, positional: Xoroshiro, large: bool, climate: Climate, octaves_max: Option<u64>) {
+    let seed = climate_seed(climate, large)
+    let xr = Xoroshiro { lo: positional.lo ^ seed.lo, hi: positional.hi ^ seed.hi }
+    let _ = match climate {
+        .Shift => noise.init_xoroshiro(mut xr, AMPLITUDES_SHIFT, seed.octave_min, octaves_max)
+        .Temperature => noise.init_xoroshiro(mut xr, AMPLITUDES_TEMPERATURE, seed.octave_min, octaves_max)
+        .Humidity => noise.init_xoroshiro(mut xr, AMPLITUDES_HUMIDITY, seed.octave_min, octaves_max)
+        .Continentalness => noise.init_xoroshiro(mut xr, AMPLITUDES_CONTINENTALNESS, seed.octave_min, octaves_max)
+        .Erosion => noise.init_xoroshiro(mut xr, AMPLITUDES_EROSION, seed.octave_min, octaves_max)
+        .Weirdness => noise.init_xoroshiro(mut xr, AMPLITUDES_WEIRDNESS, seed.octave_min, octaves_max)
+    }
+}
+
+/// The generator that a named noise of a world derives its own seed from.
+priv fn positional_random(world_seed: u64) -> Xoroshiro {
+    let xr = Xoroshiro.new(world_seed)
+    let lo = xr.next_long()
+    Xoroshiro { lo: lo, hi: xr.next_long() }
+}
+
+// ── Biome noise ────────────────────────────────────────────────────────────────
+
+/// The Overworld biome generator of 1.18 and later. Seed it with `BiomeNoise.set_seed`.
+pub struct BiomeNoise {
+    pub version: Version
+    pub temperature: DoublePerlinNoise = DoublePerlinNoise {}
+    pub humidity: DoublePerlinNoise = DoublePerlinNoise {}
+    pub continentalness: DoublePerlinNoise = DoublePerlinNoise {}
+    pub erosion: DoublePerlinNoise = DoublePerlinNoise {}
+    pub shift: DoublePerlinNoise = DoublePerlinNoise {}
+    pub weirdness: DoublePerlinNoise = DoublePerlinNoise {}
+    priv splines: Vec<Spline>
+}
+
+/// Steps of climate sampling that a caller can leave out for speed.
+@derive(Copy)
+pub struct ClimateOptions {
+    /// Samples at the given position without the local distortion.
+    pub skip_shift: bool = false
+    /// Leaves the depth zero.
+    pub skip_depth: bool = false
+}
+
+pub fn BiomeNoise.new(version: Version) -> BiomeNoise requires version >= Version.V1_18 {
+    BiomeNoise { version, splines: terrain_splines() }
+}
+
+pub fn BiomeNoise.set_seed(mut noise: BiomeNoise, seed: u64, large_biomes: bool) {
+    let positional = positional_random(seed)
+    climate_init(mut noise.temperature, positional, large_biomes, .Temperature, .None)
+    climate_init(mut noise.humidity, positional, large_biomes, .Humidity, .None)
+    climate_init(mut noise.continentalness, positional, large_biomes, .Continentalness, .None)
+    climate_init(mut noise.erosion, positional, large_biomes, .Erosion, .None)
+    climate_init(mut noise.shift, positional, large_biomes, .Shift, .None)
+    climate_init(mut noise.weirdness, positional, large_biomes, .Weirdness, .None)
+}
+
+/// Seeds the noise of one parameter only, with at most `octaves_max` octaves, starting from those
+/// that contribute most. Sample it with `BiomeNoise.sample_parameter`.
+pub fn BiomeNoise.set_seed_parameter(mut noise: BiomeNoise, seed: u64, large_biomes: bool, climate: Climate, octaves_max: Option<u64>) {
+    let positional = positional_random(seed)
+    match climate {
+        .Temperature => climate_init(mut noise.temperature, positional, large_biomes, climate, octaves_max)
+        .Humidity => climate_init(mut noise.humidity, positional, large_biomes, climate, octaves_max)
+        .Continentalness => climate_init(mut noise.continentalness, positional, large_biomes, climate, octaves_max)
+        .Erosion => climate_init(mut noise.erosion, positional, large_biomes, climate, octaves_max)
+        .Shift => climate_init(mut noise.shift, positional, large_biomes, climate, octaves_max)
+        .Weirdness => climate_init(mut noise.weirdness, positional, large_biomes, climate, octaves_max)
+    }
+}
+
+/// Samples the noise of one parameter at a 1:4 position, without the local distortion.
+pub fn BiomeNoise.sample_parameter(noise: BiomeNoise, climate: Climate, x: f64, z: f64) -> f64 {
+    match climate {
+        .Temperature => noise.temperature.sample(x, 0.0, z)
+        .Humidity => noise.humidity.sample(x, 0.0, z)
+        .Continentalness => noise.continentalness.sample(x, 0.0, z)
+        .Erosion => noise.erosion.sample(x, 0.0, z)
+        .Shift => noise.shift.sample(x, 0.0, z)
+        .Weirdness => noise.weirdness.sample(x, 0.0, z)
+    }
+}
+
+/// The offset of the terrain above the base height, in units of 128 blocks.
+@inline
+priv fn terrain_offset(noise: BiomeNoise, inputs: [f32; 4]) -> f32 {
+    spline_sample(noise.splines, 0, inputs) + 0.015
+}
+
+/// The offset of the terrain as the density functions round it. `inputs` come from
+/// `BiomeNoise.terrain_parameters`.
+pub fn BiomeNoise.sample_offset(noise: BiomeNoise, inputs: [f32; 4]) -> f64 {
+    (spline_sample(noise.splines, 0, inputs) - 0.50375).to_f64()
+}
+
+/// The depth at y = 0 and a 1:4 position, without the local distortion. It falls linearly with the
+/// height, by 1 per 128 blocks. It needs only continentalness, erosion and weirdness.
+pub fn BiomeNoise.sample_depth(noise: BiomeNoise, x: f64, z: f64) -> f64 {
+    let c = noise.continentalness.sample(x, 0.0, z).to_f32()
+    let e = noise.erosion.sample(x, 0.0, z).to_f32()
+    let w = noise.weirdness.sample(x, 0.0, z).to_f32()
+    let offset = terrain_offset(noise, [c, e, peaks_and_valleys(w), w]).to_f64()
+    (1.0 - 83.0 / 160.0 + offset).to_f32().to_f64()
+}
+
+/// The 1:4 position after the local distortion.
+@inline
+priv fn climate_shifted(noise: BiomeNoise, x: f64, z: f64) -> (f64, f64) {
+    let shift_x = noise.shift.sample(x, 0.0, z) * 4.0
+    let shift_z = noise.shift.sample(z, x, 0.0) * 4.0
+    (x + shift_x, z + shift_z)
+}
+
+/// Samples the terrain spline inputs at a 1:4 position.
+pub fn BiomeNoise.terrain_parameters(noise: BiomeNoise, x: i32, z: i32) -> [f32; 4] {
+    noise.terrain_parameters_at(x.to_f64(), z.to_f64())
+}
+
+/// Like `BiomeNoise.terrain_parameters`, but also for positions within a 1:4 cell.
+pub fn BiomeNoise.terrain_parameters_at(noise: BiomeNoise, x: f64, z: f64) -> [f32; 4] {
+    let p = climate_shifted(noise, x, z)
+    let c = noise.continentalness.sample(p.0, 0.0, p.1).to_f32()
+    let e = noise.erosion.sample(p.0, 0.0, p.1).to_f32()
+    let w = noise.weirdness.sample(p.0, 0.0, p.1).to_f32()
+    [c, e, peaks_and_valleys(w), w]
+}
+
+@inline(always)
+priv fn climate_scaled(value: f32) -> i64 { (value * 10000.0).to_i64() }
+
+/// Samples the climate at a 1:4 position.
+@overflow(wrap)
+pub fn BiomeNoise.sample_climate(noise: BiomeNoise, x: i32, y: i32, z: i32, options: ClimateOptions) -> [i64; 6] {
+    let p = if options.skip_shift { (x.to_f64(), z.to_f64()) } else { climate_shifted(noise, x.to_f64(), z.to_f64()) }
+    let c = noise.continentalness.sample(p.0, 0.0, p.1).to_f32()
+    let e = noise.erosion.sample(p.0, 0.0, p.1).to_f32()
+    let w = noise.weirdness.sample(p.0, 0.0, p.1).to_f32()
+    let d: f32 = 0.0
+    if !options.skip_depth {
+        let offset = terrain_offset(noise, [c, e, peaks_and_valleys(w), w]).to_f64()
+        d = (1.0 - (y * 4).to_f64() / 128.0 - 83.0 / 160.0 + offset).to_f32()
+    }
+    let t = noise.temperature.sample(p.0, 0.0, p.1).to_f32()
+    let h = noise.humidity.sample(p.0, 0.0, p.1).to_f32()
+    [climate_scaled(t), climate_scaled(h), climate_scaled(c), climate_scaled(e), climate_scaled(d), climate_scaled(w)]
+}
+
+/// The biome at a 1:4 position.
+@inline
+pub fn BiomeNoise.biome_at(noise: BiomeNoise, x: i32, y: i32, z: i32) -> i32 {
+    climate_to_biome(noise.version, noise.sample_climate(x, y, z, ClimateOptions {}))
+}
+
+/// The biome at a 1:4 position, starting the search from the previous result. See
+/// `climate_to_biome_from`.
+@inline
+pub fn BiomeNoise.biome_at_from(noise: BiomeNoise, x: i32, y: i32, z: i32, mut previous: u64) -> i32 {
+    climate_to_biome_from(noise.version, noise.sample_climate(x, y, z, ClimateOptions {}), mut previous)
+}
+
+/// Generates the biomes of one 16x16x16 chunk section as the game stores them, in the order
+/// `out[x * 16 + y * 4 + z]`. The coordinates are in sections.
+///
+/// The game starts each search from the previous result, so a stored biome also depends on the order
+/// of generation (MC-241546). Structures and features don't use these biomes. A `previous` of zero
+/// means that it is unknown and is estimated from the section below.
+@overflow(wrap)
+pub fn BiomeNoise.chunk_section(noise: BiomeNoise, chunk_x: i32, chunk_y: i32, chunk_z: i32, mut previous: u64) -> [i32; 64] {
+    let x = chunk_x * 4
+    let y = chunk_y * 4
+    let z = chunk_z * 4
+    if previous == 0 { let _ = noise.biome_at_from(x + 3, y - 1, z + 3, mut previous) }
+    let out: [i32; 64] = [0; 64]
+    for i in 0..64i32 {
+        out[i.to_u64()] = noise.biome_at_from(x + (i >> 4), y + ((i >> 2) & 3), z + (i & 3), mut previous)
+    }
+    out
+}
+
+/// The number of cells that `BiomeNoise.generate` needs for a range.
+pub fn BiomeNoise.buffer_len(range: Range) -> u64 {
+    if range.scale != 1 || range.len() == 1 { return range.len() }
+    range.len() + range.voronoi_source().len()
+}
+
+/// Generates the biomes of a range. `sha` seeds the Voronoi zoom and only matters at scale 1.
+/// The buffer needs `BiomeNoise.buffer_len` cells.
+@overflow(wrap)
+pub fn BiomeNoise.generate(noise: BiomeNoise, mut out: [i32], range: Range, sha: u64)
+    requires range.scale >= 1 requires range.size_y >= 1 {
+    if range.scale != 1 {
+        biome_noise_volume(noise, mut out, range)
+    } else if range.len() == 1 {
+        let cell = voronoi_access(sha, range.x, range.y, range.z)
+        out[0] = noise.biome_at(cell.0, cell.1, cell.2)
+    } else {
+        let source = range.voronoi_source()
+        biome_noise_volume(noise, mut out[range.len()..], source)
+        voronoi_volume(sha, mut out, range, source)
+    }
+}
+
+/// The smallest plane for which filling tiles is faster than sampling each cell.
+priv const TILED_LEN_MIN: u64 = 8
+
+/// Samples each cell of a range at its center. Scales above 1:4 trade accuracy for speed: they skip
+/// the local distortion and start each search from the previous result.
+priv fn biome_noise_volume(noise: BiomeNoise, mut out: [i32], range: Range) {
+    if range.plane_len() >= TILED_LEN_MIN {
+        with_biome_tree(noise.version, |tree| biome_noise_tiles(noise, tree, mut out, range))
+        return
+    }
+    let previous: u64 = 0
+    for i in 0..range.len() {
+        out[i] = if range.scale > 4 {
+            climate_to_biome_from(noise.version, coarse_climate(noise, range, i), mut previous)
+        } else {
+            let p = range.position(i)
+            noise.biome_at(p.0, p.1, p.2)
+        }
+    }
+}
+
+/// The climate of a cell of a range at a scale above 1:4.
+priv fn coarse_climate(noise: BiomeNoise, range: Range, at: u64) -> [i64; 6] {
+    let step = range.scale / 4
+    let p = range.position(at)
+    noise.sample_climate(p.0 * step + step / 2, p.1, p.2 * step + step / 2, ClimateOptions { skip_shift: true })
+}
+
+/// Marks a cell whose biome depends on the previous result.
+priv const LEAF_TIED: i32 = -1
+
+priv fn biome_noise_tiles(noise: BiomeNoise, tree: BiomeTree, mut out: [i32], range: Range) {
+    find_leaves(noise, tree, mut out, range)
+    if range.scale > 4 { settle_ties(noise, tree, mut out, range) }
+    for i in 0..range.len() { out[i] = biome_of_leaf(tree, out[i].to_u64()) }
+}
+
+/// Finds the leaves of a part of a range at a scale above 1:4, for `BiomeNoise.settle_strips`.
+fn BiomeNoise.generate_leaves(noise: BiomeNoise, mut out: [i32], range: Range) requires range.scale > 4 {
+    with_biome_tree(noise.version, |tree| find_leaves(noise, tree, mut out, range))
+}
+
+/// Turns the leaves of all parts of a range into biomes.
+fn BiomeNoise.settle_strips(noise: BiomeNoise, mut leaves: [i32], range: Range) requires range.scale > 4 {
+    with_biome_tree(noise.version, |tree| {
+        settle_ties(noise, tree, mut leaves, range)
+        for i in 0..range.len() { leaves[i] = biome_of_leaf(tree, leaves[i].to_u64()) }
+    })
+}
+
+/// Writes the leaves of the cells to `out`. At scales above 1:4, some are `LEAF_TIED`.
+@overflow(wrap)
+priv fn find_leaves(noise: BiomeNoise, tree: BiomeTree, mut out: [i32], range: Range) {
+    let step = std.num.max(range.scale / 4, 1)
+    let tile = ClimateTile {}
+    let tile_z: i32 = 0
+    while tile_z < range.size_z {
+        let height = std.num.min(TILE_SIDE, range.size_z - tile_z)
+        let tile_x: i32 = 0
+        while tile_x < range.size_x {
+            let width = std.num.min(TILE_SIDE, range.size_x - tile_x)
+            let grid = TileGrid { x: (range.x + tile_x) * step + step / 2, z: (range.z + tile_z) * step + step / 2, step, width, height }
+            fill_climate_tile(mut tile, noise, grid, range.scale > 4)
+            for iy in 0..range.size_y {
+                let start = iy.to_u64() * range.plane_len() + tile_z.to_u64() * range.size_x.to_u64() + tile_x.to_u64()
+                find_tile_leaves(tile, tree, grid, range.y + iy, mut out[start..], range.size_x.to_u64(), range.scale > 4)
+            }
+            tile_x += TILE_SIDE
+        }
+        tile_z += TILE_SIDE
+    }
+}
+
+/// Finds the leaves of one plane of a tile. With `mark_ties`, a cell that has several nearest leaves
+/// becomes `LEAF_TIED`.
+priv fn find_tile_leaves(tile: ClimateTile, tree: BiomeTree, grid: TileGrid, y: i32, mut out: [i32], stride: u64, mark_ties: bool) {
+    let width = grid.width.to_u64()
+    for j in 0..grid.height.to_u64() {
+        for i in 0..width {
+            let tied = false
+            let leaf = biome_leaf_or_tie(tree, climate_tile_point(tile, j * width + i, y), mut tied)
+            out[j * stride + i] = if tied && mark_ties { LEAF_TIED } else { leaf.to_i32() }
+        }
+    }
+}
+
+/// The estimated surface height, in blocks, for a scaled depth at y = 0.
+@inline(always)
+priv fn depth_height(depth: i64) -> f32 { (depth.to_f64() / 76.0).to_f32() }
+
+/// The estimated surface height, in blocks, for a terrain offset.
+@inline(always)
+priv fn offset_height(offset: f32) -> f32 {
+    depth_height(climate_scaled((1.0 - 83.0 / 160.0 + offset.to_f64()).to_f32()))
+}
+
+/// Estimates the surface heights of an area at scale 1:4, in blocks, from the depth at y = 0. If `ids` is
+/// not empty, the biomes at y = 0 go there.
+@overflow(wrap)
+fn BiomeNoise.heights(noise: BiomeNoise, mut heights: [f32], mut ids: [i32], area: Area) {
+    let stride = area.width.to_u64()
+    let has_ids = ids.len() > 0
+    if stride * area.height.to_u64() < TILED_LEN_MIN {
+        for i in 0..stride * area.height.to_u64() {
+            let x = area.x + (i % stride).to_i32()
+            let z = area.z + (i / stride).to_i32()
+            if has_ids {
+                let point = noise.sample_climate(x, 0, z, ClimateOptions {})
+                heights[i] = depth_height(point[4])
+                ids[i] = climate_to_biome(noise.version, point)
+            } else {
+                heights[i] = offset_height(terrain_offset(noise, noise.terrain_parameters(x, z)))
+            }
+        }
+        return
+    }
+    let tile = ClimateTile {}
+    let tile_z: i32 = 0
+    while tile_z < area.height {
+        let tile_x: i32 = 0
+        while tile_x < area.width {
+            let width = std.num.min(TILE_SIDE, area.width - tile_x)
+            let grid = TileGrid { x: area.x + tile_x, z: area.z + tile_z, step: 1, width, height: std.num.min(TILE_SIDE, area.height - tile_z) }
+            if has_ids { fill_climate_tile(mut tile, noise, grid, false) } else { fill_terrain_tile(mut tile, noise, grid, false) }
+            let start = tile_z.to_u64() * stride + tile_x.to_u64()
+            for i in 0..(grid.width * grid.height).to_u64() {
+                heights[start + i / width.to_u64() * stride + i % width.to_u64()] = offset_height(tile.offset[i])
+            }
+            if has_ids {
+                with_biome_tree(noise.version, |tree| {
+                    find_tile_leaves(tile, tree, grid, 0, mut ids[start..], stride, false)
+                    for j in 0..grid.height.to_u64() {
+                        for i in 0..width.to_u64() {
+                            let at = start + j * stride + i
+                            ids[at] = biome_of_leaf(tree, ids[at].to_u64())
+                        }
+                    }
+                })
+            }
+            tile_x += TILE_SIDE
+        }
+        tile_z += TILE_SIDE
+    }
+}
+
+/// Repeats the search of the tied cells in the order in which they depend on each other.
+priv fn settle_ties(noise: BiomeNoise, tree: BiomeTree, mut leaves: [i32], range: Range) {
+    let previous: u64 = 0
+    for i in 0..range.len() {
+        if leaves[i] == LEAF_TIED { leaves[i] = biome_leaf_from(tree, coarse_climate(noise, range, i), previous).to_i32() }
+        previous = leaves[i].to_u64()
+    }
+}
+
+// ── Biome search trees ─────────────────────────────────────────────────────────
+//
+// A tree stores its nodes in one array, in depth-first order. Bytes 0 to 5 of a node index a range
+// for each climate parameter. The upper 16 bits hold the index of the first child, or 0xff and the
+// biome id for a leaf. `steps[depth]` is the distance between siblings at that depth. `caves` lists
+// the leaves that are neither at depth 0 nor at depth 1. `cells` comes from `biome_cells`.
+
+/// The tables of one version. `range_end` is 1 if a range excludes its upper end (MC-262252, 26.4)
+/// and otherwise 0.
+@derive(Copy)
+priv struct BiomeTree { nodes: [u64], ranges: [[i32; 2]], steps: [u32], caves: [u64], cells: [u32], order: u64, range_end: i64 }
+
+/// Calls `f` with the tree of a version.
+priv fn with_biome_tree<T>(version: Version, f: |BiomeTree| -> T) -> T {
+    if version >= Version.V26_4 {
+        f(BiomeTree { nodes: BTREE_264_NODES, ranges: BTREE_264_RANGES, steps: BTREE_264_STEPS, caves: BTREE_264_CAVES, cells: BTREE_264_CELLS, order: BTREE_264_ORDER, range_end: 1 })
+    } else if version >= Version.V26_3 {
+        f(BiomeTree { nodes: BTREE_263_NODES, ranges: BTREE_263_RANGES, steps: BTREE_263_STEPS, caves: BTREE_263_CAVES, cells: BTREE_263_CELLS, order: BTREE_263_ORDER, range_end: 0 })
+    } else if version >= Version.V26_2 {
+        f(BiomeTree { nodes: BTREE_262_NODES, ranges: BTREE_262_RANGES, steps: BTREE_262_STEPS, caves: BTREE_262_CAVES, cells: BTREE_262_CELLS, order: BTREE_262_ORDER, range_end: 0 })
+    } else if version >= Version.V1_21_5 {
+        f(BiomeTree { nodes: BTREE_215_NODES, ranges: BTREE_215_RANGES, steps: BTREE_215_STEPS, caves: BTREE_215_CAVES, cells: BTREE_215_CELLS, order: BTREE_215_ORDER, range_end: 0 })
+    } else if version >= Version.V1_21_4 {
+        f(BiomeTree { nodes: BTREE_21WD_NODES, ranges: BTREE_21WD_RANGES, steps: BTREE_21WD_STEPS, caves: BTREE_21WD_CAVES, cells: BTREE_21WD_CELLS, order: BTREE_21WD_ORDER, range_end: 0 })
+    } else if version >= Version.V1_20 {
+        f(BiomeTree { nodes: BTREE_20_NODES, ranges: BTREE_20_RANGES, steps: BTREE_20_STEPS, caves: BTREE_20_CAVES, cells: BTREE_20_CELLS, order: BTREE_20_ORDER, range_end: 0 })
+    } else if version >= Version.V1_19 {
+        f(BiomeTree { nodes: BTREE_19_NODES, ranges: BTREE_19_RANGES, steps: BTREE_19_STEPS, caves: BTREE_19_CAVES, cells: BTREE_19_CELLS, order: BTREE_19_ORDER, range_end: 0 })
+    } else if version >= Version.V1_19_2 {
+        f(BiomeTree { nodes: BTREE_192_NODES, ranges: BTREE_192_RANGES, steps: BTREE_192_STEPS, caves: BTREE_192_CAVES, cells: BTREE_192_CELLS, order: BTREE_192_ORDER, range_end: 0 })
+    } else {
+        f(BiomeTree { nodes: BTREE_18_NODES, ranges: BTREE_18_RANGES, steps: BTREE_18_STEPS, caves: BTREE_18_CAVES, cells: BTREE_18_CELLS, order: BTREE_18_ORDER, range_end: 0 })
+    }
+}
+
+/// The biome that is nearest to a climate point.
+pub fn climate_to_biome(version: Version, point: [i64; 6]) -> i32 {
+    with_biome_tree(version, |tree| biome_of_leaf(tree, biome_leaf(tree, point)))
+}
+
+/// Like `climate_to_biome`, but starts from the node in `previous` and leaves the found node there,
+/// as the game does when it stores biomes. That decides which biome wins between equal distances.
+pub fn climate_to_biome_from(version: Version, point: [i64; 6], mut previous: u64) -> i32 {
+    let start = previous
+    let found = with_biome_tree(version, |tree| {
+        let leaf = biome_leaf_from(tree, point, start)
+        (leaf, biome_of_leaf(tree, leaf))
+    })
+    previous = found.0
+    found.1
+}
+
+@inline
+priv fn biome_of_leaf(tree: BiomeTree, leaf: u64) -> i32 { ((tree.nodes[leaf] >> 48) & 0xff).to_i32() }
+
+/// The leaf that is nearest to a point, or `previous` if no other leaf is nearer than that.
+@inline
+priv fn biome_leaf_from(tree: BiomeTree, point: [i64; 6], previous: u64) -> u64 {
+    let guess = biome_leaf_guess(tree, point)
+    if is_nearest_leaf_around(tree, point, guess) { return guess }
+    let leaf = previous
+    let distance_min = biome_node_distance(tree, point, previous)
+    let tied = false
+    biome_tree_search(tree, point, 0, 0, mut leaf, mut distance_min, mut tied)
+    leaf
+}
+
+/// The first of the leaves that are nearest to a point.
+@inline
+priv fn biome_leaf(tree: BiomeTree, point: [i64; 6]) -> u64 {
+    let tied = false
+    biome_leaf_or_tie(tree, point, mut tied)
+}
+
+/// Like `biome_leaf`. `tied` becomes true if another leaf is just as near.
+@inline
+priv fn biome_leaf_or_tie(tree: BiomeTree, point: [i64; 6], mut tied: bool) -> u64 {
+    let guess = biome_leaf_guess(tree, point)
+    if is_nearest_leaf_around(tree, point, guess) { return guess }
+    biome_leaf_near(tree, point, guess, mut tied)
+}
+
+/// The leaf around a point if no cave leaf is nearer and the point is not on its edge.
+@inline(always)
+priv fn biome_leaf_guess(tree: BiomeTree, point: [i64; 6]) -> u64 {
+    let leaves = tree.cells[biome_cell(point)]
+    (if point[4] > 5000 { leaves >> 16 } else { leaves & 0xffff }).to_u64()
+}
+
+/// The first of the leaves that are nearest to a point. The result does not depend on `guess`,
+/// which can be any leaf; a near one makes the search faster.
+@cold
+priv fn biome_leaf_near(tree: BiomeTree, point: [i64; 6], guess: u64, mut tied: bool) -> u64 {
+    // The guess must not win a tie, so the search only starts from its distance, and finds it again
+    // if it is the first.
+    let leaf: u64 = 0
+    let distance = biome_node_distance(tree, point, guess) + 1
+    biome_tree_search(tree, point, 0, 0, mut leaf, mut distance, mut tied)
+    leaf
+}
+
+/// Whether a leaf is certainly the only nearest one because the point is inside its other ranges.
+///
+/// The leaves at depth 0 do not overlap, and neither do their copies at depth 1. A point that is
+/// strictly inside one of them can only be nearer to the other layer or to one of the cave leaves.
+@inline @overflow(wrap)
+priv fn is_nearest_leaf_around(tree: BiomeTree, point: [i64; 6], leaf: u64) -> bool {
+    let node = tree.nodes[leaf]
+    if node >> 56 != 0xff { return false }
+    for i in 0..6u64 {
+        if i == 4 { continue }
+        let range = tree.ranges[(node >> (8 * i)) & 0xff]
+        if point[i] <= range[0].to_i64() || point[i] >= range[1].to_i64() { return false }
+    }
+    let depth = tree.ranges[(node >> 32) & 0xff]
+    if depth[0] != depth[1] { return false }
+    // Every cave leaf starts at a depth of at least 2000.
+    if depth[0] == 0 && point[4] < 900 { return true }
+    if if depth[0] == 0 { point[4] > 4900 } else { point[4] < 5100 } { return false }
+    let distance = biome_node_distance(tree, point, leaf)
+    for cave in tree.caves {
+        if biome_node_distance(tree, point, cave) <= distance { return false }
+    }
+    true
+}
+
+/// The squared distance from the climate point to the ranges of a node.
+@inline(always) @overflow(wrap)
+priv fn biome_node_distance(tree: BiomeTree, point: [i64; 6], index: u64) -> u64 {
+    let node = tree.nodes[index]
+    let total: u64 = 0
+    for i in 0..6u64 {
+        let range = tree.ranges[(node >> (8 * i)) & 0xff]
+        let above = point[i] - range[1].to_i64() + tree.range_end
+        let below = range[0].to_i64() - point[i]
+        let distance = if above > 0 { above } else if below > 0 { below } else { 0 }
+        total += (distance * distance).to_u64()
+    }
+    total
+}
+
+/// Searches the leaves below `index`. The depth of the recursion is limited by the length of `steps`.
+@overflow(wrap)
+priv fn biome_tree_search(tree: BiomeTree, point: [i64; 6], index: u64, depth: u64, mut leaf: u64, mut distance_min: u64, mut tied: bool) {
+    let next = depth
+    let step: u64 = 0
+    loop {
+        step = tree.steps[next].to_u64()
+        next += 1
+        if index + step < tree.nodes.len() { break }
+    }
+    let at_leaves = tree.steps[next] == 0
+    let inner = tree.nodes[index] >> 48
+    for _ in 0..tree.order {
+        let distance = biome_node_distance(tree, point, inner)
+        if distance <= distance_min {
+            if !at_leaves {
+                biome_tree_search(tree, point, inner, next, mut leaf, mut distance_min, mut tied)
+            } else if distance < distance_min {
+                distance_min = distance
+                leaf = inner
+                tied = false
+            } else {
+                tied = true
+            }
+        }
+        inner += step
+        if inner >= tree.nodes.len() { break }
+    }
+}

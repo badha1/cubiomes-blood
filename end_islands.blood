@@ -1,0 +1,344 @@
+/// The small End islands, and the gateways that lead to the outer islands.
+namespace cubiomes
+
+/// A small End island. `y` is its flat top.
+@derive(Copy, Eq)
+pub struct EndIsland {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub radius: i32
+}
+
+/// The small islands that a chunk of the small End islands biome generates: none, one or two.
+/// Supports 1.13 and later. The biome is not checked.
+@overflow(wrap)
+pub fn end_islands_in(version: Version, seed: u64, chunk_x: i32, chunk_z: i32) -> (Option<EndIsland>, Option<EndIsland>) {
+    if StructureConfig.of(StructureKind.EndIsland, version) is .Some(config) {
+        let x = chunk_x * 16
+        let z = chunk_z * 16
+        let salted = population_seed(version, seed, x, z) + config.salt.to_u64()
+        if version >= Version.V1_18 { return end_islands_1_18(config, salted, x, z) }
+        if version >= Version.V1_17 { return end_islands_1_17(config, salted, x, z) }
+        return end_islands_1_16(config, salted, x, z)
+    }
+    (.None, .None)
+}
+
+/// Draws the random numbers for the shape of an island of the given radius, one for each layer.
+priv fn skip_island_layers(mut r: JavaRandom, radius: i32) {
+    let left = radius.to_f64()
+    while left > 0.5 { left -= r.next_int(2).to_f64() + 0.5 }
+}
+
+@overflow(wrap)
+priv fn end_islands_1_16(config: StructureConfig, seed: u64, x: i32, z: i32) -> (Option<EndIsland>, Option<EndIsland>) {
+    let r = JavaRandom.new(seed)
+    if !config.rarity.allows_java(mut r) { return (.None, .None) }
+    let first = EndIsland { x: r.next_int(16) + x, y: r.next_int(16) + 55, z: r.next_int(16) + z, radius: 0 }
+    if r.next_int(4) != 0 {
+        first.radius = r.next_int(3) + 4
+        return (.Some(first), .None)
+    }
+    // The positions of both islands are drawn before the shape of either.
+    let second = EndIsland { x: r.next_int(16) + x, y: r.next_int(16) + 55, z: r.next_int(16) + z, radius: 0 }
+    first.radius = r.next_int(3) + 4
+    skip_island_layers(mut r, first.radius)
+    second.radius = r.next_int(3) + 4
+    (.Some(first), .Some(second))
+}
+
+@overflow(wrap)
+priv fn end_islands_1_17(config: StructureConfig, seed: u64, x: i32, z: i32) -> (Option<EndIsland>, Option<EndIsland>) {
+    let r = JavaRandom.new(seed)
+    if !config.rarity.allows_java(mut r) { return (.None, .None) }
+    let has_second = r.next_int(4) == 0
+    let first = next_end_island(mut r, x, z)
+    if !has_second { return (.Some(first), .None) }
+    skip_island_layers(mut r, first.radius)
+    (.Some(first), .Some(next_end_island(mut r, x, z)))
+}
+
+@overflow(wrap)
+priv fn next_end_island(mut r: JavaRandom, x: i32, z: i32) -> EndIsland {
+    let island_x = r.next_int(16) + x
+    let island_z = r.next_int(16) + z
+    let y = r.next_int(16) + 55
+    EndIsland { x: island_x, y, z: island_z, radius: r.next_int(3) + 4 }
+}
+
+@overflow(wrap)
+priv fn end_islands_1_18(config: StructureConfig, seed: u64, x: i32, z: i32) -> (Option<EndIsland>, Option<EndIsland>) {
+    let xr = Xoroshiro.new(seed)
+    if !config.rarity.allows_xoroshiro(mut xr) { return (.None, .None) }
+    let has_second = xr.next_int_java(4) == 3
+    let first = next_end_island_1_18(mut xr, x, z)
+    if !has_second { return (.Some(first), .None) }
+    let left = first.radius.to_f64()
+    while left > 0.5 { left -= xr.next_int_java(2).to_f64() + 0.5 }
+    (.Some(first), .Some(next_end_island_1_18(mut xr, x, z)))
+}
+
+@overflow(wrap)
+priv fn next_end_island_1_18(mut xr: Xoroshiro, x: i32, z: i32) -> EndIsland {
+    let island_x = xr.next_int_java(16) + x
+    let island_z = xr.next_int_java(16) + z
+    let y = xr.next_int_java(16) + 55
+    EndIsland { x: island_x, y, z: island_z, radius: xr.next_int_java(3) + 4 }
+}
+
+// ── Island heights ─────────────────────────────────────────────────────────────
+
+/// Raises a height map to the small islands in an area at scale 1:`scale`. Heights only increase.
+@overflow(wrap)
+pub fn EndNoise.raise_to_islands(noise: EndNoise, mut heights: [f32], seed: u64, area: Area, scale: i32)
+    requires scale == 1 || scale == 2 || scale == 4 || scale == 8 {
+    let reach = (6 + scale - 1) / scale
+    let chunk_size = 16 / scale
+    let chunk_x = floor_div(area.x - reach, chunk_size)
+    let chunk_z = floor_div(area.z - reach, chunk_size)
+    let chunks = Area {
+        x: chunk_x
+        z: chunk_z
+        width: floor_div(area.x + area.width + reach, chunk_size) - chunk_x + 1
+        height: floor_div(area.z + area.height + reach, chunk_size) - chunk_z + 1
+    }
+    let biomes: Vec<i32> = Vec.with_capacity(chunks.len())
+    for _ in 0..chunks.len() { biomes.push(0) }
+    noise.generate_chunks(mut biomes, chunks)
+    let at: u64 = 0
+    for j in 0..chunks.height {
+        for i in 0..chunks.width {
+            if biomes[at] == Biome.SMALL_END_ISLANDS {
+                let islands = end_islands_in(noise.version, seed, chunk_x + i, chunk_z + j)
+                if islands.0 is .Some(island) { raise_to_island(mut heights, island, area, scale) }
+                if islands.1 is .Some(island) { raise_to_island(mut heights, island, area, scale) }
+            }
+            at += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn raise_to_island(mut heights: [f32], island: EndIsland, area: Area, scale: i32) {
+    let radius = island.radius
+    let top = island.y.to_f32()
+    let first_x = std.num.max(floor_div(island.x - radius, scale), area.x)
+    let first_z = std.num.max(floor_div(island.z - radius, scale), area.z)
+    let last_x = std.num.min(floor_div(island.x + radius, scale), area.x + area.width - 1)
+    let last_z = std.num.min(floor_div(island.z + radius, scale), area.z + area.height - 1)
+    for z in first_z..=last_z {
+        let dz = z * scale - island.z
+        for x in first_x..=last_x {
+            let dx = x * scale - island.x
+            if dx * dx + dz * dz > (radius + 1) * (radius + 1) { continue }
+            let at = (z - area.z).to_u64() * area.width.to_u64() + (x - area.x).to_u64()
+            if heights[at] < top { heights[at] = top }
+        }
+    }
+}
+
+// ── Empty chunks ───────────────────────────────────────────────────────────────
+
+/// Whether an island reaches into a chunk and generates in the small End islands biome.
+@overflow(wrap)
+priv fn EndNoise.island_reaches(noise: EndNoise, island: EndIsland, block_x: i32, block_z: i32) -> bool {
+    if island.x + island.radius <= block_x || island.x - island.radius > block_x + 15 { return false }
+    if island.z + island.radius <= block_z || island.z - island.radius > block_z + 15 { return false }
+    let biome: [i32; 1] = [0]
+    noise.generate_chunks(mut biome, Area { x: island.x >> 4, z: island.z >> 4, width: 1, height: 1 })
+    biome[0] == Biome.SMALL_END_ISLANDS
+}
+
+/// Whether a corner of the terrain cells is solid. `depth` comes from `sample_end_depths`.
+priv fn end_corner_is_solid(surface: SurfaceNoise, depth: f64, x: i32, y: i32, z: i32) -> bool {
+    match end_density_side(surface, depth, x, y, z) {
+        .Below => false
+        .Above => true
+        .Unknown => end_density(surface, depth, x, y, z) > 0.0
+    }
+}
+
+/// Whether a chunk of the outer End has no blocks, small islands included. `surface` comes from
+/// `SurfaceNoise.new` for the End.
+@overflow(wrap)
+pub fn EndNoise.is_chunk_empty(noise: EndNoise, surface: SurfaceNoise, seed: u64, chunk_x: i32, chunk_z: i32) -> bool {
+    for j in -1..=1i32 {
+        for i in -1..=1i32 {
+            let islands = end_islands_in(noise.version, seed, chunk_x + i, chunk_z + j)
+            if islands.0 is .Some(island) { if noise.island_reaches(island, chunk_x * 16, chunk_z * 16) { return false } }
+            if islands.1 is .Some(island) { if noise.island_reaches(island, chunk_x * 16, chunk_z * 16) { return false } }
+        }
+    }
+
+    // A solid corner of the chunk's own cells is a block of the chunk.
+    let x = chunk_x * 2
+    let z = chunk_z * 2
+    let masses = end_terrain_masses(noise, Area { x, z, width: 3, height: 3 })
+    let first: u64 = 0
+    let depths: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for j in 0..3i32 { sample_end_depths(masses, mut first, mut depths[j.to_u64()], x, z + j) }
+    for j in 0..2i32 {
+        for i in 0..2i32 {
+            for y in 8..15i32 {
+                if end_corner_is_solid(surface, depths[j.to_u64()][i.to_u64()], x + i, y, z + j) { return false }
+            }
+        }
+    }
+
+    // The far corners belong to the neighboring chunks. Only a solid one can leave blocks here.
+    for j in 0..3i32 {
+        for i in 0..3i32 {
+            for y in 2..18i32 {
+                if end_corner_is_solid(surface, depths[j.to_u64()][i.to_u64()], x + i, y, z + j) {
+                    return noise.is_surface_empty(surface, chunk_x, chunk_z)
+                }
+            }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn EndNoise.is_surface_empty(noise: EndNoise, surface: SurfaceNoise, chunk_x: i32, chunk_z: i32) -> bool {
+    let heights: [f32; 256] = [0.0; 256]
+    noise.generate_heights(surface, mut heights, Area { x: chunk_x * 16, z: chunk_z * 16, width: 16, height: 16 }, 1, 0)
+    for height in heights { if height != 0.0 { return false } }
+    true
+}
+
+// ── Gateways ───────────────────────────────────────────────────────────────────
+
+/// Where the gateways around the main island can be, counterclockwise from the east.
+priv const INNER_GATEWAYS: [Pos; 20] = [
+    Pos { x: 96, z: 0 }, Pos { x: 91, z: 29 }, Pos { x: 77, z: 56 }, Pos { x: 56, z: 77 }, Pos { x: 29, z: 91 },
+    Pos { x: -1, z: 96 }, Pos { x: -30, z: 91 }, Pos { x: -57, z: 77 }, Pos { x: -78, z: 56 }, Pos { x: -92, z: 29 },
+    Pos { x: -96, z: -1 }, Pos { x: -92, z: -30 }, Pos { x: -78, z: -57 }, Pos { x: -57, z: -78 }, Pos { x: -30, z: -92 },
+    Pos { x: 0, z: -96 }, Pos { x: 29, z: -92 }, Pos { x: 56, z: -78 }, Pos { x: 77, z: -57 }, Pos { x: 91, z: -30 },
+]
+
+/// The 20 gateways around the main island, in the order in which defeating the dragon opens them.
+pub fn inner_gateways(seed: u64) -> [Pos; 20] {
+    let order: [u64; 20] = [19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    let r = JavaRandom.new(seed)
+    for i in 0..20u64 {
+        let j = (19 - r.next_int(20 - i.to_i32())).to_u64()
+        let swapped = order[i]
+        order[i] = order[j]
+        order[j] = swapped
+    }
+    let gateways: [Pos; 20] = [Pos {}; 20]
+    for i in 0..20u64 { gateways[i] = INNER_GATEWAYS[order[i]] }
+    gateways
+}
+
+/// Where an inner gateway leads before the final search for a surface.
+@derive(Copy, Eq)
+pub struct GatewayTarget {
+    pub chunk: Pos
+    /// The position in blocks where the search along the line from the center ended.
+    pub block: Pos
+}
+
+/// Finds the outer chunk that an inner gateway leads to, from 1.13 on. `inner` is in blocks.
+pub fn EndNoise.gateway_target(noise: EndNoise, surface: SurfaceNoise, seed: u64, inner: Pos) -> GatewayTarget {
+    let inverse_length = 1.0 / (inner.x * inner.x + inner.z * inner.z).to_f64().sqrt()
+    let direction_x = inner.x.to_f64() * inverse_length
+    let direction_z = inner.z.to_f64() * inverse_length
+    let x = direction_x * 1024.0
+    let z = direction_z * 1024.0
+    let chunk = gateway_chunk(x, z)
+    let step_x = direction_x * 16.0
+    let step_z = direction_z * 16.0
+    if noise.is_chunk_empty(surface, seed, chunk.x, chunk.z) {
+        // Look forward for the first chunk with blocks.
+        for _ in 0..15 {
+            x += step_x
+            z += step_z
+            let next = gateway_chunk(x, z)
+            if next == chunk { continue }
+            chunk = next
+            if !noise.is_chunk_empty(surface, seed, chunk.x, chunk.z) { break }
+        }
+    } else {
+        // Look backward for the last chunk with blocks.
+        for _ in 0..15 {
+            x -= step_x
+            z -= step_z
+            let next = gateway_chunk(x, z)
+            if noise.is_chunk_empty(surface, seed, next.x, next.z) { break }
+            chunk = next
+        }
+    }
+    GatewayTarget { chunk, block: Pos { x: x.floor().to_i32(), z: z.floor().to_i32() } }
+}
+
+@inline
+priv fn gateway_chunk(x: f64, z: f64) -> Pos { Pos { x: x.floor().to_i32() >> 4, z: z.floor().to_i32() >> 4 } }
+
+/// Finds the outer gateway, in blocks, that an inner gateway leads to, from 1.13 on.
+@overflow(wrap)
+pub fn EndNoise.linked_gateway(noise: EndNoise, surface: SurfaceNoise, seed: u64, inner: Pos) -> Pos {
+    let target = noise.gateway_target(surface, seed, inner)
+    let corner = Pos { x: target.chunk.x * 16, z: target.chunk.z * 16 }
+    let center = target.block
+    // A known height in the area. Lower surfaces cannot win, so they need not be generated.
+    let y_min = 0
+    if noise.version > Version.V1_16 {
+        // The game loses the block it finds in the chunk to a mutable iterator, which ends up at the
+        // last position.
+        center = Pos { x: corner.x + 15, z: corner.z + 15 }
+    } else {
+        let area = Area { x: corner.x, z: corner.z, width: 16, height: 16 }
+        let heights: [f32; 256] = [0.0; 256]
+        noise.generate_heights(surface, mut heights, area, 1, 30)
+        noise.raise_to_islands(mut heights, seed, area, 1)
+        center = farthest_surface(heights, corner, center)
+        y_min = highest_floor(heights, y_min)
+    }
+
+    let area = Area { x: center.x - 16, z: center.z - 16, width: 33, height: 33 }
+    let heights: [f32; 1089] = [0.0; 1089]
+    noise.raise_to_islands(mut heights, seed, area, 1)
+    y_min = highest_floor(heights, y_min)
+    noise.generate_heights(surface, mut heights, area, 1, y_min)
+    noise.raise_to_islands(mut heights, seed, area, 1)
+
+    let highest: f32 = -1.0
+    for i in 0..33i32 {
+        for j in 0..33i32 {
+            let height = heights[(j * 33 + i).to_u64()]
+            if height <= highest { continue }
+            highest = height
+            center = Pos { x: area.x + i, z: area.z + j }
+        }
+    }
+    center
+}
+
+/// The surface block above y 30 in a chunk that is farthest from the world's center, or `fallback`.
+@overflow(wrap)
+priv fn farthest_surface(heights: [f32], corner: Pos, fallback: Pos) -> Pos {
+    let farthest: i64 = 0
+    let found = fallback
+    for j in 0..16i32 {
+        for i in 0..16i32 {
+            let y = heights[(j * 16 + i).to_u64()].to_i64()
+            if y < 30 { continue }
+            let x = (corner.x + i).to_i64()
+            let z = (corner.z + j).to_i64()
+            let distance = x * x + z * z + y * y
+            if distance > farthest {
+                farthest = distance
+                found = Pos { x: corner.x + i, z: corner.z + j }
+            }
+        }
+    }
+    found
+}
+
+priv fn highest_floor(heights: [f32], y_min: i32) -> i32 {
+    let highest = y_min
+    for height in heights { if height > highest.to_f32() { highest = height.floor().to_i32() } }
+    highest
+}

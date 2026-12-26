@@ -1,0 +1,70 @@
+/// The blocks of ores and what surrounds them, and the large ore veins of 1.18 and later.
+namespace cubiomes
+
+/// The blocks that ores, ore veins and carvers place or replace.
+@derive(Copy, Eq, Ord)
+pub enum Block {
+    AncientDebris, Andesite, Basalt, Blackstone, Clay, CoalOre, CopperOre, Deepslate, DiamondOre, Diorite, Dirt, EmeraldOre
+    GoldOre, Granite, Gravel, InfestedStone, IronOre, LapisOre, MagmaBlock, Netherrack, NetherGoldOre, NetherQuartzOre
+    RawCopperBlock, RawIronBlock, RedstoneOre, SoulSand, Stone, Tuff, Calcite, PackedIce
+}
+
+@derive(Copy)
+priv struct OreVein { ore: Block, raw: Block, filler: Block, y_min: i32, y_max: i32 }
+
+priv const COPPER_VEIN: OreVein = OreVein { ore: .CopperOre, raw: .RawCopperBlock, filler: .Granite, y_min: 0, y_max: 50 }
+priv const IRON_VEIN: OreVein = OreVein { ore: .IronOre, raw: .RawIronBlock, filler: .Tuff, y_min: -60, y_max: -8 }
+
+// The values that the game writes as floats and compares with doubles.
+priv const F32_0_08: f64 = 0.07999999821186065673828125
+priv const F32_0_1: f64 = 0.100000001490116119384765625
+priv const F32_0_3: f64 = 0.300000011920928955078125
+priv const F32_0_4: f64 = 0.4000000059604644775390625
+priv const F32_0_6: f64 = 0.60000002384185791015625
+
+/// The noise of the large copper and iron veins of a world.
+pub struct OreVeinNoise {
+    priv toggle: DoublePerlinNoise = DoublePerlinNoise {}
+    priv ridge_a: DoublePerlinNoise = DoublePerlinNoise {}
+    priv ridge_b: DoublePerlinNoise = DoublePerlinNoise {}
+    priv gap: DoublePerlinNoise = DoublePerlinNoise {}
+    priv positional: Xoroshiro
+}
+
+pub fn OreVeinNoise.new(version: Version, seed: u64) -> OreVeinNoise requires version >= Version.V1_18 {
+    let world = positional_random(seed)
+    // minecraft:ore
+    let ore = Xoroshiro { lo: world.lo ^ 0x9b88124de600116d, hi: world.hi ^ 0x2ae68055aa4a7761 }
+    let lo = ore.next_long()
+    let veins = OreVeinNoise { positional: Xoroshiro { lo, hi: ore.next_long() } }
+    // minecraft:ore_veininess, ore_vein_a, ore_vein_b and ore_gap
+    named_noise_init(mut veins.toggle, world, NoiseSeed { lo: 0x6b86c7820a307171, hi: 0xd87fb0fefd9c1624, octave_min: -8 }, AMPLITUDES_ONE)
+    named_noise_init(mut veins.ridge_a, world, NoiseSeed { lo: 0x4cd8d69b9a841649, hi: 0xcdd63f17bfe8f5ed, octave_min: -7 }, AMPLITUDES_ONE)
+    named_noise_init(mut veins.ridge_b, world, NoiseSeed { lo: 0x6b26220b31f7c6c9, hi: 0xae077edebf6aaec1, octave_min: -7 }, AMPLITUDES_ONE)
+    named_noise_init(mut veins.gap, world, NoiseSeed { lo: 0x9c4cc6b2fb0be4bb, hi: 0xbd5964705573bb5e, octave_min: -5 }, AMPLITUDES_ONE)
+    veins
+}
+
+/// The block that an ore vein places at a block position: ore, a block of raw ore, or the stone
+/// around it. `None` if no vein reaches the position.
+@overflow(wrap)
+pub fn OreVeinNoise.block_at(veins: OreVeinNoise, x: i32, y: i32, z: i32) -> Option<Block> {
+    if y < IRON_VEIN.y_min || y > COPPER_VEIN.y_max { return .None }
+    if sample_at(veins.ridge_a, 4 * x, 4 * y, 4 * z).abs() >= F32_0_08 { return .None }
+    if sample_at(veins.ridge_b, 4 * x, 4 * y, 4 * z).abs() >= F32_0_08 { return .None }
+
+    let toggle = veins.toggle.sample(x.to_f64() * 1.5, y.to_f64() * 1.5, z.to_f64() * 1.5)
+    let vein = if toggle > 0.0 { COPPER_VEIN } else { IRON_VEIN }
+    if y < vein.y_min || y > vein.y_max { return .None }
+    let richness = toggle.abs()
+    let edge_distance = std.num.min(vein.y_max - y, y - vein.y_min).to_f64()
+    if richness + clamped_map_range(edge_distance, 0.0, 20.0, -0.2, 0.0) < F32_0_4 { return .None }
+
+    let random = veins.positional.at(x, y, z)
+    if random.next_float() > 0.7 { return .None }
+    let ore_chance = clamped_map_range(richness, F32_0_4, F32_0_6, F32_0_1, F32_0_3)
+    if random.next_float().to_f64() < ore_chance && sample_at(veins.gap, x, y, z) > -F32_0_3 {
+        return .Some(if random.next_float() < 0.02 { vein.raw } else { vein.ore })
+    }
+    .Some(vein.filler)
+}

@@ -1,0 +1,269 @@
+/// Biome maps as pictures.
+namespace cubiomes
+
+/// The default colors, largely inspired by AMIDST but with additional biomes for 1.18 and later, and
+/// with some subtle changes to improve the contrast of the new world generation.
+priv const BIOME_COLORS: [(i32, u32); 97] = [
+    (Biome.OCEAN, 0x000070),
+    (Biome.PLAINS, 0x8db360),
+    (Biome.DESERT, 0xfa9418),
+    (Biome.WINDSWEPT_HILLS, 0x606060),
+    (Biome.FOREST, 0x056621),
+    (Biome.TAIGA, 0x0b6a5f),
+    (Biome.SWAMP, 0x07f9b2),
+    (Biome.RIVER, 0x0000ff),
+    (Biome.NETHER_WASTES, 0x572526),
+    (Biome.THE_END, 0x8080ff),
+    (Biome.FROZEN_OCEAN, 0x7070d6),
+    (Biome.FROZEN_RIVER, 0xa0a0ff),
+    (Biome.SNOWY_PLAINS, 0xffffff),
+    (Biome.SNOWY_MOUNTAINS, 0xa0a0a0),
+    (Biome.MUSHROOM_FIELDS, 0xff00ff),
+    (Biome.MUSHROOM_FIELD_SHORE, 0xa000ff),
+    (Biome.BEACH, 0xfade55),
+    (Biome.DESERT_HILLS, 0xd25f12),
+    (Biome.WOODED_HILLS, 0x22551c),
+    (Biome.TAIGA_HILLS, 0x163933),
+    (Biome.MOUNTAIN_EDGE, 0x72789a),
+    (Biome.JUNGLE, 0x507b0a),
+    (Biome.JUNGLE_HILLS, 0x2c4205),
+    (Biome.SPARSE_JUNGLE, 0x60930f),
+    (Biome.DEEP_OCEAN, 0x000030),
+    (Biome.STONY_SHORE, 0xa2a284),
+    (Biome.SNOWY_BEACH, 0xfaf0c0),
+    (Biome.BIRCH_FOREST, 0x307444),
+    (Biome.BIRCH_FOREST_HILLS, 0x1f5f32),
+    (Biome.DARK_FOREST, 0x40511a),
+    (Biome.SNOWY_TAIGA, 0x31554a),
+    (Biome.SNOWY_TAIGA_HILLS, 0x243f36),
+    (Biome.OLD_GROWTH_PINE_TAIGA, 0x596651),
+    (Biome.GIANT_TREE_TAIGA_HILLS, 0x454f3e),
+    (Biome.WINDSWEPT_FOREST, 0x5b7352),
+    (Biome.SAVANNA, 0xbdb25f),
+    (Biome.SAVANNA_PLATEAU, 0xa79d64),
+    (Biome.BADLANDS, 0xd94515),
+    (Biome.WOODED_BADLANDS, 0xb09765),
+    (Biome.BADLANDS_PLATEAU, 0xca8c65),
+    (Biome.SMALL_END_ISLANDS, 0x4b4bab),
+    (Biome.END_MIDLANDS, 0xc9c959),
+    (Biome.END_HIGHLANDS, 0xb5b536),
+    (Biome.END_BARRENS, 0x7070cc),
+    (Biome.WARM_OCEAN, 0x0000ac),
+    (Biome.LUKEWARM_OCEAN, 0x000090),
+    (Biome.COLD_OCEAN, 0x202070),
+    (Biome.DEEP_WARM_OCEAN, 0x000050),
+    (Biome.DEEP_LUKEWARM_OCEAN, 0x000040),
+    (Biome.DEEP_COLD_OCEAN, 0x202038),
+    (Biome.DEEP_FROZEN_OCEAN, 0x404090),
+    (Biome.SEASONAL_FOREST, 0x2f560f),
+    (Biome.RAINFOREST, 0x47840e),
+    (Biome.SHRUBLAND, 0x789e31),
+    (Biome.THE_VOID, 0x000000),
+    (Biome.SUNFLOWER_PLAINS, 0xb5db88),
+    (Biome.DESERT_LAKES, 0xffbc40),
+    (Biome.WINDSWEPT_GRAVELLY_HILLS, 0x888888),
+    (Biome.FLOWER_FOREST, 0x2d8e49),
+    (Biome.TAIGA_MOUNTAINS, 0x339287),
+    (Biome.SWAMP_HILLS, 0x2fffda),
+    (Biome.ICE_SPIKES, 0xb4dcdc),
+    (Biome.MODIFIED_JUNGLE, 0x78a332),
+    (Biome.MODIFIED_JUNGLE_EDGE, 0x88bb37),
+    (Biome.OLD_GROWTH_BIRCH_FOREST, 0x589c6c),
+    (Biome.TALL_BIRCH_HILLS, 0x47875a),
+    (Biome.DARK_FOREST_HILLS, 0x687942),
+    (Biome.SNOWY_TAIGA_MOUNTAINS, 0x597d72),
+    (Biome.OLD_GROWTH_SPRUCE_TAIGA, 0x818e79),
+    (Biome.GIANT_SPRUCE_TAIGA_HILLS, 0x6d7766),
+    (Biome.MODIFIED_GRAVELLY_MOUNTAINS, 0x839b7a),
+    (Biome.WINDSWEPT_SAVANNA, 0xe5da87),
+    (Biome.SHATTERED_SAVANNA_PLATEAU, 0xcfc58c),
+    (Biome.ERODED_BADLANDS, 0xff6d3d),
+    (Biome.MODIFIED_WOODED_BADLANDS_PLATEAU, 0xd8bf8d),
+    (Biome.MODIFIED_BADLANDS_PLATEAU, 0xf2b48d),
+    (Biome.BAMBOO_JUNGLE, 0x849500),
+    (Biome.BAMBOO_JUNGLE_HILLS, 0x5c6c04),
+    (Biome.SOUL_SAND_VALLEY, 0x4d3a2e),
+    (Biome.CRIMSON_FOREST, 0x981a11),
+    (Biome.WARPED_FOREST, 0x49907b),
+    (Biome.BASALT_DELTAS, 0x645f63),
+    (Biome.DRIPSTONE_CAVES, 0x4e3012),
+    (Biome.LUSH_CAVES, 0x283c00),
+    (Biome.MEADOW, 0x60a445),
+    (Biome.GROVE, 0x47726c),
+    (Biome.SNOWY_SLOPES, 0xc4c4c4),
+    (Biome.JAGGED_PEAKS, 0xdcdcc8),
+    (Biome.FROZEN_PEAKS, 0xb0b3ce),
+    (Biome.STONY_PEAKS, 0x7b8f74),
+    (Biome.DEEP_DARK, 0x031f29),
+    (Biome.MANGROVE_SWAMP, 0x2ccc8e),
+    (Biome.CHERRY_GROVE, 0xff91c8),
+    (Biome.PALE_GARDEN, 0x696d95),
+    (Biome.SULFUR_CAVES, 0xc8d232),
+    (Biome.DAPPLED_FOREST, 0xeb9234),
+    (Biome.ICE_CAVES, 0x37c5c8),
+]
+
+/// The colors of the temperature categories in the layers of 1.7 to 1.17: oceanic, warm, lush, cold
+/// and freezing.
+priv const TEMPERATURE_COLORS: [u32; 5] = [0x0000a0, 0xffc000, 0x00a000, 0x606060, 0xffffff]
+
+@derive(Copy, Eq)
+pub struct Color {
+    pub red: u8 = 0
+    pub green: u8 = 0
+    pub blue: u8 = 0
+}
+
+/// A color from a number such as `0x8db360`.
+pub fn Color.of_rgb(rgb: u32) -> Color {
+    Color { red: ((rgb >> 16) & 0xff).to_u8(), green: ((rgb >> 8) & 0xff).to_u8(), blue: (rgb & 0xff).to_u8() }
+}
+
+/// A color for each biome id from 0 to 255. Ids without a biome are black.
+pub struct BiomeColors { pub colors: [Color; 256] }
+
+pub fn BiomeColors.default() -> BiomeColors {
+    let map = BiomeColors { colors: [Color {}; 256] }
+    for (biome, rgb) in BIOME_COLORS { map.colors[biome.to_u64()] = Color.of_rgb(rgb) }
+    map
+}
+
+/// Colors for layers that hold temperature categories instead of biomes.
+pub fn BiomeColors.temperatures() -> BiomeColors {
+    let map = BiomeColors { colors: [Color {}; 256] }
+    for i in 0..TEMPERATURE_COLORS.len() { map.colors[i] = Color.of_rgb(TEMPERATURE_COLORS[i]) }
+    map
+}
+
+/// Reads colors from text with one biome per line, and returns the number of lines that had one.
+///
+/// A line has the name or the id of a biome and its color, either as a single number or as three.
+/// Numbers are decimal, or hexadecimal after `0x` or `#`. Other characters are ignored, as is
+/// everything after a semicolon.
+pub fn BiomeColors.parse(mut map: BiomeColors, text: str) -> u64 {
+    let count: u64 = 0
+    for line in text.split("\n") {
+        let (name, numbers) = color_line(line)
+        let named = biome_in_text(name)
+        // Without a name, the first number is the id.
+        let first: u64 = if named.is_some() { 0 } else { 1 }
+        if numbers.len() <= first { continue }
+        let id = named ?? (numbers[0] & 0xff).to_u64()
+        let color = match numbers.len() - first {
+            1 => Color.of_rgb(numbers[first])
+            3 => Color {
+                red: (numbers[first] & 0xff).to_u8()
+                green: (numbers[first + 1] & 0xff).to_u8()
+                blue: (numbers[first + 2] & 0xff).to_u8()
+            }
+            _ => { continue }
+        }
+        map.colors[id] = color
+        count += 1
+    }
+    count
+}
+
+/// The letters of a line in lower case, and its first four numbers.
+@overflow(wrap)
+priv fn color_line(line: str) -> (str, Vec<u32>) {
+    let letters = std.bytes.Bytes.new()
+    let numbers: Vec<u32> = []
+    let i: u64 = 0
+    while i < line.len {
+        let c = std.text.byte(line, i)
+        if c == ';' { break }
+        let hexadecimal = c == '0' && i + 1 < line.len && std.text.byte(line, i + 1) == 'x'
+        if c == '#' || hexadecimal || digit_value(c) < 10 {
+            let base: u32 = if c == '#' || hexadecimal { 16 } else { 10 }
+            i += if hexadecimal { 2 } else if c == '#' { 1 } else { 0 }
+            let number: u32 = 0
+            while i < line.len && digit_value(std.text.byte(line, i)) < base {
+                number = number * base + digit_value(std.text.byte(line, i))
+                i += 1
+            }
+            if numbers.len() < 4 { numbers.push(number) }
+            continue
+        }
+        if (c >= 'a' && c <= 'z') || c == '_' { letters.push_byte(c) }
+        if c >= 'A' && c <= 'Z' { letters.push_byte(c + 32) }
+        i += 1
+    }
+    (letters.to_str() ?? "", numbers)
+}
+
+/// The value of a hexadecimal digit, or 16 for other characters.
+priv fn digit_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u32() + 10 }
+    16
+}
+
+/// The biome with the longest name in the text, by its name before or after 1.18.
+priv fn biome_in_text(text: str) -> Option<u64> {
+    let longest: u64 = 0
+    let found: Option<u64> = .None
+    for id in 0..256i32 {
+        for version in [Version.NEWEST, Version.V1_17] {
+            if Biome.name(version, id) is .Some(name) {
+                if name.len > longest && std.text.contains(text, name) {
+                    longest = name.len
+                    found = .Some(id.to_u64())
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A picture with three bytes per pixel: red, green and blue.
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+/// Draws a map of biomes, stored in rows along x, with squares of `scale` pixels.
+///
+/// `reversed` puts the last row at the top. Ids outside 0 to 255, which some layers have, get a
+/// darker color of another biome.
+pub fn BiomeColors.image(map: BiomeColors, biomes: [i32], width: u64, height: u64, scale: u64, reversed: bool) -> Image
+requires biomes.len() == width * height
+requires scale >= 1 && scale <= 1024
+{
+    let line = 3 * width * scale
+    let pixels: Vec<u8> = Vec.with_capacity(line * height * scale)
+    let pixel_row = Vec.filled<u8>(line, 0)
+    for row in 0..height {
+        let source = if reversed { height - 1 - row } else { row }
+        let at: u64 = 0
+        for x in 0..width {
+            let color = map.color_of(biomes[source * width + x])
+            for _ in 0..scale {
+                pixel_row[at] = color.red
+                pixel_row[at + 1] = color.green
+                pixel_row[at + 2] = color.blue
+                at += 3
+            }
+        }
+        for _ in 0..scale { pixels.push_bytes(pixel_row) }
+    }
+    Image { width: width * scale, height: height * scale, pixels }
+}
+
+priv fn BiomeColors.color_of(map: BiomeColors, id: i32) -> Color {
+    if id >= 0 && id < 256 { return map.colors[id.to_u64()] }
+    let color = map.colors[(id & 0x7f).to_u64()]
+    Color { red: darker(color.red), green: darker(color.green), blue: darker(color.blue) }
+}
+
+priv fn darker(channel: u8) -> u8 { if channel > 40 { channel - 40 } else { 0 } }
+
+/// The picture as a PPM file.
+pub fn Image.to_ppm(image: Image) -> Vec<u8> {
+    let file = std.bytes.Bytes.new()
+    file.push_str("P6\n${image.width} ${image.height}\n255\n")
+    file.push_bytes(image.pixels)
+    std.bytes.Bytes.into_vec(move file)
+}

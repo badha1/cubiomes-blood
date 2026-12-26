@@ -1,0 +1,301 @@
+/// The splines that shape the Overworld terrain from 1.18 on.
+namespace cubiomes
+
+// The inputs of the terrain splines are a `[f32; 4]`: continentalness, erosion, ridges and weirdness.
+
+priv const INPUT_CONTINENTALNESS: u8 = 0
+priv const INPUT_EROSION: u8 = 1
+priv const INPUT_RIDGES: u8 = 2
+priv const INPUT_WEIRDNESS: u8 = 3
+
+/// A point of a spline. Its value is the constant `value`, or that of another spline when `spline`
+/// is not zero. Spline 0 is the root, which no other spline refers to.
+@derive(Copy)
+priv struct SplinePoint { location: f32 = 0.0, derivative: f32 = 0.0, value: f32 = 0.0, spline: u8 = 0 }
+
+@derive(Copy)
+priv struct Spline {
+    input: u8 = 0
+    len: u64 = 0
+    points: [SplinePoint; 12] = [SplinePoint {}; 12]
+}
+
+priv fn Spline.add(mut spline: Spline, location: f32, value: f32, derivative: f32) {
+    spline.points[spline.len] = SplinePoint { location, derivative, value }
+    spline.len += 1
+}
+
+priv fn Spline.add_spline(mut spline: Spline, location: f32, index: u8) {
+    spline.points[spline.len] = SplinePoint { location, spline: index }
+    spline.len += 1
+}
+
+/// Adds a spline to the list and returns its index.
+priv fn spline_push(mut splines: Vec<Spline>, spline: Spline) -> u8 {
+    splines.push(spline)
+    (splines.len() - 1).to_u8()
+}
+
+/// Peaks and valleys: the folded weirdness that the terrain calls ridges.
+@inline
+pub fn peaks_and_valleys(weirdness: f32) -> f32 {
+    -(((weirdness.abs() - 0.6666667).abs()) - 0.33333334) * 3.0
+}
+
+priv fn lerp_f32(part: f32, from: f32, to: f32) -> f32 {
+    lerp(part.to_f64(), from.to_f64(), to.to_f64()).to_f32()
+}
+
+priv fn offset_value(weirdness: f32, continentalness: f32) -> f32 {
+    let f0: f32 = 1.0 - (1.0 - continentalness) * 0.5
+    let f1: f32 = 0.5 * (1.0 - continentalness)
+    let f2: f32 = (weirdness + 1.17) * 0.46082947
+    let offset = f2 * f0 - f1
+    let offset_min: f32 = if weirdness < -0.7 { -0.2222 } else { 0.0 }
+    if offset > offset_min { offset } else { offset_min }
+}
+
+/// The ridge spline of mountainous land (`buildMountainRidgeSplineWithPoints`).
+priv fn add_mountain_spline(mut splines: Vec<Spline>, f: f32, plateau: bool) -> u8 {
+    let spline = Spline { input: INPUT_RIDGES }
+    let low = offset_value(-1.0, f)
+    let high = offset_value(1.0, f)
+    let slope: f32 = 1.0 - (1.0 - f) * 0.5
+    let base: f32 = 0.5 * (1.0 - f)
+    let zero: f32 = base / (0.46082947 * slope) - 1.17
+    if zero > -0.65 && zero < 1.0 {
+        let at_65 = offset_value(-0.65, f)
+        let at_75 = offset_value(-0.75, f)
+        let at_zero = offset_value(zero, f)
+        let rise: f32 = (high - at_zero) / (1.0 - zero)
+        spline.add(-1.0, low, (at_75 - low) * 4.0)
+        spline.add(-0.75, at_75, 0.0)
+        spline.add(-0.65, at_65, 0.0)
+        spline.add(zero - 0.01, at_zero, 0.0)
+        spline.add(zero, at_zero, rise)
+        spline.add(1.0, high, rise)
+    } else {
+        let rise: f32 = (high - low) * 0.5
+        if plateau {
+            spline.add(-1.0, if low.to_f64() > 0.2 { low } else { 0.2 }, 0.0)
+            spline.add(0.0, lerp_f32(0.5, low, high), rise)
+        } else {
+            spline.add(-1.0, low, rise)
+        }
+        spline.add(1.0, high, rise)
+    }
+    spline_push(mut splines, spline)
+}
+
+/// The ridge spline of flatter land (`buildErosionOffsetSpline`'s ridge splines). The values are at
+/// ridges of -1, -0.4, 0, 0.4 and 1.
+priv fn add_ridge_spline(mut splines: Vec<Spline>, values: [f32; 5], rise_min: f32) -> u8 {
+    let spline = Spline { input: INPUT_RIDGES }
+    let first: f32 = 0.5 * (values[1] - values[0])
+    let rise = if first < rise_min { rise_min } else { first }
+    let middle: f32 = 5.0 * (values[2] - values[1])
+    spline.add(-1.0, values[0], rise)
+    spline.add(-0.4, values[1], if rise < middle { rise } else { middle })
+    spline.add(0.0, values[2], middle)
+    spline.add(0.4, values[3], 2.0 * (values[3] - values[2]))
+    spline.add(1.0, values[4], 0.7 * (values[4] - values[3]))
+    spline_push(mut splines, spline)
+}
+
+/// The shape of the land at one continentalness, by erosion.
+@derive(Copy)
+priv struct LandShape { f: f32, g: f32, h: f32, i: f32, j: f32, k: f32, plateau: bool }
+
+priv fn add_land_spline(mut splines: Vec<Spline>, shape: LandShape) -> u8 {
+    let f = shape.f
+    let g = shape.g
+    let h = shape.h
+    let i = shape.i
+    let j = shape.j
+    let k = shape.k
+    let half: f32 = 0.5 * i
+    let end: f32 = i * 0.6
+
+    let spline = Spline { input: INPUT_EROSION }
+    spline.add_spline(-0.85, add_mountain_spline(mut splines, lerp_f32(i, 0.6, 1.5), shape.plateau))
+    spline.add_spline(-0.7, add_mountain_spline(mut splines, lerp_f32(i, 0.6, 1.0), shape.plateau))
+    spline.add_spline(-0.4, add_mountain_spline(mut splines, i, shape.plateau))
+    spline.add_spline(-0.35, add_ridge_spline(mut splines, [f - 0.15, half, half, half, end], 0.5))
+    spline.add_spline(-0.1, add_ridge_spline(mut splines, [f, j * i, g * i, half, end], 0.5))
+    let flat = add_ridge_spline(mut splines, [f, j, j, g, h], 0.5)
+    spline.add_spline(0.2, flat)
+    if shape.plateau {
+        let shattered = Spline { input: INPUT_RIDGES }
+        shattered.add(-1.0, f, 0.0)
+        shattered.add_spline(-0.4, flat)
+        shattered.add(0.0, h + 0.07, 0.0)
+        let shattered_index = spline_push(mut splines, shattered)
+        spline.add_spline(0.4, flat)
+        spline.add_spline(0.45, shattered_index)
+        spline.add_spline(0.55, shattered_index)
+        spline.add_spline(0.58, flat)
+    }
+    spline.add_spline(0.7, add_ridge_spline(mut splines, [-0.02, k, k, g, h], 0.0))
+    spline_push(mut splines, spline)
+}
+
+/// Builds the offset spline of the Overworld. It is the same for every seed and version.
+priv fn terrain_splines() -> Vec<Spline> {
+    let splines: Vec<Spline> = Vec.with_capacity(48)
+    splines.push(Spline {})
+    let coast = LandShape { f: -0.15, g: 0.0, h: 0.0, i: 0.1, j: 0.0, k: -0.03, plateau: false }
+    let near = LandShape { f: -0.1, g: 0.03, h: 0.1, i: 0.1, j: 0.01, k: -0.03, plateau: false }
+    let middle = LandShape { f: -0.1, g: 0.03, h: 0.1, i: 0.7, j: 0.01, k: -0.03, plateau: true }
+    let far = LandShape { f: -0.05, g: 0.03, h: 0.1, i: 1.0, j: 0.01, k: 0.01, plateau: true }
+
+    let root = Spline { input: INPUT_CONTINENTALNESS }
+    root.add(-1.1, 0.044, 0.0)
+    root.add(-1.02, -0.2222, 0.0)
+    root.add(-0.51, -0.2222, 0.0)
+    root.add(-0.44, -0.12, 0.0)
+    root.add(-0.18, -0.12, 0.0)
+    let coast_index = add_land_spline(mut splines, coast)
+    root.add_spline(-0.16, coast_index)
+    root.add_spline(-0.15, coast_index)
+    root.add_spline(-0.1, add_land_spline(mut splines, near))
+    root.add_spline(0.25, add_land_spline(mut splines, middle))
+    root.add_spline(1.0, add_land_spline(mut splines, far))
+    splines[0] = root
+    splines
+}
+
+// ── Factor and jaggedness ──────────────────────────────────────────────────────
+
+priv fn spline_step(mut splines: Vec<Spline>, input: u8, location_from: f32, from: f32, location_to: f32, to: f32) -> u8 {
+    let spline = Spline { input }
+    spline.add(location_from, from, 0.0)
+    spline.add(location_to, to, 0.0)
+    spline_push(mut splines, spline)
+}
+
+/// `getErosionFactor` of the game's terrain provider.
+priv fn add_erosion_factor_spline(mut splines: Vec<Spline>, value: f32, shattered: bool) -> u8 {
+    let base = spline_step(mut splines, INPUT_WEIRDNESS, -0.2, 6.3, 0.2, value)
+    let spline = Spline { input: INPUT_EROSION }
+    spline.add_spline(-0.6, base)
+    spline.add_spline(-0.5, spline_step(mut splines, INPUT_WEIRDNESS, -0.05, 6.3, 0.05, 2.67))
+    spline.add_spline(-0.35, base)
+    spline.add_spline(-0.25, base)
+    spline.add_spline(-0.1, spline_step(mut splines, INPUT_WEIRDNESS, -0.05, 2.67, 0.05, 6.3))
+    spline.add_spline(0.03, base)
+    if shattered {
+        let weirdness = spline_step(mut splines, INPUT_WEIRDNESS, 0.0, value, 0.1, 0.625)
+        let ridges = Spline { input: INPUT_RIDGES }
+        ridges.add(-0.9, value, 0.0)
+        ridges.add_spline(-0.69, weirdness)
+        let ridges_index = spline_push(mut splines, ridges)
+        spline.add(0.35, value, 0.0)
+        spline.add_spline(0.45, ridges_index)
+        spline.add_spline(0.55, ridges_index)
+        spline.add(0.62, value, 0.0)
+    } else {
+        let falling = Spline { input: INPUT_RIDGES }
+        falling.add_spline(-0.7, base)
+        falling.add(-0.15, 1.37, 0.0)
+        let falling_index = spline_push(mut splines, falling)
+        let peaks = Spline { input: INPUT_RIDGES }
+        peaks.add_spline(0.45, base)
+        peaks.add(0.7, 1.56, 0.0)
+        let peaks_index = spline_push(mut splines, peaks)
+        spline.add_spline(0.05, peaks_index)
+        spline.add_spline(0.4, peaks_index)
+        spline.add_spline(0.45, falling_index)
+        spline.add_spline(0.55, falling_index)
+        spline.add(0.58, value, 0.0)
+    }
+    spline_push(mut splines, spline)
+}
+
+priv fn factor_splines() -> Vec<Spline> {
+    let splines: Vec<Spline> = Vec.with_capacity(32)
+    splines.push(Spline {})
+    let root = Spline { input: INPUT_CONTINENTALNESS }
+    root.add(-0.19, 3.95, 0.0)
+    root.add_spline(-0.15, add_erosion_factor_spline(mut splines, 6.25, true))
+    root.add_spline(-0.1, add_erosion_factor_spline(mut splines, 5.47, true))
+    root.add_spline(0.03, add_erosion_factor_spline(mut splines, 5.08, true))
+    root.add_spline(0.06, add_erosion_factor_spline(mut splines, 4.69, false))
+    splines[0] = root
+    splines
+}
+
+/// Adds the jaggedness of one weirdness band to a ridge spline.
+priv fn add_weirdness_jaggedness(mut splines: Vec<Spline>, mut ridges: Spline, location: f32, magnitude: f32) {
+    if magnitude > 0.0 {
+        let low: f32 = 0.63 * magnitude
+        let high: f32 = 0.3 * magnitude
+        ridges.add_spline(location, spline_step(mut splines, INPUT_WEIRDNESS, -0.01, low, 0.01, high))
+    } else {
+        ridges.add(location, 0.0, 0.0)
+    }
+}
+
+priv fn add_ridge_jaggedness_spline(mut splines: Vec<Spline>, high: f32, middle: f32) -> u8 {
+    let from = peaks_and_valleys(0.4)
+    let to = peaks_and_valleys(0.56666666)
+    let ridges = Spline { input: INPUT_RIDGES }
+    ridges.add(from, 0.0, 0.0)
+    add_weirdness_jaggedness(mut splines, mut ridges, (from + to) / 2.0, middle)
+    add_weirdness_jaggedness(mut splines, mut ridges, 1.0, high)
+    spline_push(mut splines, ridges)
+}
+
+priv fn add_erosion_jaggedness_spline(mut splines: Vec<Spline>, eroded_least: u8, eroded_less: u8) -> u8 {
+    let spline = Spline { input: INPUT_EROSION }
+    spline.add_spline(-1.0, eroded_least)
+    spline.add_spline(-0.78, eroded_less)
+    spline.add_spline(-0.5775, eroded_less)
+    spline.add(-0.375, 0.0, 0.0)
+    spline_push(mut splines, spline)
+}
+
+priv fn jaggedness_splines() -> Vec<Spline> {
+    let splines: Vec<Spline> = Vec.with_capacity(16)
+    splines.push(Spline {})
+    let near_least = add_ridge_jaggedness_spline(mut splines, 1.0, 0.0)
+    let near_less = add_ridge_jaggedness_spline(mut splines, 0.5, 0.0)
+    let far_least = add_ridge_jaggedness_spline(mut splines, 1.0, 1.0)
+    let root = Spline { input: INPUT_CONTINENTALNESS }
+    root.add(-0.11, 0.0, 0.0)
+    root.add_spline(0.03, add_erosion_jaggedness_spline(mut splines, near_least, near_less))
+    root.add_spline(0.65, add_erosion_jaggedness_spline(mut splines, far_least, near_least))
+    splines[0] = root
+    splines
+}
+
+// ── Evaluation ─────────────────────────────────────────────────────────────────
+
+@inline
+priv fn spline_point_value(splines: [Spline], point: SplinePoint, inputs: [f32; 4]) -> f32 {
+    if point.spline == 0 { point.value } else { spline_sample(splines, point.spline, inputs) }
+}
+
+/// Evaluates a spline. A nested spline has another input than the one that refers to it, except for
+/// one ridge spline inside another, so the recursion is at most four deep.
+priv fn spline_sample(splines: [Spline], index: u8, inputs: [f32; 4]) -> f32 {
+    let len = splines[index].len
+    let f = inputs[splines[index].input]
+    let i: u64 = 0
+    while i < len && splines[index].points[i].location < f { i += 1 }
+    if i == 0 || i == len {
+        // Beyond its ends the spline continues as a line.
+        let point = splines[index].points[if i == 0 { 0 } else { len - 1 }]
+        return spline_point_value(splines, point, inputs) + point.derivative * (f - point.location)
+    }
+    let from = splines[index].points[i - 1]
+    let to = splines[index].points[i]
+    let width = to.location - from.location
+    let k = (f - from.location) / width
+    let n = spline_point_value(splines, from, inputs)
+    let o = spline_point_value(splines, to, inputs)
+    let p = from.derivative * width - (o - n)
+    let q = -to.derivative * width + (o - n)
+    let part = k.to_f64()
+    let bend = (k * (1.0 - k)).to_f64() * lerp(part, p.to_f64(), q.to_f64())
+    (lerp(part, n.to_f64(), o.to_f64()) + bend).to_f32()
+}

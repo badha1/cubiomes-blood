@@ -1,0 +1,479 @@
+/// Improved Perlin noise, 2D simplex noise and the octave stacks built from them.
+namespace cubiomes
+
+/// One Perlin noise map.
+///
+/// `d` is a permutation of `0..256` with its first entry repeated at the end, so that `d[i + 1]`
+/// needs no wrap for a byte `i`.
+pub struct PerlinNoise {
+    pub d: [u8; 257] = [0; 257]
+    /// The integer part, fraction and faded fraction of `b`, for samples at `y == 0`.
+    pub h2: u8 = 0
+    pub a: f64 = 0.0
+    pub b: f64 = 0.0
+    pub c: f64 = 0.0
+    pub amplitude: f64 = 1.0
+    pub lacunarity: f64 = 1.0
+    pub d2: f64 = 0.0
+    pub t2: f64 = 0.0
+}
+
+/// A sum of Perlin noise maps with different frequencies.
+pub struct OctaveNoise { pub octaves: Vec<PerlinNoise> = [] }
+
+/// Two octave stacks sampled at slightly different frequencies.
+pub struct DoublePerlinNoise {
+    pub amplitude: f64 = 0.0
+    pub octaves_a: OctaveNoise = OctaveNoise {}
+    pub octaves_b: OctaveNoise = OctaveNoise {}
+}
+
+/// The y offset that Minecraft 1.17 added before rounding a smeared sample.
+pub const PERLIN_Y_SHIFT_1_17: f64 = 0.00000010000000116860974
+
+priv const GRADIENT_X: [f64; 16] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+priv const GRADIENT_Y: [f64; 16] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+priv const GRADIENT_Z: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+
+@inline(always)
+priv fn gradient_dot(hash: u8, x: f64, y: f64, z: f64) -> f64 {
+    let i = hash & 0xf
+    GRADIENT_X[i] * x + GRADIENT_Y[i] * y + GRADIENT_Z[i] * z
+}
+
+@inline(always)
+priv fn fade(t: f64) -> f64 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+// ── Initialization ─────────────────────────────────────────────────────────────
+
+/// Fills in the values that depend on the offsets and the permutation.
+priv fn perlin_finish(mut noise: PerlinNoise) {
+    noise.d[256] = noise.d[0]
+    let floor_b = noise.b.floor()
+    noise.h2 = floor_b.to_i32().to_u8()
+    noise.d2 = noise.b - floor_b
+    noise.t2 = fade(noise.d2)
+    noise.amplitude = 1.0
+    noise.lacunarity = 1.0
+}
+
+pub fn PerlinNoise.init_java(mut noise: PerlinNoise, mut r: JavaRandom) {
+    noise.a = r.next_double() * 256.0
+    noise.b = r.next_double() * 256.0
+    noise.c = r.next_double() * 256.0
+    for i in 0..256u64 { noise.d[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = r.next_int(256 - i.to_i32()).to_u64() + i
+        let swapped = noise.d[i]
+        noise.d[i] = noise.d[j]
+        noise.d[j] = swapped
+    }
+    perlin_finish(mut noise)
+}
+
+pub fn PerlinNoise.init_xoroshiro(mut noise: PerlinNoise, mut xr: Xoroshiro) {
+    noise.a = xr.next_double() * 256.0
+    noise.b = xr.next_double() * 256.0
+    noise.c = xr.next_double() * 256.0
+    for i in 0..256u64 { noise.d[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = xr.next_int(256 - i.to_u32()).to_u64() + i
+        let swapped = noise.d[i]
+        noise.d[i] = noise.d[j]
+        noise.d[j] = swapped
+    }
+    perlin_finish(mut noise)
+}
+
+/// Resizes the stack to `count` octaves. Reseeding keeps the storage, so it doesn't allocate.
+pub fn OctaveNoise.resize(mut noise: OctaveNoise, count: u64) {
+    noise.octaves.truncate(count)
+    noise.octaves.reserve(count)
+    while noise.octaves.len() < count { noise.octaves.push(PerlinNoise {}) }
+}
+
+/// The amplitude and lacunarity of the first of `len` octaves that end at `octave_min + len - 1`.
+priv fn legacy_octave_start(octave_min: i32, len: i32) -> (f64, f64) requires len >= 1 && len < 63 requires octave_min + len <= 1 {
+    let end = octave_min + len - 1
+    let persistence = 1.0 / ((1u64 << len.to_u64()).to_f64() - 1.0)
+    let lacunarity = 1.0 / (1u64 << (-end).to_u64()).to_f64()
+    (persistence, lacunarity)
+}
+
+/// Initializes legacy octave noise using Java Random, with `len` octaves from `octave_min` up.
+/// The last octave cannot be above zero.
+pub fn OctaveNoise.init_java(mut noise: OctaveNoise, mut r: JavaRandom, octave_min: i32, len: i32) {
+    let start = legacy_octave_start(octave_min, len)
+    let persistence = start.0
+    let lacunarity = start.1
+    let end = octave_min + len - 1
+    if end != 0 { r.skip((-end * 262).to_u64()) }
+    noise.resize(len.to_u64())
+    for i in 0..len.to_u64() {
+        noise.octaves[i].init_java(mut r)
+        noise.octaves[i].amplitude = persistence
+        noise.octaves[i].lacunarity = lacunarity
+        persistence *= 2.0
+        lacunarity *= 0.5
+    }
+}
+
+/// Initializes legacy octave noise using Xoroshiro. See `OctaveNoise.init_java`.
+pub fn OctaveNoise.init_xoroshiro_legacy(mut noise: OctaveNoise, mut xr: Xoroshiro, octave_min: i32, len: i32) {
+    let start = legacy_octave_start(octave_min, len)
+    let persistence = start.0
+    let lacunarity = start.1
+    let end = octave_min + len - 1
+    if end != 0 { xr.skip((-end * 262).to_u64()) }
+    noise.resize(len.to_u64())
+    for i in 0..len.to_u64() {
+        noise.octaves[i].init_xoroshiro(mut xr)
+        noise.octaves[i].amplitude = persistence
+        noise.octaves[i].lacunarity = lacunarity
+        persistence *= 2.0
+        lacunarity *= 0.5
+    }
+}
+
+/// How the octaves of Beta noise progress from the first one.
+@derive(Copy)
+pub struct BetaOctaves {
+    pub count: u64
+    pub lacunarity: f64
+    pub lacunarity_factor: f64 = 0.5
+    pub persistence: f64 = 1.0
+    pub persistence_factor: f64 = 2.0
+}
+
+pub fn OctaveNoise.init_beta(mut noise: OctaveNoise, mut r: JavaRandom, options: BetaOctaves) {
+    let persistence = options.persistence
+    let lacunarity = options.lacunarity
+    noise.resize(options.count)
+    for i in 0..options.count {
+        noise.octaves[i].init_java(mut r)
+        noise.octaves[i].amplitude = persistence
+        noise.octaves[i].lacunarity = lacunarity
+        persistence *= options.persistence_factor
+        lacunarity *= options.lacunarity_factor
+    }
+}
+
+/// The MD5 hashes of "octave_-16" to "octave_0".
+priv const OCTAVE_HASHES: [[u64; 2]; 17] = [
+    [0xc613bf766619f992, 0x954753f86691b86a],
+    [0x7eee475a921c6cf5, 0xf2bd39426f8da413],
+    [0xfc0027cef9683114, 0xb758d3954dcbfdd3],
+    [0xd1fc8a05be565eca, 0xdc2a3915cbdda25b],
+    [0xb198de63a8012672, 0x7b84cad43ef7b5a8],
+    [0x0fd787bfbc403ec3, 0x74a4a31ca21b48b8],
+    [0x36d326eed40efeb2, 0x5be9ce18223c636a],
+    [0x082fe255f8be6631, 0x4e96119e22dedc81],
+    [0x0ef68ec68504005e, 0x48b6bf93a2789640],
+    [0xf11268128982754f, 0x257a1d670430b0aa],
+    [0xe51c98ce7d1de664, 0x5f9478a733040c45],
+    [0x6d7b49e7e429850a, 0x2e3063c622a24777],
+    [0xbd90d5377ba1b762, 0xc07317d419a7548d],
+    [0x53d39c6752dac858, 0xbcd1c5a80ab65b3e],
+    [0xb4a24d7a84e7677b, 0x023ff9668e89b5c4],
+    [0xdffa22b534c5f608, 0xb9b67517d3665ca9],
+    [0xd50708086cef4d7c, 0x6e1651ecc7f43309],
+]
+
+/// Initializes the octave noise of Minecraft 1.18 and later. Octaves with a zero amplitude are left
+/// out, and at most `count_max` octaves are kept. Returns the number of octaves.
+pub fn OctaveNoise.init_xoroshiro(mut noise: OctaveNoise, mut xr: Xoroshiro, amplitudes: [f64], octave_min: i32, count_max: u64) -> u64 {
+    assert octave_min <= 0 && octave_min >= -16
+    let len = amplitudes.len()
+    assert len >= 1 && len <= 16
+    let lacunarity = 1.0 / (1u64 << (-octave_min).to_u64()).to_f64()
+    let persistence = (1u64 << (len - 1)).to_f64() / ((1u64 << len) - 1).to_f64()
+    let lo = xr.next_long()
+    let hi = xr.next_long()
+    let nonzero: u64 = 0
+    for amplitude in amplitudes {
+        if amplitude != 0.0 { nonzero += 1 }
+    }
+    let count = if nonzero < count_max { nonzero } else { count_max }
+    noise.resize(count)
+    let hash_offset = (16 + octave_min).to_u64()
+    let n: u64 = 0
+    for i in 0..len {
+        if n == count { break }
+        if amplitudes[i] != 0.0 {
+            let octave_random = Xoroshiro {
+                lo: lo ^ OCTAVE_HASHES[hash_offset + i][0]
+                hi: hi ^ OCTAVE_HASHES[hash_offset + i][1]
+            }
+            noise.octaves[n].init_xoroshiro(mut octave_random)
+            noise.octaves[n].amplitude = amplitudes[i] * persistence
+            noise.octaves[n].lacunarity = lacunarity
+            n += 1
+        }
+        lacunarity *= 2.0
+        persistence *= 0.5
+    }
+    count
+}
+
+/// Initializes legacy double Perlin noise with `len` octaves in each stack.
+pub fn DoublePerlinNoise.init_java(mut noise: DoublePerlinNoise, mut r: JavaRandom, octave_min: i32, len: i32) {
+    noise.amplitude = (10.0 / 6.0) * len.to_f64() / (len + 1).to_f64()
+    noise.octaves_a.init_java(mut r, octave_min, len)
+    noise.octaves_b.init_java(mut r, octave_min, len)
+}
+
+/// Initializes the double Perlin noise of Minecraft 1.18 and later. `amplitudes` needs a nonzero
+/// entry. A `count_max` limits the octaves of both stacks together. Returns the number of octaves.
+pub fn DoublePerlinNoise.init_xoroshiro(mut noise: DoublePerlinNoise, mut xr: Xoroshiro, amplitudes: [f64], octave_min: i32, count_max: Option<u64>) -> u64 {
+    let limit_a = std.u64.MAX
+    let limit_b = std.u64.MAX
+    if count_max is .Some(limit) {
+        limit_a = (limit + 1) / 2
+        limit_b = limit - limit_a
+    }
+    let count_a = noise.octaves_a.init_xoroshiro(mut xr, amplitudes, octave_min, limit_a)
+    let count_b = noise.octaves_b.init_xoroshiro(mut xr, amplitudes, octave_min, limit_b)
+
+    // The amplitude depends on the span between the first and last nonzero octaves.
+    let first = amplitudes.len()
+    let last: u64 = 0
+    for i in 0..amplitudes.len() {
+        if amplitudes[i] != 0.0 {
+            if first == amplitudes.len() { first = i }
+            last = i
+        }
+    }
+    assert first < amplitudes.len()
+    let span = last - first + 1
+    noise.amplitude = (5 * span).to_f64() / (3 * (span + 1)).to_f64()
+    count_a + count_b
+}
+
+// ── Sampling ───────────────────────────────────────────────────────────────────
+//
+// The loops over octaves use an index because `for p in noise.octaves` copies each map.
+
+/// The gradients of two corners at once, for the 256 pairs of hashes. Each has the x, y and z
+/// components of both corners, in this order.
+priv const GRADIENT_PAIRS: [f64; 1536] = gradient_pairs()
+
+priv fn gradient_pairs() -> [f64; 1536] {
+    let pairs: [f64; 1536] = [0.0; 1536]
+    for i in 0..256u64 {
+        let first = i & 15
+        let second = i >> 4
+        pairs[i * 6] = GRADIENT_X[first]
+        pairs[i * 6 + 1] = GRADIENT_X[second]
+        pairs[i * 6 + 2] = GRADIENT_Y[first]
+        pairs[i * 6 + 3] = GRADIENT_Y[second]
+        pairs[i * 6 + 4] = GRADIENT_Z[first]
+        pairs[i * 6 + 5] = GRADIENT_Z[second]
+    }
+    pairs
+}
+
+/// The products of an offset with the gradients of the corners at `d[i]` and `d[i + 1]`.
+///
+/// The components of the gradients are -1, 0 and 1, so the fused operations round as separate ones.
+@inline(always) @overflow(wrap)
+priv fn gradient_dot_pair(d: [u8; 257], i: u8, x: f64, y: f64, z: simd<f64, 2>) -> simd<f64, 2> {
+    let pair = ((d[i] & 15) | (d[i.to_u64() + 1] << 4)).to_u64() * 6
+    // Loaded here and not in a helper, because the compiler stops inlining at this depth.
+    let gradient_x = std.simd.f64x2.from_array([GRADIENT_PAIRS[pair], GRADIENT_PAIRS[pair + 1]])
+    let gradient_y = std.simd.f64x2.from_array([GRADIENT_PAIRS[pair + 2], GRADIENT_PAIRS[pair + 3]])
+    let gradient_z = std.simd.f64x2.from_array([GRADIENT_PAIRS[pair + 4], GRADIENT_PAIRS[pair + 5]])
+    let sum = gradient_x * std.simd.f64x2.splat(x)
+    sum = std.simd.f64x2.fma(gradient_y, std.simd.f64x2.splat(y), sum)
+    std.simd.f64x2.fma(gradient_z, z, sum)
+}
+
+@inline(always)
+priv fn lerp_pair(part: f64, from: simd<f64, 2>, to: simd<f64, 2>) -> simd<f64, 2> {
+    from + (std.simd.f64x2.splat(part) * (to - from))
+}
+
+/// Interpolates between the gradients at the corners of a lattice cell. `h1`, `h2` and `h3` are the
+/// cell, and `d1`, `d2` and `d3` the position in it. The vectors hold the corners at both ends of
+/// the z axis.
+@inline(always) @overflow(wrap)
+priv fn perlin_cell(d: [u8; 257], h1: u8, h2: u8, h3: u8, d1: f64, d2: f64, d3: f64, t2: f64) -> f64 {
+    let a1 = d[h1] + h2
+    let b1 = d[h1.to_u64() + 1] + h2
+    let a2 = d[a1] + h3
+    let a3 = d[a1.to_u64() + 1] + h3
+    let b2 = d[b1] + h3
+    let b3 = d[b1.to_u64() + 1] + h3
+
+    let z = std.simd.f64x2.from_array([d3, d3 - 1.0])
+    let t1 = fade(d1)
+    let low = lerp_pair(t1, gradient_dot_pair(d, a2, d1, d2, z), gradient_dot_pair(d, b2, d1 - 1.0, d2, z))
+    let high = lerp_pair(t1, gradient_dot_pair(d, a3, d1, d2 - 1.0, z), gradient_dot_pair(d, b3, d1 - 1.0, d2 - 1.0, z))
+    let ends = lerp_pair(t2, low, high)
+    lerp(fade(d3), std.simd.f64x2.lane(ends, 0), std.simd.f64x2.lane(ends, 1))
+}
+
+@inline(always)
+priv fn perlin_sample_shifted(noise: PerlinNoise, x: f64, y: f64, z: f64, y_amp: f64, y_max: f64, y_shift: f64) -> f64 {
+    let h2 = noise.h2
+    let d2 = noise.d2
+    let t2 = noise.t2
+    if y != 0.0 {
+        let position = y + noise.b
+        let floor_y = position.floor()
+        d2 = position - floor_y
+        h2 = floor_y.to_i32().to_u8()
+        t2 = fade(d2)
+    }
+    let d1 = x + noise.a
+    let d3 = z + noise.c
+    let i1 = d1.floor()
+    let i3 = d3.floor()
+    d1 -= i1
+    d3 -= i3
+    if y_amp != 0.0 {
+        let y_clamp = if y_max >= 0.0 && y_max < d2 { y_max } else { d2 }
+        d2 -= (y_clamp / y_amp + y_shift).floor() * y_amp
+    }
+    perlin_cell(noise.d, i1.to_i32().to_u8(), h2, i3.to_i32().to_u8(), d1, d2, d3, t2)
+}
+
+/// Samples Perlin noise. A nonzero `y_amp` smears the y axis in steps of that size.
+pub fn PerlinNoise.sample(noise: PerlinNoise, x: f64, y: f64, z: f64, y_amp: f64, y_max: f64) -> f64 {
+    perlin_sample_shifted(noise, x, y, z, y_amp, y_max, 0.0)
+}
+
+/// Samples Perlin noise as Minecraft 1.17 and later do.
+pub fn PerlinNoise.sample_1_17(noise: PerlinNoise, x: f64, y: f64, z: f64, y_amp: f64, y_max: f64) -> f64 {
+    perlin_sample_shifted(noise, x, y, z, y_amp, y_max, PERLIN_Y_SHIFT_1_17)
+}
+
+@inline(always)
+priv fn simplex_gradient(hash: u8, x: f64, y: f64) -> f64 {
+    let falloff = 0.5 - x * x - y * y - 0.0
+    if falloff < 0.0 { return 0.0 }
+    let squared = falloff * falloff
+    squared * squared * gradient_dot(hash, x, y, 0.0)
+}
+
+priv const SIMPLEX_SKEW: f64 = 0.3660254037844386
+priv const SIMPLEX_UNSKEW: f64 = 0.21132486540518713
+
+@overflow(wrap)
+pub fn PerlinNoise.sample_simplex_2d(noise: PerlinNoise, x: f64, y: f64) -> f64 {
+    let skewed = (x + y) * SIMPLEX_SKEW
+    let hx = (x + skewed).floor().to_i32()
+    let hz = (y + skewed).floor().to_i32()
+    let unskewed = (hx + hz).to_f64() * SIMPLEX_UNSKEW
+    let x0 = x - (hx.to_f64() - unskewed)
+    let y0 = y - (hz.to_f64() - unskewed)
+    let offset_x: i32 = if x0 > y0 { 1 } else { 0 }
+    let offset_z = 1 - offset_x
+    let x1 = x0 - offset_x.to_f64() + SIMPLEX_UNSKEW
+    let y1 = y0 - offset_z.to_f64() + SIMPLEX_UNSKEW
+    let x2 = x0 - 1.0 + 2.0 * SIMPLEX_UNSKEW
+    let y2 = y0 - 1.0 + 2.0 * SIMPLEX_UNSKEW
+    let g0 = noise.d[hz.to_u8()]
+    let g1 = noise.d[(hz + offset_z).to_u8()]
+    let g2 = noise.d[(hz + 1).to_u8()]
+    let hash0 = noise.d[g0 + hx.to_u8()]
+    let hash1 = noise.d[g1 + (hx + offset_x).to_u8()]
+    let hash2 = noise.d[g2 + (hx + 1).to_u8()]
+    let t = simplex_gradient(hash0 % 12, x0, y0)
+    t += simplex_gradient(hash1 % 12, x1, y1)
+    t += simplex_gradient(hash2 % 12, x2, y2)
+    70.0 * t
+}
+
+pub fn OctaveNoise.sample(noise: OctaveNoise, x: f64, y: f64, z: f64) -> f64 {
+    let v = 0.0
+    for i in 0..noise.octaves.len() {
+        let f = noise.octaves[i].lacunarity
+        v += noise.octaves[i].amplitude * noise.octaves[i].sample(x * f, y * f, z * f, 0.0, 0.0)
+    }
+    v
+}
+
+/// Samples octaves that smear the y axis. With `y_default`, every octave is sampled at the lattice
+/// origin of its y axis instead of at `y`.
+pub fn OctaveNoise.sample_smeared(noise: OctaveNoise, x: f64, y: f64, z: f64, y_amp: f64, y_min: f64, y_default: bool) -> f64 {
+    let v = 0.0
+    for i in 0..noise.octaves.len() {
+        let f = noise.octaves[i].lacunarity
+        let sample_y = if y_default { -noise.octaves[i].b } else { y * f }
+        v += noise.octaves[i].amplitude * noise.octaves[i].sample(x * f, sample_y, z * f, y_amp * f, y_min * f)
+    }
+    v
+}
+
+pub fn OctaveNoise.sample_beta_biome(noise: OctaveNoise, x: f64, z: f64) -> f64 {
+    let v = 0.0
+    for i in 0..noise.octaves.len() {
+        let f = noise.octaves[i].lacunarity
+        v += noise.octaves[i].amplitude * noise.octaves[i].sample_simplex_2d(x * f + noise.octaves[i].a, z * f + noise.octaves[i].b)
+    }
+    v
+}
+
+/// Where an octave of Beta terrain noise is sampled on the y axis at one cell height.
+@derive(Copy)
+struct BetaLevel {
+    /// The lattice cell, and the position in it that the gradients are taken at.
+    pub cell: u8 = 0
+    pub part: f64 = 0.0
+    /// The blend between the gradients below and above.
+    pub blend: f64 = 0.0
+}
+
+/// The most that Perlin noise can reach if its blend doesn't belong to the position, as in Beta terrain.
+const BETA_LEVEL_MAX: f64 = 1.5
+
+/// The levels of cells 7 and 8 of a Beta terrain column.
+///
+/// Beta reuses the gradients of the cell below while the integer y stays the same, even though the
+/// fraction has changed. The walk from the last such cell reproduces that.
+@overflow(wrap)
+fn beta_levels(noise: PerlinNoise, y_factor: f64) -> [BetaLevel; 2] {
+    let levels = [BetaLevel {}, BetaLevel {}]
+    let level = BetaLevel {}
+    for y in 0..=8i32 {
+        let position = y.to_f64() * noise.lacunarity * y_factor + noise.b
+        let floor_y = position.floor()
+        let part = position - floor_y
+        let cell = floor_y.to_i32().to_u8()
+        if y == 0 || cell != level.cell { level = BetaLevel { cell, part } }
+        if y >= 7 { levels[(y - 7).to_u64()] = BetaLevel { cell, part: level.part, blend: fade(part) } }
+    }
+    levels
+}
+
+/// Samples one octave of Beta terrain noise. `x` and `z` are scaled by its lacunarity already.
+@inline @overflow(wrap)
+fn PerlinNoise.sample_beta_level(noise: PerlinNoise, level: BetaLevel, x: f64, z: f64) -> f64 {
+    let d1 = x + noise.a
+    let d3 = z + noise.c
+    let i1 = d1.floor()
+    let i3 = d3.floor()
+    perlin_cell(noise.d, i1.to_i32().to_u8(), level.cell, i3.to_i32().to_u8(), d1 - i1, level.part, d3 - i3, level.blend)
+}
+
+/// Samples Beta terrain noise at the two cells around sea level. Octaves with a lacunarity above
+/// `lacunarity_max` are skipped.
+pub fn OctaveNoise.sample_beta_terrain(noise: OctaveNoise, x: f64, z: f64, half_y: bool, lacunarity_max: Option<f64>) -> [f64; 2] {
+    let v: [f64; 2] = [0.0, 0.0]
+    let limit = lacunarity_max ?? std.f64.INFINITY
+    for i in 0..noise.octaves.len() {
+        let f = noise.octaves[i].lacunarity
+        if f <= limit {
+            let levels = beta_levels(noise.octaves[i], if half_y { 0.5 } else { 1.0 })
+            for k in 0..2u64 { v[k] += noise.octaves[i].amplitude * noise.octaves[i].sample_beta_level(levels[k], x * f, z * f) }
+        }
+    }
+    v
+}
+
+pub fn DoublePerlinNoise.sample(noise: DoublePerlinNoise, x: f64, y: f64, z: f64) -> f64 {
+    let f = 337.0 / 331.0
+    let v = noise.octaves_a.sample(x, y, z)
+    v += noise.octaves_b.sample(x * f, y * f, z * f)
+    v * noise.amplitude
+}

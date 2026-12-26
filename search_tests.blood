@@ -1,0 +1,95 @@
+/// Seed searches, their files, names and pictures.
+namespace cubiomes
+
+/// Accepts every seed that is divisible by a number.
+priv struct Divisible { by: u64 }
+
+impl SeedTest for Divisible {
+    fn accepts(rule: Divisible, seed: u64) -> bool { seed % rule.by == 0 }
+}
+
+test "a search finds the seeds of its space in order" {
+    provide { std.tasks.Tasks.Deterministic } {
+        assert search_seeds(SeedSpace { start: 5, end: 40 }, Divisible { by: 10 }) == [10, 20, 30]
+        assert search_seeds(SeedSpace { start: 5, end: 5 }, Divisible { by: 1 }).is_empty()
+        // The lower four bits are 3 or 5, and the start and end cut off parts of the first and last block.
+        let low = LowBits { bits: [3, 5], bit_count: 4 }
+        assert search_seeds(SeedSpace { low_bits: .Some(low), start: 4, end: 37 }, Divisible { by: 1 }) == [5, 19, 21, 35]
+    }
+}
+
+test "a search across blocks loses no seed" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let block: u64 = 1 << 20
+        let found = search_seeds(SeedSpace { start: block - 2, end: 2 * block + 2 }, Divisible { by: block })
+        assert found == [block, 2 * block]
+    }
+}
+
+test "a search to a file leaves only the result" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs } {
+        search_seeds_to_file("out/seeds.txt", SeedSpace { end: 30 }, Divisible { by: 10 })?
+        assert std.sys.Fs.read_text("out/seeds.txt")? == "0\n10\n20\n"
+        assert !std.sys.Fs.exists("out/seeds.txt.part")?
+    }
+}
+
+test "an interrupted search continues from its progress" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs } {
+        let space = SeedSpace { end: 40 }
+        // 7 is not a result of this test, so it can only come from the progress file.
+        std.sys.Fs.write_atomic("seeds.part", "${search_header(space)}\n25\n7\n")?
+        search_seeds_to_file("seeds", space, Divisible { by: 10 })?
+        assert std.sys.Fs.read_text("seeds")? == "7\n30\n"
+    }
+}
+
+test "the progress of another search is refused and kept" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs } {
+        let other = "${search_header(SeedSpace { end: 41 })}\n25\n"
+        std.sys.Fs.write_atomic("seeds.part", other.clone())?
+        let done: Option<()> = try search_seeds_to_file("seeds", SeedSpace { end: 40 }, Divisible { by: 10 })
+        assert done.is_none()
+        assert std.sys.Fs.read_text("seeds.part")? == other
+        assert !std.sys.Fs.exists("seeds")?
+    }
+}
+
+test "seed lists can be read back" {
+    let seeds: Vec<u64> = [0, 42, (-7i64).to_u64(), 1 << 63]
+    assert parse_seeds(format_seeds(seeds)) == seeds
+    assert parse_seeds("1 2 # 3\n\n 4\r\nseed 5\n") == [1, 2, 4]
+    assert parse_seeds("").is_empty()
+}
+
+test "every version and biome has a name that leads back to it" {
+    for version in [Version.B1_7, Version.B1_8, Version.V1_0, Version.V1_12, Version.V1_16_1, Version.V1_16, Version.V1_20
+        Version.V1_21_1, Version.V1_21_11, Version.V26_1, Version.NEWEST] {
+        assert Version.parse(version.name()) == .Some(version)
+    }
+    assert Version.parse("1.21") == .Some(Version.V1_21)
+    assert Version.parse("1.99").is_none()
+    assert Biome.name(Version.V1_17, Biome.MUSHROOM_FIELDS) == .Some("mushroom_fields")
+    assert Biome.name(Version.NEWEST, -1).is_none()
+}
+
+test "colors are read by name and by number" {
+    let map = BiomeColors.default()
+    let count = map.parse("plains #010203\n2: 4, 5, 6 ; 7\nocean\nnothing here\ndesert 0x0a0b0c")
+    assert count == 3
+    assert map.colors[1] == Color { red: 1, green: 2, blue: 3 }
+    assert map.colors[2] == Color { red: 10, green: 11, blue: 12 }
+}
+
+test "a picture repeats its cells and can be turned over" {
+    let map = BiomeColors { colors: [Color {}; 256] }
+    map.colors[1] = Color { red: 200, green: 100, blue: 50 }
+    let image = map.image([1, 0], 1, 2, 2, true)
+    assert image.width == 2 && image.height == 4
+    assert image.pixels[0..3] == [0u8, 0, 0]
+    assert image.pixels[12..15] == [200u8, 100, 50]
+    let file = image.to_ppm()
+    let header = b"P6\n2 4\n255\n"
+    assert file[0..header.len()] == header
+    assert file.len() == header.len() + 24
+}

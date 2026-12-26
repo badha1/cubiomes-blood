@@ -1,0 +1,122 @@
+/// The pieces of ocean ruins.
+namespace cubiomes
+
+@derive(Copy)
+priv struct Ruin { number: i32, chest: Pos }
+
+priv const SMALL_WARM_RUINS: [Ruin; 8] = [
+    Ruin { number: 1, chest: Pos { x: 3, z: 1 } }, Ruin { number: 2, chest: Pos { x: 3, z: 4 } }, Ruin { number: 3, chest: Pos { x: 3, z: 4 } },
+    Ruin { number: 4, chest: Pos { x: 1, z: 2 } }, Ruin { number: 5, chest: Pos { x: 3, z: 4 } }, Ruin { number: 6, chest: Pos { x: 4, z: 4 } },
+    Ruin { number: 7, chest: Pos { x: 3, z: 3 } }, Ruin { number: 8, chest: Pos { x: 3, z: 3 } },
+]
+priv const LARGE_WARM_RUINS: [Ruin; 4] = [
+    Ruin { number: 4, chest: Pos { x: 11, z: 8 } }, Ruin { number: 5, chest: Pos { x: 7, z: 7 } }, Ruin { number: 6, chest: Pos { x: 10, z: 9 } },
+    Ruin { number: 7, chest: Pos { x: 11, z: 7 } },
+]
+priv const SMALL_COLD_RUINS: [Ruin; 8] = [
+    Ruin { number: 1, chest: Pos { x: 3, z: 5 } }, Ruin { number: 2, chest: Pos { x: 2, z: 1 } }, Ruin { number: 3, chest: Pos { x: 1, z: 5 } },
+    Ruin { number: 4, chest: Pos { x: 1, z: 4 } }, Ruin { number: 5, chest: Pos { x: 4, z: 4 } }, Ruin { number: 6, chest: Pos { x: 2, z: 2 } },
+    Ruin { number: 7, chest: Pos { x: 1, z: 3 } }, Ruin { number: 8, chest: Pos { x: 3, z: 4 } },
+]
+priv const LARGE_COLD_RUINS: [Ruin; 4] = [
+    Ruin { number: 1, chest: Pos { x: 5, z: 4 } }, Ruin { number: 2, chest: Pos { x: 9, z: 10 } }, Ruin { number: 3, chest: Pos { x: 12, z: 2 } },
+    Ruin { number: 8, chest: Pos { x: 5, z: 4 } },
+]
+
+priv const SMALL_RUIN_SIZE: Pos3 = Pos3 { x: 5, y: 6, z: 6 }
+priv const LARGE_RUIN_SIZE: Pos3 = Pos3 { x: 15, y: 15, z: 15 }
+
+/// A piece whose chest has no seed yet, if it has one.
+priv struct RuinPiece { piece: Piece, chest: Option<Pos>, table: str }
+
+/// The pieces of a ruin, including those that others are then placed on top of. Such a piece keeps
+/// its place in the list, but not its chest.
+fn ocean_ruin_pieces(loot: ChestSeeds, variant: StructureVariant, chunk_x: i32, chunk_z: i32) -> Vec<Piece> {
+    let r = chunk_random(loot.seed, chunk_x, chunk_z)
+    let rotation = r.next_int(4)
+    let is_large = r.next_float() <= 0.3
+    let is_warm = match variant.biome {
+        Biome.WARM_OCEAN | Biome.LUKEWARM_OCEAN | Biome.DEEP_LUKEWARM_OCEAN | Biome.DEEP_WARM_OCEAN => true
+        _ => false
+    }
+    let origin = Pos3 { x: chunk_x * 16, y: 0, z: chunk_z * 16 }
+    let ruins: Vec<RuinPiece> = Vec.new()
+    add_ruin(mut ruins, mut r, origin, rotation, is_warm, is_large)
+    if is_large && r.next_float() <= 0.9 { add_ruin_cluster(mut ruins, mut r, origin, rotation, is_warm) }
+    seed_ruin_chests(loot, move ruins)
+}
+
+priv fn add_ruin(mut ruins: Vec<RuinPiece>, mut r: JavaRandom, origin: Pos3, rotation: i32, is_warm: bool, is_large: bool) {
+    let index = r.next_int(if is_large { 4 } else { 8 }).to_u64()
+    let prefix = if is_large { "big_" } else { "" }
+    if is_warm {
+        let ruin = if is_large { LARGE_WARM_RUINS[index] } else { SMALL_WARM_RUINS[index] }
+        ruins.push(ruin_piece("underwater_ruin/${prefix}warm_${ruin.number}", origin, rotation, is_large, .Some(ruin.chest)))
+        return
+    }
+    // A cold ruin is three templates in the same place.
+    let ruin = if is_large { LARGE_COLD_RUINS[index] } else { SMALL_COLD_RUINS[index] }
+    ruins.push(ruin_piece("underwater_ruin/${prefix}brick_${ruin.number}", origin, rotation, is_large, .Some(ruin.chest)))
+    ruins.push(ruin_piece("underwater_ruin/${prefix}cracked_${ruin.number}", origin, rotation, is_large, .Some(ruin.chest)))
+    let has_mossy_chest = is_large || ruin.number != 1
+    ruins.push(ruin_piece("underwater_ruin/${prefix}mossy_${ruin.number}", origin, rotation, is_large, if has_mossy_chest { .Some(ruin.chest) } else { .None }))
+}
+
+priv fn ruin_piece(name: str, origin: Pos3, rotation: i32, is_large: bool, chest: Option<Pos>) -> RuinPiece {
+    let size = if is_large { LARGE_RUIN_SIZE } else { SMALL_RUIN_SIZE }
+    let placed: Option<Pos> = .None
+    if chest is .Some(spot) { placed = .Some(turned_from(origin, rotation, spot.x, spot.z)) }
+    RuinPiece {
+        piece: Piece { name: name.clone(), pos: origin, bounds: Bounds.turned(origin, size, rotation), rotation }
+        chest: placed
+        table: if is_large { "chests/underwater_ruin_big" } else { "chests/underwater_ruin_small" }
+    }
+}
+
+/// Where a small ruin of a cluster can be: the offset from the large one, and the ranges of the
+/// random offsets that are added to it. The range along x starts at 1.
+@derive(Copy)
+priv struct RuinSpot { x: i32, z: i32, x_max: i32, z_min: i32, z_max: i32 }
+
+priv const RUIN_SPOTS: [RuinSpot; 8] = [
+    RuinSpot { x: -16, z: 16, x_max: 8, z_min: 1, z_max: 7 }, RuinSpot { x: -16, z: 0, x_max: 8, z_min: 1, z_max: 7 },
+    RuinSpot { x: -16, z: -16, x_max: 8, z_min: 4, z_max: 8 }, RuinSpot { x: 0, z: 16, x_max: 7, z_min: 1, z_max: 7 },
+    RuinSpot { x: 0, z: -16, x_max: 7, z_min: 4, z_max: 6 }, RuinSpot { x: 16, z: 16, x_max: 7, z_min: 3, z_max: 8 },
+    RuinSpot { x: 16, z: 0, x_max: 7, z_min: 1, z_max: 7 }, RuinSpot { x: 16, z: -16, x_max: 7, z_min: 4, z_max: 8 },
+]
+
+/// Surrounds a large ruin with four to eight small ones, less those that would touch it.
+priv fn add_ruin_cluster(mut ruins: Vec<RuinPiece>, mut r: JavaRandom, origin: Pos3, rotation: i32, is_warm: bool) {
+    let main = Bounds.turned(origin, LARGE_RUIN_SIZE, rotation)
+    let spots: Vec<Pos3> = Vec.with_capacity(8)
+    for spot in RUIN_SPOTS {
+        let x = main.min.x + spot.x + r.next_int_between(1, spot.x_max)
+        let z = main.min.z + spot.z + r.next_int_between(spot.z_min, spot.z_max)
+        spots.push(Pos3 { x, y: 0, z })
+    }
+    for _ in 0..r.next_int_between(4, 8) {
+        let spot = spots.try_remove(r.next_int(spots.len().to_i32()).to_u64()) ?? origin
+        let turns = r.next_int(4)
+        if Bounds.turned(spot, SMALL_RUIN_SIZE, turns).intersects(main) { continue }
+        add_ruin(mut ruins, mut r, spot, turns, is_warm, false)
+    }
+}
+
+/// All pieces in a chunk share its random numbers, in their order.
+priv fn seed_ruin_chests(loot: ChestSeeds, move ruins: Vec<RuinPiece>) -> Vec<Piece> {
+    let pieces: Vec<Piece> = Vec.with_capacity(ruins.len())
+    let chunks: Vec<(Pos, RandomSource)> = Vec.new()
+    for ruin in move ruins {
+        let piece = ruin.piece
+        if ruin.chest is .Some(pos) {
+            let known = chunks.find_index({ chunk => chunk.0.is_in_chunk(pos.x, pos.z) })
+            let index = known ?? chunks.len()
+            if index == chunks.len() { chunks.push((pos, loot.random(pos))) }
+            // A later ruin in the same place replaces the chest.
+            for earlier in mut pieces { earlier.chests.retain({ chest => chest.pos != pos }) }
+            piece.chests.push(Chest { pos, table: ruin.table, seed: chunks[index].1.next_long() })
+        }
+        pieces.push(move piece)
+    }
+    pieces
+}

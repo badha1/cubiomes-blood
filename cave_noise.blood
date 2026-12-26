@@ -1,0 +1,352 @@
+/// The cave noises of the Overworld from 1.18 on. Positions are in blocks.
+namespace cubiomes
+
+/// The seed that a named noise mixes into the positional generator of the world: the MD5 hash of its
+/// name.
+@derive(Copy)
+priv struct NoiseSeed { lo: u64, hi: u64, octave_min: i32 }
+
+pub struct CaveNoise {
+    priv pillar: DoublePerlinNoise = DoublePerlinNoise {}
+    priv pillar_rareness: DoublePerlinNoise = DoublePerlinNoise {}
+    priv pillar_thickness: DoublePerlinNoise = DoublePerlinNoise {}
+    priv spaghetti_2d: DoublePerlinNoise = DoublePerlinNoise {}
+    priv spaghetti_2d_elevation: DoublePerlinNoise = DoublePerlinNoise {}
+    priv spaghetti_2d_modulator: DoublePerlinNoise = DoublePerlinNoise {}
+    priv spaghetti_2d_thickness: DoublePerlinNoise = DoublePerlinNoise {}
+    priv spaghetti_3d_1: DoublePerlinNoise = DoublePerlinNoise {}
+    priv spaghetti_3d_2: DoublePerlinNoise = DoublePerlinNoise {}
+    priv spaghetti_3d_rarity: DoublePerlinNoise = DoublePerlinNoise {}
+    priv spaghetti_3d_thickness: DoublePerlinNoise = DoublePerlinNoise {}
+    priv spaghetti_roughness: DoublePerlinNoise = DoublePerlinNoise {}
+    priv spaghetti_roughness_modulator: DoublePerlinNoise = DoublePerlinNoise {}
+    priv cave_entrance: DoublePerlinNoise = DoublePerlinNoise {}
+    priv cave_layer: DoublePerlinNoise = DoublePerlinNoise {}
+    priv cave_cheese: DoublePerlinNoise = DoublePerlinNoise {}
+    priv noodle: DoublePerlinNoise = DoublePerlinNoise {}
+    priv noodle_thickness: DoublePerlinNoise = DoublePerlinNoise {}
+    priv noodle_ridge_a: DoublePerlinNoise = DoublePerlinNoise {}
+    priv noodle_ridge_b: DoublePerlinNoise = DoublePerlinNoise {}
+}
+
+priv const AMPLITUDES_ONE: [f64; 1] = [1.0]
+priv const AMPLITUDES_PILLAR: [f64; 2] = [1.0, 1.0]
+priv const AMPLITUDES_CAVE_ENTRANCE: [f64; 3] = [0.4, 0.5, 1.0]
+priv const AMPLITUDES_CAVE_CHEESE: [f64; 9] = [0.5, 1.0, 2.0, 1.0, 2.0, 1.0, 0.0, 2.0, 0.0]
+
+/// Seeds a named noise. `positional` comes from `positional_random`.
+priv fn named_noise_init(mut noise: DoublePerlinNoise, positional: Xoroshiro, seed: NoiseSeed, amplitudes: [f64]) {
+    let xr = Xoroshiro { lo: positional.lo ^ seed.lo, hi: positional.hi ^ seed.hi }
+    let _ = noise.init_xoroshiro(mut xr, amplitudes, seed.octave_min, .None)
+}
+
+pub fn CaveNoise.new(world_seed: u64) -> CaveNoise {
+    let noise = CaveNoise {}
+    let xr = positional_random(world_seed)
+    named_noise_init(mut noise.pillar, xr, NoiseSeed { lo: 0xd4defd1400fa5347, hi: 0xccb6785451feaa1c, octave_min: -7 }, AMPLITUDES_PILLAR)
+    named_noise_init(mut noise.pillar_rareness, xr, NoiseSeed { lo: 0x8ddd6be7cd4b24d0, hi: 0x0485e8665333197a, octave_min: -8 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.pillar_thickness, xr, NoiseSeed { lo: 0x1a28cb2542f8308d, hi: 0xc4bba10b7fc7168c, octave_min: -8 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.spaghetti_2d, xr, NoiseSeed { lo: 0x34748c98fa19c477, hi: 0x2a02051eb9e9b9cd, octave_min: -7 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.spaghetti_2d_elevation, xr, NoiseSeed { lo: 0x29dd5fcf38d9edcd, hi: 0x5bb1d7a839f6d4ab, octave_min: -8 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.spaghetti_2d_modulator, xr, NoiseSeed { lo: 0x95e07097e4685522, hi: 0x0232deaf95eb5fed, octave_min: -11 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.spaghetti_2d_thickness, xr, NoiseSeed { lo: 0x37e5cb432b85f4c8, hi: 0xe5e16b35b407aebc, octave_min: -11 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.spaghetti_3d_1, xr, NoiseSeed { lo: 0xa5053f53ce3f5840, hi: 0x834fa38a3ded87b7, octave_min: -7 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.spaghetti_3d_2, xr, NoiseSeed { lo: 0xb9a6367335a0ceef, hi: 0xd61ccfd0fac10ac3, octave_min: -7 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.spaghetti_3d_rarity, xr, NoiseSeed { lo: 0xee4780c98d93a439, hi: 0xbe45d334fdb76d2c, octave_min: -11 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.spaghetti_3d_thickness, xr, NoiseSeed { lo: 0x897e1f20ad2d2b27, hi: 0xf4142f5a58d1d5ab, octave_min: -8 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.spaghetti_roughness, xr, NoiseSeed { lo: 0x7aed57fd327d6591, hi: 0xd495a3593e4d67bd, octave_min: -5 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.spaghetti_roughness_modulator, xr, NoiseSeed { lo: 0xe19387d2ceaf4eaa, hi: 0xcacdcd34e1bc2003, octave_min: -8 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.cave_entrance, xr, NoiseSeed { lo: 0xf1008a17493d9a65, hi: 0xbd1ce09e8bc70ea0, octave_min: -7 }, AMPLITUDES_CAVE_ENTRANCE)
+    named_noise_init(mut noise.cave_layer, xr, NoiseSeed { lo: 0x4dfe67be2ef51a83, hi: 0x5a4ae8c4423e7206, octave_min: -8 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.cave_cheese, xr, NoiseSeed { lo: 0xb159093bc7baaa50, hi: 0x53abc45424417c20, octave_min: -8 }, AMPLITUDES_CAVE_CHEESE)
+    named_noise_init(mut noise.noodle, xr, NoiseSeed { lo: 0xd23ce12b0c37e44b, hi: 0x66b1fdfbf6a474f3, octave_min: -8 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.noodle_thickness, xr, NoiseSeed { lo: 0x2fa49bbe949d4212, hi: 0x5f82c95251d19891, octave_min: -8 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.noodle_ridge_a, xr, NoiseSeed { lo: 0x86172ac1315f6026, hi: 0x4a664470c7d7205f, octave_min: -7 }, AMPLITUDES_ONE)
+    named_noise_init(mut noise.noodle_ridge_b, xr, NoiseSeed { lo: 0xeb232b4b89fdde91, hi: 0x031ee565ead84e5c, octave_min: -7 }, AMPLITUDES_ONE)
+    noise
+}
+
+/// Maps a noise value from -1 to 1 onto a range.
+@inline
+priv fn map_unit(value: f64, output_min: f64, output_max: f64) -> f64 {
+    map_range(value, -1.0, 1.0, output_min, output_max)
+}
+
+@inline
+priv fn sample_at(noise: DoublePerlinNoise, x: i32, y: i32, z: i32) -> f64 {
+    noise.sample(x.to_f64(), y.to_f64(), z.to_f64())
+}
+
+/// `overworld/caves/spaghetti_roughness_function`.
+pub fn CaveNoise.sample_spaghetti_roughness(noise: CaveNoise, x: i32, y: i32, z: i32) -> f64 {
+    let modulator = map_unit(sample_at(noise.spaghetti_roughness_modulator, x, y, z), 0.0, 0.1)
+    (0.4 - sample_at(noise.spaghetti_roughness, x, y, z).abs()) * modulator
+}
+
+/// `overworld/caves/spaghetti_2d_thickness_modulator`.
+@overflow(wrap)
+pub fn CaveNoise.sample_spaghetti_2d_thickness(noise: CaveNoise, x: i32, y: i32, z: i32) -> f64 {
+    map_unit(sample_at(noise.spaghetti_2d_thickness, x * 2, y, z * 2), -0.6, -1.3)
+}
+
+/// `overworld/caves/spaghetti_2d`.
+@overflow(wrap)
+pub fn CaveNoise.sample_spaghetti_2d(noise: CaveNoise, x: i32, y: i32, z: i32) -> f64 {
+    let elevation = map_unit(sample_at(noise.spaghetti_2d_elevation, x, 0, z), -8.0, 8.0)
+    let height = (elevation - y.to_f64() / 8.0).abs()
+    // The thickness is below 1.6 for every noise value.
+    if height > 2.6 { return 1.0 }
+    let thickness = map_unit(sample_at(noise.spaghetti_2d_thickness, x * 2, y, z * 2), 0.6, 1.3)
+    let distance = height - thickness
+    if distance >= 1.0 { return 1.0 }
+    let rarity = spaghetti_2d_rarity(sample_at(noise.spaghetti_2d_modulator, x * 2, y, z * 2))
+    let spaghetti = noise.spaghetti_2d.sample(x.to_f64() / rarity, y.to_f64() / rarity, z.to_f64() / rarity)
+    let tunnel = (rarity * spaghetti).abs() - 0.083 * thickness
+    clamp(std.num.max(distance * distance * distance, tunnel), -1.0, 1.0)
+}
+
+priv fn spaghetti_2d_rarity(value: f64) -> f64 {
+    if value < -0.75 { return 0.5 }
+    if value < -0.5 { return 0.75 }
+    if value < 0.5 { return 1.0 }
+    if value < 0.75 { 2.0 } else { 3.0 }
+}
+
+priv fn spaghetti_3d_rarity(value: f64) -> f64 {
+    if value < -0.5 { return 0.75 }
+    if value < 0.0 { return 1.0 }
+    if value < 0.5 { 1.5 } else { 2.0 }
+}
+
+/// `spaghetti_3d`.
+@overflow(wrap)
+pub fn CaveNoise.sample_spaghetti_3d(noise: CaveNoise, x: i32, y: i32, z: i32) -> f64 {
+    let rarity = spaghetti_3d_rarity(sample_at(noise.spaghetti_3d_rarity, x * 2, y, z * 2))
+    // This is not `map_unit`, which rounds differently.
+    let thickness = (-0.065 + -0.088) * 0.5 + (-0.088 - -0.065) * 0.5 * sample_at(noise.spaghetti_3d_thickness, x, y, z)
+    let scaled_x = x.to_f64() / rarity
+    let scaled_y = y.to_f64() / rarity
+    let scaled_z = z.to_f64() / rarity
+    let spaghetti_1 = rarity * noise.spaghetti_3d_1.sample(scaled_x, scaled_y, scaled_z).abs()
+    let spaghetti_2 = rarity * noise.spaghetti_3d_2.sample(scaled_x, scaled_y, scaled_z).abs()
+    clamp(std.num.max(spaghetti_1, spaghetti_2) + thickness, -1.0, 1.0)
+}
+
+/// `cave_entrance`.
+pub fn CaveNoise.sample_cave_entrance(noise: CaveNoise, x: i32, y: i32, z: i32) -> f64 {
+    let entrance = noise.cave_entrance.sample(x.to_f64() * 0.75, y.to_f64() * 0.5, z.to_f64() * 0.75)
+    entrance + 0.37 + clamped_map_range(y.to_f64(), -10.0, 30.0, 0.3, 0.0)
+}
+
+/// `overworld/caves/entrances`. `roughness` is the spaghetti roughness at the same position.
+pub fn CaveNoise.sample_entrances(noise: CaveNoise, x: i32, y: i32, z: i32, roughness: f64) -> f64 {
+    let spaghetti = noise.sample_spaghetti_3d(x, y, z)
+    std.num.min(noise.sample_cave_entrance(x, y, z), roughness + spaghetti)
+}
+
+/// `cave_layer`.
+@overflow(wrap)
+pub fn CaveNoise.sample_cave_layer(noise: CaveNoise, x: i32, y: i32, z: i32) -> f64 {
+    let layer = sample_at(noise.cave_layer, x, y * 8, z)
+    layer * layer * 4.0
+}
+
+/// `cave_cheese`. `sloped_cheese` is the value of `TerrainNoise.sample_sloped_cheese` at the same
+/// position.
+pub fn CaveNoise.sample_cave_cheese(noise: CaveNoise, x: i32, y: i32, z: i32, sloped_cheese: f64) -> f64 {
+    let cheese = noise.cave_cheese.sample(x.to_f64(), y.to_f64() * 0.6666666666666666, z.to_f64())
+    clamp(0.27 + cheese, -1.0, 1.0) + clamp(1.5 + -0.64 * sloped_cheese, 0.0, 0.5)
+}
+
+/// `overworld/caves/pillars`.
+@overflow(wrap)
+pub fn CaveNoise.sample_pillars(noise: CaveNoise, x: i32, y: i32, z: i32) -> f64 {
+    let pillar = noise.pillar.sample((x * 25).to_f64(), y.to_f64() * 0.3, (z * 25).to_f64())
+    let rareness = map_unit(sample_at(noise.pillar_rareness, x, y, z), 0.0, -2.0)
+    let thickness = map_unit(sample_at(noise.pillar_thickness, x, y, z), 0.0, 1.1)
+    (pillar * 2.0 + rareness) * thickness * thickness * thickness
+}
+
+/// `overworld/caves/noodle`.
+pub fn CaveNoise.sample_noodle(noise: CaveNoise, x: i32, y: i32, z: i32) -> f64 {
+    // There are no noodle caves outside of these heights.
+    if y < -60 || y > 320 { return 64.0 }
+    if sample_at(noise.noodle, x, y, z) < 0.0 { return 64.0 }
+    let thickness = map_unit(sample_at(noise.noodle_thickness, x, y, z), -0.05, -0.1)
+    let scale = 2.6666666666666665
+    let scaled_x = x.to_f64() * scale
+    let scaled_y = y.to_f64() * scale
+    let scaled_z = z.to_f64() * scale
+    let ridge_a = noise.noodle_ridge_a.sample(scaled_x, scaled_y, scaled_z).abs()
+    let ridge_b = noise.noodle_ridge_b.sample(scaled_x, scaled_y, scaled_z).abs()
+    thickness + 1.5 * std.num.max(ridge_a, ridge_b)
+}
+
+/// `underground`. The last three values are those of the functions with the same names at the same
+/// position.
+pub fn CaveNoise.sample_underground(noise: CaveNoise, x: i32, y: i32, z: i32, roughness: f64, entrances: f64, sloped_cheese: f64) -> f64 {
+    let spaghetti = noise.sample_spaghetti_2d(x, y, z)
+    let cheese = noise.sample_cave_layer(x, y, z) + noise.sample_cave_cheese(x, y, z, sloped_cheese)
+    let caves = std.num.min(std.num.min(cheese, entrances), spaghetti + roughness)
+    let pillars = noise.sample_pillars(x, y, z)
+    if pillars < 0.03 { caves } else { std.num.max(caves, pillars) }
+}
+
+// ── Comparisons ────────────────────────────────────────────────────────────────
+//
+// These tell on which side of a threshold the functions above are, and stop as soon as that is
+// certain. The first octaves are the strongest, and most caves are far away.
+
+/// The largest absolute value of a Perlin map: the weights of the corners sum to 1, and the weighted
+/// distance along each of the two axes of a gradient is at most 0.5.
+priv const PERLIN_MAX: f64 = 1.0
+
+/// A margin for rounding errors, far above those of the sums.
+priv const CAVE_MARGIN: f64 = 0.00000001
+
+@inline
+priv fn side_of(value: f64, threshold: f64) -> Side {
+    if value > threshold + CAVE_MARGIN { return .Above }
+    if value < threshold - CAVE_MARGIN { .Below } else { .Unknown }
+}
+
+/// Combines the sides of two values into that of the smaller one.
+@inline
+priv fn side_of_min(a: Side, b: Side) -> Side {
+    if a == Side.Below || b == Side.Below { return .Below }
+    if a == Side.Above { b } else { .Unknown }
+}
+
+/// Compares `DoublePerlinNoise.sample` with a threshold.
+priv fn double_perlin_side(noise: DoublePerlinNoise, x: f64, y: f64, z: f64, threshold: f64) -> Side {
+    let f = 337.0 / 331.0
+    let limit = threshold / noise.amplitude
+    let count = noise.octaves_a.octaves.len()
+    let rest = 0.0
+    for i in 0..count { rest += 2.0 * noise.octaves_a.octaves[i].amplitude * PERLIN_MAX }
+    let sum = 0.0
+    for i in 0..count {
+        let scale = noise.octaves_a.octaves[i].lacunarity
+        let amplitude = noise.octaves_a.octaves[i].amplitude
+        sum += amplitude * noise.octaves_a.octaves[i].sample(x * scale, y * scale, z * scale, 0.0, 0.0)
+        sum += amplitude * noise.octaves_b.octaves[i].sample(x * f * scale, y * f * scale, z * f * scale, 0.0, 0.0)
+        rest -= 2.0 * amplitude * PERLIN_MAX
+        if sum - rest > limit + CAVE_MARGIN { return .Above }
+        if sum + rest < limit - CAVE_MARGIN { return .Below }
+    }
+    .Unknown
+}
+
+/// Compares the noodle caves with 0.
+priv fn noodle_side(noise: CaveNoise, x: i32, y: i32, z: i32) -> Side {
+    if y < -60 || y > 320 { return .Above }
+    if sample_at(noise.noodle, x, y, z) < 0.0 { return .Above }
+    let scale = 2.6666666666666665
+    let scaled_x = x.to_f64() * scale
+    let scaled_y = y.to_f64() * scale
+    let scaled_z = z.to_f64() * scale
+    // The thickness is above -0.12 for every noise value.
+    let ridge = noise.noodle_ridge_a.sample(scaled_x, scaled_y, scaled_z).abs()
+    if ridge > 0.08 { return .Above }
+    ridge = std.num.max(ridge, noise.noodle_ridge_b.sample(scaled_x, scaled_y, scaled_z).abs())
+    if ridge > 0.08 { return .Above }
+    side_of(map_unit(sample_at(noise.noodle_thickness, x, y, z), -0.05, -0.1) + 1.5 * ridge, 0.0)
+}
+
+/// Compares the sum of the 3D spaghetti caves and the roughness with a threshold.
+@overflow(wrap)
+priv fn spaghetti_3d_side(noise: CaveNoise, x: i32, y: i32, z: i32, threshold: f64) -> Side {
+    let rarity = spaghetti_3d_rarity(sample_at(noise.spaghetti_3d_rarity, x * 2, y, z * 2))
+    let scaled_x = x.to_f64() / rarity
+    let scaled_y = y.to_f64() / rarity
+    let scaled_z = z.to_f64() / rarity
+    // The thickness is above -0.1 and the roughness above -0.18 for every noise value.
+    let tunnel = rarity * noise.spaghetti_3d_1.sample(scaled_x, scaled_y, scaled_z).abs()
+    if std.num.min(tunnel, 1.0) > threshold + 0.28 { return .Above }
+    tunnel = std.num.max(tunnel, rarity * noise.spaghetti_3d_2.sample(scaled_x, scaled_y, scaled_z).abs())
+    if std.num.min(tunnel, 1.0) > threshold + 0.28 { return .Above }
+    let thickness = -0.0765 - 0.0115 * sample_at(noise.spaghetti_3d_thickness, x, y, z)
+    side_of(clamp(tunnel + thickness, -1.0, 1.0) + noise.sample_spaghetti_roughness(x, y, z), threshold)
+}
+
+/// Compares `CaveNoise.sample_cave_entrance` with a threshold.
+priv fn cave_entrance_side(noise: CaveNoise, x: i32, y: i32, z: i32, threshold: f64) -> Side {
+    let base = 0.37 + clamped_map_range(y.to_f64(), -10.0, 30.0, 0.3, 0.0)
+    double_perlin_side(noise.cave_entrance, x.to_f64() * 0.75, y.to_f64() * 0.5, z.to_f64() * 0.75, threshold - base)
+}
+
+/// Compares `CaveNoise.sample_entrances` with a threshold.
+priv fn entrances_side(noise: CaveNoise, x: i32, y: i32, z: i32, threshold: f64) -> Side {
+    let entrance = cave_entrance_side(noise, x, y, z, threshold)
+    if entrance == Side.Below { return .Below }
+    side_of_min(entrance, spaghetti_3d_side(noise, x, y, z, threshold))
+}
+
+/// Compares the sum of the cave layers and the cheese caves with a threshold. The sloped cheese is
+/// `density` and a noise between -1.5 and 1.5.
+priv fn cheese_side(noise: CaveNoise, x: i32, y: i32, z: i32, density: f64, threshold: f64) -> Side {
+    let scaled_y = y.to_f64() * 0.6666666666666666
+    // The layers and the sloped cheese only add to the cheese.
+    if double_perlin_side(noise.cave_cheese, x.to_f64(), scaled_y, z.to_f64(), threshold - 0.27) == Side.Above { return .Above }
+    let layer = noise.sample_cave_layer(x, y, z)
+    let least = layer + clamp(1.5 - 0.64 * (density + 1.5), 0.0, 0.5)
+    let most = layer + clamp(1.5 - 0.64 * (density - 1.5), 0.0, 0.5)
+    if least - 1.0 > threshold + CAVE_MARGIN { return .Above }
+    if double_perlin_side(noise.cave_cheese, x.to_f64(), scaled_y, z.to_f64(), threshold - 0.27 - least) == Side.Above { return .Above }
+    if most - 1.0 >= threshold - CAVE_MARGIN { return .Unknown }
+    if double_perlin_side(noise.cave_cheese, x.to_f64(), scaled_y, z.to_f64(), threshold - 0.27 - most) == Side.Below { .Below } else { .Unknown }
+}
+
+/// Compares `CaveNoise.sample_underground` with a threshold, for a sloped cheese of at least 1.5625
+/// that is `density` and a noise between -1.5 and 1.5.
+priv fn underground_side(noise: CaveNoise, x: i32, y: i32, z: i32, density: f64, threshold: f64) -> Side {
+    let caves = side_of(noise.sample_spaghetti_2d(x, y, z) + noise.sample_spaghetti_roughness(x, y, z), threshold)
+    if caves != Side.Below { caves = side_of_min(caves, entrances_side(noise, x, y, z, threshold)) }
+    if caves != Side.Below { caves = side_of_min(caves, cheese_side(noise, x, y, z, density, threshold)) }
+    if caves == Side.Above { return .Above }
+    // Pillars stand in the caves.
+    let pillars = noise.sample_pillars(x, y, z)
+    if pillars < 0.03 { return caves }
+    if side_of(pillars, threshold) == Side.Above { .Above } else { .Unknown }
+}
+
+// ── Smallest values ────────────────────────────────────────────────────────────
+//
+// The density is the smallest of several values. One that is certainly larger than another need not
+// be known.
+
+/// The smaller one of `limit` and `CaveNoise.sample_entrances` divided by `scale`.
+priv fn min_entrances(noise: CaveNoise, x: i32, y: i32, z: i32, scale: f64, limit: f64) -> f64 {
+    let least = limit
+    if cave_entrance_side(noise, x, y, z, least / scale) != Side.Above {
+        least = std.num.min(least, noise.sample_cave_entrance(x, y, z) * scale)
+    }
+    if spaghetti_3d_side(noise, x, y, z, least / scale) != Side.Above {
+        let spaghetti = noise.sample_spaghetti_3d(x, y, z)
+        least = std.num.min(least, (noise.sample_spaghetti_roughness(x, y, z) + spaghetti) * scale)
+    }
+    least
+}
+
+/// `CaveNoise.sample_underground`.
+priv fn min_underground(noise: CaveNoise, x: i32, y: i32, z: i32, sloped_cheese: f64) -> f64 {
+    let caves = noise.sample_spaghetti_2d(x, y, z) + noise.sample_spaghetti_roughness(x, y, z)
+    caves = min_entrances(noise, x, y, z, 1.0, caves)
+    let cheese = double_perlin_side(noise.cave_cheese, x.to_f64(), y.to_f64() * 0.6666666666666666, z.to_f64(), caves - 0.27)
+    if cheese != Side.Above || caves > 0.99 {
+        caves = std.num.min(caves, noise.sample_cave_layer(x, y, z) + noise.sample_cave_cheese(x, y, z, sloped_cheese))
+    }
+    let pillars = noise.sample_pillars(x, y, z)
+    if pillars < 0.03 { caves } else { std.num.max(caves, pillars) }
+}
+
+/// The smaller one of `limit` and `CaveNoise.sample_noodle`.
+priv fn min_noodle(noise: CaveNoise, x: i32, y: i32, z: i32, limit: f64) -> f64 {
+    if y < -60 || y > 320 { return limit }
+    if sample_at(noise.noodle, x, y, z) < 0.0 { return limit }
+    let scale = 2.6666666666666665
+    // The thickness is above -0.12 for every noise value.
+    let ridge = noise.noodle_ridge_a.sample(x.to_f64() * scale, y.to_f64() * scale, z.to_f64() * scale).abs()
+    if 1.5 * ridge > limit + 0.12 { return limit }
+    std.num.min(limit, noise.sample_noodle(x, y, z))
+}

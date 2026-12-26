@@ -1,0 +1,107 @@
+/// The chests of village blacksmiths before 1.14, whose loot depends on more than a loot table and a seed.
+namespace cubiomes
+
+@derive(Copy, Eq)
+pub struct SlotItem {
+    pub item: Item
+    pub count: i32
+}
+
+@derive(Copy)
+priv struct BlacksmithItem { item: Item, count_min: i32 = 1, count_max: i32 = 1, weight: i32 }
+
+/// The choices, in the game's order. Those from the saddle on were added in 1.6.
+priv const BLACKSMITH_ITEMS: [BlacksmithItem; 17] = [
+    BlacksmithItem { item: Item.Diamond, count_max: 3, weight: 3 }
+    BlacksmithItem { item: Item.IronIngot, count_max: 5, weight: 10 }
+    BlacksmithItem { item: Item.GoldIngot, count_max: 3, weight: 5 }
+    BlacksmithItem { item: Item.Bread, count_max: 3, weight: 15 }
+    BlacksmithItem { item: Item.Apple, count_max: 3, weight: 15 }
+    BlacksmithItem { item: Item.IronPickaxe, weight: 5 }
+    BlacksmithItem { item: Item.IronSword, weight: 5 }
+    BlacksmithItem { item: Item.IronChestplate, weight: 5 }
+    BlacksmithItem { item: Item.IronHelmet, weight: 5 }
+    BlacksmithItem { item: Item.IronLeggings, weight: 5 }
+    BlacksmithItem { item: Item.IronBoots, weight: 5 }
+    BlacksmithItem { item: Item.Obsidian, count_min: 3, count_max: 7, weight: 5 }
+    BlacksmithItem { item: Item.OakSapling, count_min: 3, count_max: 7, weight: 5 }
+    BlacksmithItem { item: Item.Saddle, weight: 3 }
+    BlacksmithItem { item: Item.IronHorseArmor, weight: 1 }
+    BlacksmithItem { item: Item.GoldenHorseArmor, weight: 1 }
+    BlacksmithItem { item: Item.DiamondHorseArmor, weight: 1 }
+]
+priv const WEIGHT_TOTAL_1_1: i32 = 88
+priv const WEIGHT_TOTAL_1_6: i32 = 94
+
+/// The 27 slots of the chest of the first blacksmith among the pieces of a village, which are those of
+/// `Generator.village_pieces`. `None` if there is no blacksmith, or for versions outside of 1.1 to 1.13.
+///
+/// From 1.9 on, the game spreads the items over the chest; here they fill the first slots.
+pub fn blacksmith_chest(version: Version, seed: u64, pieces: [Piece]) -> Option<[Option<SlotItem>; 27]> {
+    if version < Version.V1_1 || version >= Version.V1_14 { return .None }
+    let blacksmith: Option<u64> = .None
+    for i in 0..pieces.len {
+        if blacksmith is .None && pieces[i].kind == PieceKind.Blacksmith { blacksmith = .Some(i) }
+    }
+    let .Some(index) = blacksmith else { return .None }
+    let r = blacksmith_random(version, seed, pieces, index)
+    .Some(fill_blacksmith_chest(version, mut r))
+}
+
+/// The random numbers at the point where the game fills the chest. Before that, it took some for every
+/// field that it built in the same chunk.
+priv fn blacksmith_random(version: Version, seed: u64, pieces: [Piece], blacksmith: u64) -> JavaRandom {
+    let bounds = pieces[blacksmith].bounds
+    let chest_x = if pieces[blacksmith].rotation == 3 { bounds.max.x - 5 } else { bounds.min.x + 5 }
+    let chest_z = if pieces[blacksmith].rotation == 0 { bounds.max.z - 5 } else { bounds.min.z + 5 }
+    // Before 1.13, a chunk's features fill the area between the centers of four chunks.
+    let offset: i32 = if version < Version.V1_13 { 8 } else { 0 }
+    let chunk_x = (chest_x - offset) >> 4
+    let chunk_z = (chest_z - offset) >> 4
+    let r = if version < Version.V1_13 {
+        JavaRandom.new(population_seed(version, seed, chunk_x, chunk_z))
+    } else {
+        JavaRandom.new(add_salt(population_seed(version, seed, chunk_x * 16, chunk_z * 16), 30000))
+    }
+    for piece in pieces[0..blacksmith] {
+        if piece.bounds.intersects_chunk(chunk_x * 16 + offset, chunk_z * 16 + offset) {
+            match piece.kind {
+                .LargeField => r.skip(56)
+                .SmallField => r.skip(28)
+                _ => {}
+            }
+        }
+    }
+    if version >= Version.V1_9 { r = JavaRandom.new(r.next_long()) }
+    r
+}
+
+@overflow(wrap)
+priv fn add_salt(seed: u64, salt: u64) -> u64 { seed + salt }
+
+priv fn fill_blacksmith_chest(version: Version, mut r: JavaRandom) -> [Option<SlotItem>; 27] {
+    let slots: [Option<SlotItem>; 27] = [.None; 27]
+    let weight_total = if version < Version.V1_6 { WEIGHT_TOTAL_1_1 } else { WEIGHT_TOTAL_1_6 }
+    let is_scattered = version < Version.V1_9
+    let rolls = 3 + r.next_int(6)
+    for roll in 0..rolls.to_u64() {
+        let chosen = choose_blacksmith_item(r.next_int(weight_total))
+        let has_choice = is_scattered || chosen.count_min != chosen.count_max
+        let count = if has_choice { r.next_int_between(chosen.count_min, chosen.count_max) } else { chosen.count_min }
+        // An item can replace an earlier one.
+        let slot = if is_scattered { r.next_int(27).to_u64() } else { roll }
+        slots[slot] = .Some(SlotItem { item: chosen.item, count })
+    }
+    slots
+}
+
+priv fn choose_blacksmith_item(position: i32) -> BlacksmithItem {
+    let left = position
+    for item in BLACKSMITH_ITEMS {
+        left -= item.weight
+        if left < 0 { return item }
+    }
+    // The position is below the total weight.
+    assert false
+    BLACKSMITH_ITEMS[0]
+}

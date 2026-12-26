@@ -1,0 +1,129 @@
+namespace cubiomes
+
+priv const HEIGHTS_SEED: u64 = 6983438112510666596
+
+test "structures of 1.16.5 are where the game puts them" {
+    for (kind, region_size, chunk_range, salt, pos) in [
+        (StructureKind.RuinedPortalNether, 25i32, 15i32, 34222645i32, Pos { x: 528, z: 160 })
+        (StructureKind.Fortress, 27i32, 23i32, 30084232i32, Pos { x: 544, z: 32 })
+    ] {
+        let .Some(config) = StructureConfig.of(kind, Version.V1_16) else { assert false; continue }
+        assert config.region_size == region_size
+        assert config.chunk_range == chunk_range
+        assert config.salt == salt
+        let region_x = floor_div(pos.x >> 4, region_size)
+        let region_z = floor_div(pos.z >> 4, region_size)
+        assert structure_attempt(kind, Version.V1_16, 1551515151585454, region_x, region_z) == .Some(pos)
+    }
+}
+
+test "End cities need other terrain from 1.13 on" {
+    for version in [Version.V1_9, Version.V1_10, Version.V1_11, Version.V1_12, Version.V1_13, Version.V1_14, Version.V1_18, Version.V1_19, Version.V26_3] {
+        let generator = Generator.new(version, GeneratorOptions {})
+        generator.set_seed(Dimension.End, HEIGHTS_SEED)
+        let surface = SurfaceNoise.new(Dimension.End, HEIGHTS_SEED, version)
+        assert structure_attempt(StructureKind.EndCity, version, HEIGHTS_SEED, -40, -17) == .Some(Pos { x: -12768, z: -5424 })
+        assert generator.is_viable_structure(StructureKind.EndCity, -12768, -5424)
+        let height: Option<i32> = if version <= Version.V1_12 { .Some(60) } else { .None }
+        assert generator.end_city_height(surface, -12768, -5424) == height
+        assert generator.end_city_height(surface, -12760, -5416) == height
+    }
+}
+
+test "both strongholds of the seed with two complete portals have them" {
+    for (chunk, piece_count, portal, details) in [
+        (Pos { x: -5512 >> 4, z: -10424 >> 4 }, 137u64, 16u64, 0b1000111111111i32)
+        (Pos { x: -20008 >> 4, z: -6424 >> 4 }, 139u64, 21u64, 0b1111111111111i32)
+    ] {
+        let pieces = structure_pieces(StructureKind.Stronghold, Version.V1_16, 3973602863870306476, chunk.x * 16, chunk.z * 16, Biome.NONE) ?? []
+        assert pieces.len() == piece_count
+        assert pieces[portal].kind == PieceKind.PortalRoom
+        assert pieces[portal].details == details
+    }
+}
+
+test "an End city has its ship" {
+    let ships: u64 = 0
+    for piece in end_city_pieces(12345, -1600, 128) { if piece.kind == PieceKind.EndShip { ships += 1 } }
+    assert ships == 1
+}
+
+test "an igloo has its ladder and basement" {
+    let pieces = structure_pieces(StructureKind.Igloo, Version.V1_21_11, 12345, 2736, 96, Biome.NONE) ?? []
+    assert pieces.len() == 13
+    let basements: u64 = 0
+    for piece in pieces { if piece.name == "igloo/bottom" { basements += 1 } }
+    assert basements == 1
+}
+
+test "villages have their blacksmith" {
+    for (version, seed, village, blacksmith) in [
+        (Version.V1_0, 5152093107252808288u64, Pos { x: 192, z: 592 }, Pos { x: 198, z: 616 })
+        (Version.V1_4, (-3047109732010383884i64).to_u64(), Pos { x: 880, z: 1168 }, Pos { x: 867, z: 1174 })
+        (Version.V1_12, 6983438112510666596u64, Pos { x: 624, z: 832 }, Pos { x: 633, z: 834 })
+    ] {
+        let region_x = floor_div(village.x >> 4, 32)
+        let region_z = floor_div(village.z >> 4, 32)
+        assert structure_attempt(StructureKind.Village, version, seed, region_x, region_z) == .Some(village)
+        let generator = Generator.new(version, GeneratorOptions {})
+        generator.set_seed(Dimension.Overworld, seed)
+        assert generator.is_viable_structure(StructureKind.Village, village.x, village.z)
+        let found: Option<Pos> = .None
+        for piece in generator.village_pieces(village.x >> 4, village.z >> 4) ?? [] {
+            if piece.kind == PieceKind.Blacksmith && found.is_none() { found = .Some(Pos { x: piece.pos.x, z: piece.pos.z }) }
+        }
+        assert found == .Some(blacksmith)
+    }
+}
+
+test "structures that a version doesn't have give nothing" {
+    assert StructureConfig.of(StructureKind.AncientCity, Version.V1_18).is_none()
+    assert StructureConfig.of(StructureKind.AncientCity, Version.V1_19_2).is_some()
+    assert structure_attempt(StructureKind.TrialChambers, Version.V1_20, 1, 0, 0).is_none()
+}
+
+test "a canyon starts where the game has one" {
+    let .Some(config) = CarverConfig.of(Carver.Canyon, Version.V1_21_11, Biome.PLAINS) else { assert false; return }
+    assert config.start(12345, 2720 >> 4, 96 >> 4).is_some()
+}
+
+test "the ores of a biome don't share their random numbers" {
+    let versions = [Version.V1_13, Version.V1_14, Version.V1_15, Version.V1_16_1, Version.V1_16, Version.V1_17, Version.V1_18
+        Version.V1_19_2, Version.V1_19, Version.V1_20, Version.V1_21_1, Version.V1_21_3, Version.V1_21_4, Version.V1_21_5
+        Version.V1_21_6, Version.V1_21_9, Version.V1_21_11, Version.V26_1, Version.V26_2, Version.V26_3, Version.V26_4]
+    for version in versions {
+        let ores: Vec<Ore> = []
+        for row in ORE_ROWS { if !ores.contains(row.config.ore) { ores.push(row.config.ore) } }
+        assert ores.len() == 46
+        for biome in 0..256i32 {
+            if !Biome.exists(version, biome) { continue }
+            let salts: Vec<i32> = []
+            for ore in ores {
+                if !is_viable_ore_biome(ore, version, biome) { continue }
+                let .Some(config) = OreConfig.of(ore, version, biome) else { continue }
+                let salt = config.step * 10000 + config.index
+                assert !salts.contains(salt)
+                salts.push(salt)
+            }
+        }
+    }
+}
+
+test "overworld fossils are where the game has them" {
+    let no_shape: Option<(i32, i32, i32)> = .None
+    for (version, kind, chunk, pos, expected) in [
+        (Version.V1_13, FossilKind.Coal, Pos { x: -193, z: 114 }, Pos3 { x: -3088, y: 0, z: 1824 }, no_shape)
+        (Version.V1_16_1, FossilKind.Coal, Pos { x: -192, z: 108 }, Pos3 { x: -3071, y: 43, z: 1739 }, .Some((3i32, 2i32, 9i32)))
+        (Version.V26_3, FossilKind.Coal, Pos { x: -185, z: 103 }, Pos3 { x: -2950, y: 42, z: 1643 }, .Some((0i32, 0i32, 5i32)))
+        (Version.V26_3, FossilKind.Diamond, Pos { x: -172, z: 68 }, Pos3 { x: -2738, y: -43, z: 1095 }, .Some((1i32, 7i32, 3i32)))
+        (Version.V26_3, FossilKind.Diamond, Pos { x: -146, z: -89 }, Pos3 { x: -2333, y: -54, z: -1415 }, .Some((2i32, 2i32, 14i32)))
+    ] {
+        let noise = TerrainNoise.new(version, GeneratorOptions {})
+        noise.set_seed(Dimension.Overworld, 12345)
+        let .Some(fossil) = noise.overworld_fossil(kind, chunk.x, chunk.z) else { assert false; continue }
+        assert fossil.pos == pos
+        let found: Option<(i32, i32, i32)> = .None
+        if fossil.shape is .Some(s) { found = .Some((s.rotation, s.template, s.ore_count)) }
+        assert found == expected
+    }
+}

@@ -1,0 +1,481 @@
+/// The random number generators of Minecraft: Java's `Random`, Xoroshiro128++ and the layer LCG,
+/// with the interpolation and trigonometry helpers that the generators share.
+namespace cubiomes
+
+// ── Integer helpers ────────────────────────────────────────────────────────────
+
+/// Integer division that rounds towards negative infinity.
+@inline @overflow(wrap)
+pub fn floor_div(a: i32, b: i32) -> i32 {
+    let quotient = a / b
+    if (a ^ b) < 0 && a % b != 0 { quotient - 1 } else { quotient }
+}
+
+/// Integer remainder with the sign of the divisor.
+@inline @overflow(wrap)
+pub fn floor_mod(a: i32, b: i32) -> i32 {
+    let remainder = a % b
+    if (a ^ b) < 0 && remainder != 0 { remainder + b } else { remainder }
+}
+
+/// Java's `Mth.getSeed(x, y, z)`.
+@inline @overflow(wrap)
+pub fn position_seed(x: i32, y: i32, z: i32) -> u64 {
+    let l = (x * 3129871).to_i64() ^ z.to_i64() * 116129781 ^ y.to_i64()
+    let mixed = l * l * 42317861 + l * 11
+    (mixed >> 16).to_u64()
+}
+
+/// Finds the modular inverse `1/x mod m`, or 0 if there is none.
+/// Assumes that `x` and `m` are co-prime and below `2^63`.
+@overflow(wrap)
+pub fn modular_inverse(x: u64, m: u64) -> u64 {
+    if m.to_i64() <= 1 { return 0 }
+    let dividend = x
+    let modulus = m
+    let a: u64 = 0
+    let b: u64 = 1
+    while dividend.to_i64() > 1 {
+        if modulus == 0 { return 0 }
+        let quotient = dividend / modulus
+        let remainder = dividend % modulus
+        dividend = modulus
+        modulus = remainder
+        let next = b - quotient * a
+        b = a
+        a = next
+    }
+    if b.to_i64() < 0 { b + m } else { b }
+}
+
+// ── Java Random ────────────────────────────────────────────────────────────────
+
+priv const JAVA_MULTIPLIER: u64 = 0x5deece66d
+priv const JAVA_MASK: u64 = 0xffffffffffff
+
+/// The 48-bit linear congruential generator behind `java.util.Random`.
+/// `state` is the scrambled internal state; use `JavaRandom.new` to start from a seed.
+@derive(Copy, Eq)
+pub struct JavaRandom { pub state: u64 = 0 }
+
+@inline
+pub fn JavaRandom.new(seed: u64) -> JavaRandom {
+    JavaRandom { state: (seed ^ JAVA_MULTIPLIER) & JAVA_MASK }
+}
+
+/// The positional generator for a block, derived from a positional `seed`.
+@inline
+pub fn JavaRandom.at(seed: u64, x: i32, y: i32, z: i32) -> JavaRandom {
+    JavaRandom.new(position_seed(x, y, z) ^ seed)
+}
+
+@inline
+pub fn JavaRandom.set_seed(mut r: JavaRandom, seed: u64) {
+    r.state = (seed ^ JAVA_MULTIPLIER) & JAVA_MASK
+}
+
+/// Returns the next `bits` random bits, for `1 <= bits <= 32`.
+@inline @overflow(wrap)
+pub fn JavaRandom.next(mut r: JavaRandom, bits: u64) -> i32 {
+    r.state = (r.state * JAVA_MULTIPLIER + 0xb) & JAVA_MASK
+    (r.state >> (48 - bits)).to_i32()
+}
+
+/// Returns a uniform integer in `0..n`.
+@inline @overflow(wrap)
+pub fn JavaRandom.next_int(mut r: JavaRandom, n: i32) -> i32 {
+    let m = n - 1
+    if (m & n) == 0 {
+        let x = n.to_u64() * r.next(31).to_u64()
+        return (x.to_i64() >> 31).to_i32()
+    }
+    loop {
+        let bits = r.next(31)
+        let value = bits % n
+        if bits - value + m >= 0 { return value }
+    }
+}
+
+/// Returns a uniform integer in `min..=max`.
+@inline @overflow(wrap)
+pub fn JavaRandom.next_int_between(mut r: JavaRandom, min: i32, max: i32) -> i32 {
+    r.next_int(max - min + 1) + min
+}
+
+@inline
+pub fn JavaRandom.next_boolean(mut r: JavaRandom) -> bool { r.next(1) != 0 }
+
+@inline @overflow(wrap)
+pub fn JavaRandom.next_long(mut r: JavaRandom) -> u64 {
+    let high = r.next(32).to_u64() << 32
+    high + r.next(32).to_u64()
+}
+
+@inline
+pub fn JavaRandom.next_float(mut r: JavaRandom) -> f32 { r.next(24).to_f32() / 16777216.0 }
+
+@inline
+pub fn JavaRandom.next_float_between(mut r: JavaRandom, min: f32, max: f32) -> f32 {
+    r.next_float() * (max - min) + min
+}
+
+@inline @overflow(wrap)
+pub fn JavaRandom.next_double(mut r: JavaRandom) -> f64 {
+    let high = r.next(26).to_u64() << 27
+    (high + r.next(27).to_u64()).to_i64().to_f64() / 9007199254740992.0
+}
+
+/// Jumps ahead by `n` calls to `next`.
+@overflow(wrap)
+pub fn JavaRandom.skip(mut r: JavaRandom, n: u64) {
+    let multiplier: u64 = 1
+    let addend: u64 = 0
+    let step_multiplier = JAVA_MULTIPLIER
+    let step_addend: u64 = 0xb
+    let remaining = n
+    while remaining != 0 {
+        if remaining & 1 != 0 {
+            multiplier *= step_multiplier
+            addend = step_multiplier * addend + step_addend
+        }
+        step_addend = (step_multiplier + 1) * step_addend
+        step_multiplier *= step_multiplier
+        remaining >>= 1
+    }
+    r.state = (r.state * multiplier + addend) & JAVA_MASK
+}
+
+// ── Xoroshiro128++ ─────────────────────────────────────────────────────────────
+
+/// The Xoroshiro128++ generator that Minecraft uses since 1.18.
+///
+/// Methods ending in `_java` follow the `Random` interface on top of Xoroshiro
+/// (`XoroshiroRandomSource` through `WorldgenRandom`), which draws bits differently.
+@derive(Copy, Eq)
+pub struct Xoroshiro {
+    pub lo: u64 = 0
+    pub hi: u64 = 0
+}
+
+@inline @overflow(wrap)
+priv fn xoroshiro_mix(x: u64) -> u64 {
+    let a = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+    let b = (a ^ (a >> 27)) * 0x94d049bb133111eb
+    b ^ (b >> 31)
+}
+
+@inline @overflow(wrap)
+pub fn Xoroshiro.new(seed: u64) -> Xoroshiro {
+    let l = seed ^ 0x6a09e667f3bcc909
+    Xoroshiro { lo: xoroshiro_mix(l), hi: xoroshiro_mix(l + 0x9e3779b97f4a7c15) }
+}
+
+/// The generator for a block, derived from the positional generator `xr`.
+@inline
+pub fn Xoroshiro.at(xr: Xoroshiro, x: i32, y: i32, z: i32) -> Xoroshiro {
+    Xoroshiro { lo: position_seed(x, y, z) ^ xr.lo, hi: xr.hi }
+}
+
+@inline @overflow(wrap)
+pub fn Xoroshiro.next_long(mut xr: Xoroshiro) -> u64 {
+    let l = xr.lo
+    let h = xr.hi ^ l
+    let n = (l + xr.hi).rotate_left(17) + l
+    xr.lo = l.rotate_left(49) ^ h ^ (h << 21)
+    xr.hi = h.rotate_left(28)
+    n
+}
+
+/// Returns a uniform integer in `0..n`.
+@inline @overflow(wrap)
+pub fn Xoroshiro.next_int(mut xr: Xoroshiro, n: u32) -> i32 {
+    let wide = n.to_u64()
+    let r = (xr.next_long() & 0xffffffff) * wide
+    if r.to_u32() < n {
+        let threshold = (~n + 1) % n
+        while r.to_u32() < threshold { r = (xr.next_long() & 0xffffffff) * wide }
+    }
+    (r >> 32).to_i32()
+}
+
+/// Returns a uniform integer in `min..=max`.
+@inline @overflow(wrap)
+pub fn Xoroshiro.next_int_between(mut xr: Xoroshiro, min: i32, max: i32) -> i32 {
+    xr.next_int((max - min + 1).to_u32()) + min
+}
+
+@inline
+pub fn Xoroshiro.next_boolean(mut xr: Xoroshiro) -> bool { xr.next_long() & 1 != 0 }
+
+@inline
+pub fn Xoroshiro.next_double(mut xr: Xoroshiro) -> f64 {
+    (xr.next_long() >> 11).to_f64() * 1.1102230246251565E-16
+}
+
+@inline
+pub fn Xoroshiro.next_float(mut xr: Xoroshiro) -> f32 {
+    (xr.next_long() >> 40).to_f32() * 5.9604645E-8
+}
+
+@inline @overflow(wrap)
+pub fn Xoroshiro.next_long_java(mut xr: Xoroshiro) -> u64 {
+    let a = (xr.next_long() >> 32).to_i32()
+    let b = (xr.next_long() >> 32).to_i32()
+    (a.to_u64() << 32) + b.to_u64()
+}
+
+@inline @overflow(wrap)
+pub fn Xoroshiro.next_int_java(mut xr: Xoroshiro, n: i32) -> i32 {
+    let m = n - 1
+    if (m & n) == 0 {
+        let x = n.to_u32().to_u64() * (xr.next_long() >> 33)
+        return (x.to_i64() >> 31).to_i32()
+    }
+    loop {
+        let bits = (xr.next_long() >> 33).to_u32()
+        let value = bits % n.to_u32()
+        if (bits - value + m.to_u32()).to_i32() >= 0 { return value.to_i32() }
+    }
+}
+
+@inline @overflow(wrap)
+pub fn Xoroshiro.next_int_between_java(mut xr: Xoroshiro, min: i32, max: i32) -> i32 {
+    xr.next_int_java(max - min + 1) + min
+}
+
+@inline
+pub fn Xoroshiro.next_boolean_java(mut xr: Xoroshiro) -> bool { xr.next_long() >> 63 != 0 }
+
+@inline @overflow(wrap)
+pub fn Xoroshiro.next_double_java(mut xr: Xoroshiro) -> f64 {
+    let a = xr.next_long()
+    let b = xr.next_long()
+    ((a >> 38 << 27) + (b >> 37)).to_f64() * 1.1102230246251565E-16
+}
+
+/// Applies one of the jump matrices to the state.
+@overflow(wrap)
+priv fn xoroshiro_jump(mut xr: Xoroshiro, power: u64) {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for r in 0..64 {
+        let high_row = (XOROSHIRO_JUMPS[power][r][0] & xr.hi) ^ (XOROSHIRO_JUMPS[power][r][1] & xr.lo)
+        let low_row = (XOROSHIRO_JUMPS[power][r + 64][0] & xr.hi) ^ (XOROSHIRO_JUMPS[power][r + 64][1] & xr.lo)
+        hi = hi << 1 | (high_row.popcount() & 1)
+        lo = lo << 1 | (low_row.popcount() & 1)
+    }
+    xr.hi = hi
+    xr.lo = lo
+}
+
+/// Jumps ahead by `count` calls to `next_long`.
+pub fn Xoroshiro.skip(mut xr: Xoroshiro, count: u64) {
+    // A matrix costs about as much as a hundred single steps.
+    if count < 100 * count.popcount() {
+        for _ in 0..count { let _ = xr.next_long() }
+        return
+    }
+    for power in 0..64 {
+        if count >> power & 1 != 0 { xoroshiro_jump(mut xr, power) }
+    }
+}
+
+// ── A generator chosen at run time ─────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum RandomKind {
+    Java
+    Xoroshiro
+    /// Java's `Random` interface on top of Xoroshiro.
+    XoroshiroJava
+}
+
+/// One of the generators above. Only the state that `kind` names is used.
+@derive(Copy, Eq)
+pub struct RandomSource {
+    pub kind: RandomKind
+    pub java: JavaRandom = JavaRandom {}
+    pub xoroshiro: Xoroshiro = Xoroshiro {}
+}
+
+pub fn RandomSource.new(kind: RandomKind, seed: u64) -> RandomSource {
+    let r = RandomSource { kind }
+    r.set_seed(seed)
+    r
+}
+
+@inline
+pub fn RandomSource.set_seed(mut r: RandomSource, seed: u64) {
+    match r.kind {
+        .Java => r.java = JavaRandom.new(seed)
+        .Xoroshiro | .XoroshiroJava => r.xoroshiro = Xoroshiro.new(seed)
+    }
+}
+
+@inline
+pub fn RandomSource.next_long(mut r: RandomSource) -> u64 {
+    match r.kind {
+        .Java => r.java.next_long()
+        .Xoroshiro => r.xoroshiro.next_long()
+        .XoroshiroJava => r.xoroshiro.next_long_java()
+    }
+}
+
+/// Returns a uniform integer in `0..n`.
+@inline
+pub fn RandomSource.next_int(mut r: RandomSource, n: i32) -> i32 {
+    match r.kind {
+        .Java => r.java.next_int(n)
+        .Xoroshiro => r.xoroshiro.next_int(n.to_u32())
+        .XoroshiroJava => r.xoroshiro.next_int_java(n)
+    }
+}
+
+/// Returns a uniform integer in `min..=max`.
+@inline @overflow(wrap)
+pub fn RandomSource.next_int_between(mut r: RandomSource, min: i32, max: i32) -> i32 {
+    r.next_int(max - min + 1) + min
+}
+
+@inline
+pub fn RandomSource.next_boolean(mut r: RandomSource) -> bool {
+    match r.kind {
+        .Java => r.java.next_boolean()
+        .Xoroshiro => r.xoroshiro.next_boolean()
+        .XoroshiroJava => r.xoroshiro.next_boolean_java()
+    }
+}
+
+@inline
+pub fn RandomSource.next_float(mut r: RandomSource) -> f32 {
+    match r.kind {
+        .Java => r.java.next_float()
+        .Xoroshiro | .XoroshiroJava => r.xoroshiro.next_float()
+    }
+}
+
+@inline
+pub fn RandomSource.next_double(mut r: RandomSource) -> f64 {
+    match r.kind {
+        .Java => r.java.next_double()
+        .Xoroshiro => r.xoroshiro.next_double()
+        .XoroshiroJava => r.xoroshiro.next_double_java()
+    }
+}
+
+/// Jumps ahead by `n` calls of the underlying generator.
+@inline
+pub fn RandomSource.skip(mut r: RandomSource, n: u64) {
+    match r.kind {
+        .Java => r.java.skip(n)
+        .Xoroshiro | .XoroshiroJava => r.xoroshiro.skip(n)
+    }
+}
+
+// ── Layer seeds ────────────────────────────────────────────────────────────────
+//
+// layer_salt(n)                                     -> layer salt
+// layer salt, world seed                            -> start_salt, start_seed
+// start seed, coordinates                           -> chunk_seed
+//
+// The chunk seed alone gives the first integer, `first_int(chunk_seed, mod)`. Later integers step
+// the chunk seed with the start salt: `step_seed(chunk_seed, start_salt)`.
+
+@inline @overflow(wrap)
+pub fn step_seed(s: u64, salt: u64) -> u64 {
+    s * (s * 6364136223846793005 + 1442695040888963407) + salt
+}
+
+@inline @overflow(wrap)
+pub fn first_int(s: u64, mod: i32) -> i32 {
+    let value = ((s.to_i64() >> 24) % mod.to_i64()).to_i32()
+    if value < 0 { value + mod } else { value }
+}
+
+@inline
+pub fn first_is_zero(s: u64, mod: i32) -> bool {
+    (s.to_i64() >> 24) % mod.to_i64() == 0
+}
+
+@inline @overflow(wrap)
+pub fn chunk_seed(start_seed: u64, x: i32, z: i32) -> u64 {
+    let salt_x = x.to_u64()
+    let salt_z = z.to_u64()
+    step_seed(step_seed(step_seed(start_seed + salt_x, salt_z), salt_x), salt_z)
+}
+
+pub fn layer_salt(salt: u64) -> u64 {
+    step_seed(step_seed(step_seed(salt, salt), salt), salt)
+}
+
+pub fn start_salt(world_seed: u64, salt: u64) -> u64 {
+    step_seed(step_seed(step_seed(world_seed, salt), salt), salt)
+}
+
+pub fn start_seed(world_seed: u64, salt: u64) -> u64 {
+    step_seed(start_salt(world_seed, salt), 0)
+}
+
+// ── Interpolation ──────────────────────────────────────────────────────────────
+
+@inline(always)
+pub fn lerp(part: f64, from: f64, to: f64) -> f64 { from + part * (to - from) }
+
+@inline(always)
+pub fn lerp2(dx: f64, dy: f64, v00: f64, v10: f64, v01: f64, v11: f64) -> f64 {
+    lerp(dy, lerp(dx, v00, v10), lerp(dx, v01, v11))
+}
+
+@inline(always)
+pub fn lerp3(dx: f64, dy: f64, dz: f64, v000: f64, v100: f64, v010: f64, v110: f64, v001: f64, v101: f64, v011: f64, v111: f64) -> f64 {
+    lerp(dz, lerp2(dx, dy, v000, v100, v010, v110), lerp2(dx, dy, v001, v101, v011, v111))
+}
+
+@inline
+pub fn clamp(value: f64, min: f64, max: f64) -> f64 {
+    let t = if value < min { min } else { value }
+    if t > max { max } else { t }
+}
+
+@inline
+pub fn inverse_lerp(value: f64, start: f64, end: f64) -> f64 { (value - start) / (end - start) }
+
+@inline
+pub fn map_range(input: f64, input_min: f64, input_max: f64, output_min: f64, output_max: f64) -> f64 {
+    lerp(inverse_lerp(input, input_min, input_max), output_min, output_max)
+}
+
+@inline
+pub fn clamped_lerp(part: f64, from: f64, to: f64) -> f64 {
+    if part <= 0.0 { from } else if part >= 1.0 { to } else { lerp(part, from, to) }
+}
+
+@inline
+pub fn clamped_map_range(input: f64, input_min: f64, input_max: f64, output_min: f64, output_max: f64) -> f64 {
+    clamped_lerp(inverse_lerp(input, input_min, input_max), output_min, output_max)
+}
+
+// ── Table-based trigonometry ───────────────────────────────────────────────────
+
+/// Java's `double` to `long` conversion, masked to 16 bits.
+@inline
+priv fn sine_index(value: f64) -> u16 {
+    if value < 0.0 { 0 } else { value.to_i64().to_u16() }
+}
+
+/// Java's `Mth.sin`.
+@inline
+pub fn table_sin(angle: f64) -> f32 {
+    if angle >= 0.0 {
+        SINE[sine_index(angle * 10430.378350470453 + 0.5)]
+    } else {
+        -SINE[sine_index(-angle * 10430.378350470453 + 0.5)]
+    }
+}
+
+/// Java's `Mth.cos`.
+@inline
+pub fn table_cos(angle: f64) -> f32 {
+    let magnitude = if angle >= 0.0 { angle } else { -angle }
+    SINE[sine_index(magnitude * 10430.378350470453 + 16384.0 + 0.5)]
+}

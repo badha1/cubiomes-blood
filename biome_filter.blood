@@ -1,0 +1,603 @@
+/// Which biomes can appear where, and filters that use this to reject areas early.
+namespace cubiomes
+
+/// Requirements for the biomes of an area; see `Generator.has_biomes`.
+@derive(Copy)
+pub struct BiomeFilter {
+    /// All of these must be present.
+    pub required: BiomeSet
+    /// None of these may be present.
+    pub excluded: BiomeSet
+    /// At least one of these must be present, unless the set is empty.
+    pub any_of: BiomeSet
+    /// Trades accuracy for speed: some areas that match are rejected.
+    pub is_approximate: bool
+    priv needs: LayerNeeds
+    /// The biomes that have to be present at the shore layer.
+    priv shore: BiomeSet
+}
+
+/// The biomes that have to be present at each layer for the required ones to appear. A missing one
+/// rejects the area before the later layers are generated.
+@derive(Copy)
+priv struct LayerNeeds {
+    /// One bit for each temperature category, and for each special one from `SPECIAL_BIT` on.
+    temperatures: u64 = 0
+    ocean_temperatures: BiomeSet = BiomeSet {}
+    major: BiomeSet = BiomeSet {}
+    edges: BiomeSet = BiomeSet {}
+    rares: BiomeSet = BiomeSet {}
+    river: BiomeSet = BiomeSet {}
+    oceans: BiomeSet = BiomeSet {}
+}
+
+priv const SPECIAL_BIT: i32 = 5
+
+/// Creates a filter. A biome should be in only one of the lists. The ids have to be ones that a
+/// `BiomeSet` can hold. `force_ocean_variants` is the option of the generator to use it with.
+pub fn BiomeFilter.new(required: [i32], excluded: [i32], any_of: [i32], force_ocean_variants: bool, is_approximate: bool) -> BiomeFilter {
+    // Only what every biome of `any_of` needs is certain to be needed.
+    let needs = LayerNeeds {}
+    for i in 0..any_of.len() {
+        let own = LayerNeeds {}
+        own.add(any_of[i], false)
+        needs = if i == 0 { own } else { needs.intersection(own) }
+    }
+    for id in required { needs.add(id, force_ocean_variants) }
+
+    BiomeFilter {
+        required: needs.river.minus(BiomeSet.of([Biome.OCEAN, Biome.DEEP_OCEAN])).union(needs.oceans)
+        excluded: BiomeSet.of(excluded)
+        any_of: BiomeSet.of(any_of)
+        is_approximate
+        needs
+        shore: needs.river.minus(BiomeSet.of([Biome.RIVER, Biome.FROZEN_RIVER]))
+    }
+}
+
+/// Whether a set of biomes that is all there is meets the requirements.
+pub fn BiomeFilter.matches(filter: BiomeFilter, present: BiomeSet) -> bool {
+    if present.has_any_of(filter.excluded) { return false }
+    if !filter.any_of.is_empty() && !present.has_any_of(filter.any_of) { return false }
+    filter.required.minus(present).is_empty()
+}
+
+/// Whether more biomes can't change the result of `BiomeFilter.matches`.
+fn BiomeFilter.is_decided(filter: BiomeFilter, present: BiomeSet) -> bool {
+    if present.has_any_of(filter.excluded) { return true }
+    filter.excluded.is_empty() && filter.matches(present)
+}
+
+// ── The layers of the required biomes ──────────────────────────────────────────
+
+priv fn LayerNeeds.intersection(a: LayerNeeds, b: LayerNeeds) -> LayerNeeds {
+    LayerNeeds {
+        temperatures: a.temperatures & b.temperatures
+        ocean_temperatures: a.ocean_temperatures.intersection(b.ocean_temperatures)
+        major: a.major.intersection(b.major)
+        edges: a.edges.intersection(b.edges)
+        rares: a.rares.intersection(b.rares)
+        river: a.river.intersection(b.river)
+        oceans: a.oceans.intersection(b.oceans)
+    }
+}
+
+@inline
+priv fn LayerNeeds.add_temperature(mut needs: LayerNeeds, category: i32, is_special: bool) {
+    let bit = if is_special { category + SPECIAL_BIT } else { category }
+    needs.temperatures = needs.temperatures | (1 << bit.to_u64())
+}
+
+/// Adds a biome that comes from `source` at the scales 1:256 and 1:64.
+priv fn LayerNeeds.add_from(mut needs: LayerNeeds, id: i32, source: i32) {
+    needs.major.add(source)
+    needs.edges.add(source)
+    needs.rares.add(id)
+    needs.river.add(id)
+}
+
+/// Adds what a biome needs at each layer.
+priv fn LayerNeeds.add(mut needs: LayerNeeds, id: i32, force_ocean_variants: bool) {
+    if Biome.is_oceanic(id) {
+        needs.add_ocean(id, force_ocean_variants)
+        return
+    }
+    match id {
+        Biome.MUSHROOM_FIELDS | Biome.MUSHROOM_FIELD_SHORE => {
+            needs.add_temperature(OCEANIC, false)
+            needs.major.add(Biome.MUSHROOM_FIELDS)
+            // The shores can also generate with hills and at rivers.
+            if id == Biome.MUSHROOM_FIELDS { needs.rares.add(id) }
+            needs.river.add(id)
+        }
+        Biome.BADLANDS_PLATEAU | Biome.WOODED_BADLANDS_PLATEAU | Biome.BADLANDS | Biome.ERODED_BADLANDS
+            | Biome.MODIFIED_BADLANDS_PLATEAU | Biome.MODIFIED_WOODED_BADLANDS_PLATEAU => {
+            needs.add_temperature(WARM, true)
+            if id == Biome.BADLANDS_PLATEAU || id == Biome.MODIFIED_BADLANDS_PLATEAU { needs.major.add(Biome.BADLANDS_PLATEAU) }
+            if id == Biome.WOODED_BADLANDS_PLATEAU || id == Biome.MODIFIED_WOODED_BADLANDS_PLATEAU { needs.major.add(Biome.WOODED_BADLANDS_PLATEAU) }
+            needs.rares.add(id)
+            needs.river.add(id)
+        }
+        Biome.JUNGLE | Biome.JUNGLE_EDGE | Biome.JUNGLE_HILLS | Biome.MODIFIED_JUNGLE | Biome.MODIFIED_JUNGLE_EDGE
+            | Biome.BAMBOO_JUNGLE | Biome.BAMBOO_JUNGLE_HILLS => needs.add_jungle(id)
+        Biome.GIANT_TREE_TAIGA | Biome.GIANT_TREE_TAIGA_HILLS | Biome.GIANT_SPRUCE_TAIGA | Biome.GIANT_SPRUCE_TAIGA_HILLS => {
+            needs.add_temperature(COLD, true)
+            needs.add_from(id, Biome.GIANT_TREE_TAIGA)
+        }
+        Biome.SAVANNA | Biome.SAVANNA_PLATEAU | Biome.SHATTERED_SAVANNA | Biome.SHATTERED_SAVANNA_PLATEAU => {
+            needs.add_temperature(WARM, false)
+            needs.add_from(id, Biome.SAVANNA)
+        }
+        Biome.DESERT_HILLS | Biome.DESERT_LAKES => {
+            needs.add_temperature(WARM, false)
+            needs.add_from(id, Biome.DESERT)
+        }
+        Biome.DARK_FOREST | Biome.DARK_FOREST_HILLS => {
+            needs.add_temperature(LUSH, false)
+            needs.add_from(id, Biome.DARK_FOREST)
+        }
+        Biome.BIRCH_FOREST | Biome.BIRCH_FOREST_HILLS | Biome.TALL_BIRCH_FOREST | Biome.TALL_BIRCH_HILLS => {
+            needs.add_temperature(LUSH, false)
+            needs.add_from(id, Biome.BIRCH_FOREST)
+        }
+        Biome.SWAMP | Biome.SWAMP_HILLS => {
+            needs.add_temperature(LUSH, false)
+            needs.add_from(id, Biome.SWAMP)
+        }
+        Biome.SNOWY_TAIGA | Biome.SNOWY_TAIGA_HILLS | Biome.SNOWY_TAIGA_MOUNTAINS => {
+            needs.add_temperature(FREEZING, false)
+            needs.edges.add(Biome.SNOWY_TAIGA)
+            needs.rares.add(id)
+            needs.river.add(id)
+        }
+        Biome.SNOWY_TUNDRA | Biome.SNOWY_MOUNTAINS | Biome.ICE_SPIKES | Biome.FROZEN_RIVER => {
+            needs.add_temperature(FREEZING, false)
+            needs.edges.add(Biome.SNOWY_TUNDRA)
+            needs.rares.add(if id == Biome.FROZEN_RIVER { Biome.SNOWY_TUNDRA } else { id })
+            needs.river.add(id)
+        }
+        Biome.SNOWY_BEACH => {
+            needs.add_temperature(FREEZING, false)
+            needs.river.add(id)
+        }
+        Biome.MOUNTAINS | Biome.GRAVELLY_MOUNTAINS => {
+            needs.major.add(Biome.MOUNTAINS)
+            needs.rares.add(id)
+            needs.river.add(id)
+        }
+        Biome.TAIGA | Biome.TAIGA_HILLS | Biome.TAIGA_MOUNTAINS => {
+            needs.edges.add(Biome.TAIGA)
+            needs.rares.add(id)
+            needs.river.add(id)
+        }
+        Biome.WOODED_MOUNTAINS | Biome.MODIFIED_GRAVELLY_MOUNTAINS | Biome.PLAINS | Biome.SUNFLOWER_PLAINS
+            | Biome.FOREST | Biome.FLOWER_FOREST | Biome.WOODED_HILLS => {
+            needs.rares.add(id)
+            needs.river.add(id)
+        }
+        // The rest can first appear at the shore, like deserts, or later.
+        _ => needs.river.add(id)
+    }
+}
+
+priv fn LayerNeeds.add_jungle(mut needs: LayerNeeds, id: i32) {
+    needs.add_temperature(LUSH, true)
+    needs.major.add(Biome.JUNGLE)
+    needs.river.add(id)
+    // An edge of a jungle can first appear at the shore.
+    if id == Biome.JUNGLE_EDGE { return }
+    needs.rares.add(id)
+    needs.edges.add(match id {
+        Biome.BAMBOO_JUNGLE | Biome.BAMBOO_JUNGLE_HILLS => Biome.BAMBOO_JUNGLE
+        Biome.MODIFIED_JUNGLE_EDGE => Biome.JUNGLE_EDGE
+        _ => Biome.JUNGLE
+    })
+}
+
+priv fn LayerNeeds.add_ocean(mut needs: LayerNeeds, id: i32, force_ocean_variants: bool) {
+    needs.add_temperature(OCEANIC, false)
+    needs.oceans.add(id)
+    match id {
+        Biome.OCEAN | Biome.DEEP_OCEAN => needs.ocean_temperatures.add(Biome.OCEAN)
+        Biome.WARM_OCEAN | Biome.DEEP_WARM_OCEAN => needs.ocean_temperatures.add(Biome.WARM_OCEAN)
+        Biome.FROZEN_OCEAN | Biome.DEEP_FROZEN_OCEAN => needs.ocean_temperatures.add(Biome.FROZEN_OCEAN)
+        // Lukewarm and cold oceans can also be the edges of others.
+        _ => { }
+    }
+    if Biome.is_deep_ocean(id) && !force_ocean_variants {
+        needs.rares.add(Biome.DEEP_OCEAN)
+        needs.river.add(Biome.DEEP_OCEAN)
+    }
+}
+
+// ── Checks during the generation ───────────────────────────────────────────────
+
+/// Checks that don't need the layer's cells, before they are generated. `out` is free to use.
+fn BiomeFilter.allows_before(filter: BiomeFilter, stack: LayerStack, id: u8, mut out: [i32], area: Area, check: LayerCheck) -> bool {
+    let seed = stack.layers[id].start_seed
+    if id == LayerId.SPECIAL_1024 {
+        return count_first_zeros(seed, area, 13) >= filter.needs.special_count()
+    }
+    if id == LayerId.MUSHROOM_256 && filter.needs.major.has(Biome.MUSHROOM_FIELDS) {
+        // A large area almost always has a candidate.
+        return area.len() >= 100 || count_first_zeros(seed, area, 100) > 0
+    }
+    if id == LayerId.OCEAN_MIX_4 && !filter.needs.river.is_empty() {
+        // The land and rivers alone can already lack a biome.
+        if stack.layers[id].parent is .Some(parent) { return stack.generate_checked(parent, mut out, area, check) }
+    }
+    true
+}
+
+/// How many cells draw a zero first when the bound is `bound`.
+@overflow(wrap)
+priv fn count_first_zeros(start_seed: u64, area: Area, bound: i32) -> i32 {
+    let count: i32 = 0
+    for j in 0..area.height {
+        for i in 0..area.width {
+            if first_is_zero(chunk_seed(start_seed, area.x + i, area.z + j), bound) { count += 1 }
+        }
+    }
+    count
+}
+
+/// The number of special temperature categories that are needed. Each needs its own special cell.
+priv fn LayerNeeds.special_count(needs: LayerNeeds) -> i32 { (needs.temperatures >> SPECIAL_BIT.to_u64()).popcount().to_i32() }
+
+/// Whether the cells of a layer have everything that the filter needs there.
+fn BiomeFilter.allows_layer(filter: BiomeFilter, id: u8, cells: [i32]) -> bool {
+    match id {
+        LayerId.SPECIAL_1024 => {
+            let present: u64 = 0
+            for cell in cells { present = present | (1 << temperature_bit(cell)) }
+            filter.needs.temperatures & ~present == 0
+        }
+        LayerId.MUSHROOM_256 => !filter.needs.major.has(Biome.MUSHROOM_FIELDS) || BiomeSet.of(cells).has(Biome.MUSHROOM_FIELDS)
+        LayerId.BIOME_256 => has_all(cells, filter.needs.major)
+        LayerId.OCEAN_TEMPERATURE_256 => has_all(cells, filter.needs.ocean_temperatures)
+        LayerId.BIOME_EDGE_64 => has_all(cells, filter.needs.edges)
+        LayerId.SUNFLOWER_64 => has_all(cells, filter.needs.rares)
+        LayerId.SHORE_16 => has_all(cells, filter.shore)
+        LayerId.RIVER_MIX_4 => has_all(cells, filter.needs.river)
+        LayerId.OCEAN_MIX_4 => has_all(cells, filter.needs.oceans)
+        _ => true
+    }
+}
+
+/// The bit of a cell of the special layer in `LayerNeeds.temperatures`.
+@inline
+priv fn temperature_bit(cell: i32) -> u64 {
+    let category = cell & 0xff
+    (if cell != category && category != FREEZING { category + SPECIAL_BIT } else { category }).to_u64()
+}
+
+@inline
+priv fn has_all(cells: [i32], needed: BiomeSet) -> bool { needed.is_empty() || needed.minus(BiomeSet.of(cells)).is_empty() }
+
+// ── Quick checks without a generator ───────────────────────────────────────────
+
+/// Quickly rejects most worlds whose area at a scale can't match, for the layered versions from 1.7
+/// on. It only looks at the first random numbers of some layers, so the stack does not have to be
+/// seeded. It can also reject an area that matches.
+pub fn LayerStack.may_have_biomes(stack: LayerStack, seed: u64, scale: i32, area: Area, filter: BiomeFilter) -> bool {
+    if stack.version < Version.V1_7 { return true }
+    let special_count = filter.needs.special_count()
+    if special_count > 0 {
+        let layer = stack.layers[LayerId.SPECIAL_1024]
+        if count_first_zeros(layer.seed_for(seed), covering_area(area, scale, layer.scale), 13) < special_count { return false }
+    }
+    let layer = stack.layers[LayerId.BIOME_256]
+    let cells = covering_area(area, scale, layer.scale)
+    if filter.needs.major.has(Biome.MUSHROOM_FIELDS) {
+        if count_first_zeros(stack.layers[LayerId.MUSHROOM_256].seed_for(seed), cells, 100) == 0 { return false }
+    }
+    let needed = filter.needs.major.intersection(BiomeSet.of([
+        Biome.BADLANDS_PLATEAU, Biome.WOODED_BADLANDS_PLATEAU, Biome.DESERT, Biome.SAVANNA, Biome.PLAINS, Biome.FOREST,
+        Biome.DARK_FOREST, Biome.MOUNTAINS, Biome.BIRCH_FOREST, Biome.SWAMP,
+    ]))
+    needed.minus(major_candidates(layer.seed_for(seed), cells)).is_empty()
+}
+
+/// The start seed of a layer in some world.
+priv fn Layer.seed_for(layer: Layer, world_seed: u64) -> u64 {
+    match layer.salt {
+        .Salt(salt) => start_seed(world_seed, salt)
+        _ => 0
+    }
+}
+
+/// The cells of a coarse layer that can influence an area at a finer scale.
+priv fn covering_area(area: Area, scale: i32, coarse_scale: i32) -> Area {
+    let x = covering_span(area.x, area.width, scale, coarse_scale)
+    let z = covering_span(area.z, area.height, scale, coarse_scale)
+    Area { x: x.0, z: z.0, width: x.1, height: z.1 }
+}
+
+/// The start and length of the span along one axis. It has one cell more towards each end.
+@overflow(wrap)
+priv fn covering_span(start: i32, len: i32, scale: i32, coarse_scale: i32) -> (i32, i32) {
+    let first = start * scale / coarse_scale - (if start < 0 { 1 } else { 0 })
+    let last = (start + len) * scale / coarse_scale + (if start + len >= 0 { 1 } else { 0 })
+    (first, last - first + 1)
+}
+
+/// The biomes that the cells of `LayerId.BIOME_256` pick if they get the right temperature.
+@overflow(wrap)
+priv fn major_candidates(start_seed: u64, area: Area) -> BiomeSet {
+    let found = BiomeSet {}
+    for j in 0..area.height {
+        for i in 0..area.width {
+            let cell = chunk_seed(start_seed, area.x + i, area.z + j)
+            found.add(if first_int(cell, 3) != 0 { Biome.BADLANDS_PLATEAU } else { Biome.WOODED_BADLANDS_PLATEAU })
+            let picks = match first_int(cell, 6) {
+                0 => (Biome.DESERT, Biome.FOREST)
+                1 => (Biome.DESERT, Biome.DARK_FOREST)
+                2 => (Biome.DESERT, Biome.MOUNTAINS)
+                3 => (Biome.SAVANNA, Biome.PLAINS)
+                4 => (Biome.SAVANNA, Biome.BIRCH_FOREST)
+                _ => (Biome.PLAINS, Biome.SWAMP)
+            }
+            found.add(picks.0)
+            found.add(picks.1)
+        }
+    }
+    found
+}
+
+// ── Which biomes a layer can have ──────────────────────────────────────────────
+
+/// Where a layer comes in the order of the layers that `can_biome_generate` tells apart, or `None`
+/// if it is not one of them in this version.
+priv fn layer_stage(version: Version, layer: u8) -> Option<i32> {
+    let since_1_7 = version >= Version.V1_7
+    match layer {
+        LayerId.BIOME_256 => .Some(0)
+        LayerId.BAMBOO_256 => if version >= Version.V1_14 { .Some(1) } else { .None }
+        LayerId.BIOME_EDGE_64 => if since_1_7 { .Some(2) } else { .None }
+        LayerId.ZOOM_64 => if version <= Version.V1_0 { .Some(3) } else { .None }
+        LayerId.HILLS_64 => .Some(4)
+        LayerId.ZOOM_16 => if since_1_7 { .None } else { .Some(5) }
+        LayerId.SUNFLOWER_64 => if since_1_7 { .Some(6) } else { .None }
+        LayerId.SHORE_16 => .Some(7)
+        LayerId.SWAMP_RIVER_16 => if since_1_7 { .None } else { .Some(8) }
+        LayerId.RIVER_MIX_4 => .Some(9)
+        LayerId.OCEAN_MIX_4 => if version >= Version.V1_13 { .Some(10) } else { .None }
+        LayerId.VORONOI_1 => .Some(11)
+        _ => .None
+    }
+}
+
+/// Whether a biome can be in the output of a layer. It is false for layers that `LayerStack` lacks
+/// in this version and for the zoom layers, except `ZOOM_64` up to 1.0 and `ZOOM_16` up to 1.6.
+pub fn can_biome_generate(version: Version, layer: u8, biome: i32, force_ocean_variants: bool) -> bool {
+    if layer == LayerId.OCEAN_TEMPERATURE_256 { return version >= Version.V1_13 && Biome.is_shallow_ocean(biome) }
+    if layer_stage(version, layer) is .Some(stage) {
+        if version >= Version.V1_13 && force_ocean_variants && Biome.is_oceanic(biome) { return biome != Biome.DEEP_WARM_OCEAN }
+        return stage >= biome_stage(version, biome) && Biome.is_overworld(version, biome)
+    }
+    false
+}
+
+/// The first stage of `layer_stage` that can have a biome.
+priv fn biome_stage(version: Version, biome: i32) -> i32 {
+    match biome {
+        Biome.DEEP_WARM_OCEAN | Biome.DEEP_LUKEWARM_OCEAN | Biome.DEEP_COLD_OCEAN | Biome.DEEP_FROZEN_OCEAN
+            | Biome.WARM_OCEAN | Biome.LUKEWARM_OCEAN | Biome.COLD_OCEAN => 10
+        Biome.FROZEN_OCEAN => if version >= Version.V1_7 { 10 } else { 5 }
+        Biome.FROZEN_RIVER => 9
+        Biome.RIVER => 8
+        Biome.BEACH | Biome.STONE_SHORE | Biome.SNOWY_BEACH => 7
+        Biome.MUSHROOM_FIELD_SHORE => if version == Version.V1_0 { 4 } else { 7 }
+        Biome.MOUNTAIN_EDGE => 6
+        Biome.SNOWY_MOUNTAINS | Biome.DESERT_HILLS | Biome.WOODED_HILLS | Biome.TAIGA_HILLS | Biome.JUNGLE_HILLS
+            | Biome.BIRCH_FOREST_HILLS | Biome.SNOWY_TAIGA_HILLS | Biome.GIANT_TREE_TAIGA_HILLS | Biome.SAVANNA_PLATEAU => 3
+        Biome.JUNGLE_EDGE | Biome.WOODED_MOUNTAINS | Biome.BADLANDS => 2
+        Biome.BAMBOO_JUNGLE => 1
+        _ => if biome >= 64 { 3 } else { 0 }
+    }
+}
+
+/// The biomes that can be in the output of a layer. For Beta 1.7 and earlier and for 1.18 and later,
+/// which have no layers, they are those of the Overworld.
+pub fn available_biomes(version: Version, layer: u8, force_ocean_variants: bool) -> BiomeSet {
+    let has_layers = version > Version.B1_7 && version < Version.V1_18
+    let found = BiomeSet {}
+    for id in 0..192i32 {
+        let is_available = if has_layers { can_biome_generate(version, layer, id, force_ocean_variants) } else { Biome.is_overworld(version, id) }
+        if is_available { found.add(id) }
+    }
+    found
+}
+
+/// The biomes that a cell of a layer can become in the final output. Up to `DEEP_OCEAN_256`, the
+/// cell is a temperature category, plus 0xf00 for a special one. Unsupported layers give an empty set.
+pub fn potential_biomes(version: Version, layer: u8, cell: i32, force_ocean_variants: bool) -> BiomeSet {
+    let search = PotentialBiomes { version, force_ocean_variants }
+    search.visit(layer, cell)
+    search.found
+}
+
+priv struct PotentialBiomes {
+    version: Version
+    force_ocean_variants: bool
+    found: BiomeSet = BiomeSet {}
+}
+
+/// Follows a cell through the layers. Every step leads to a later layer, so the recursion is at most
+/// ten deep.
+priv fn PotentialBiomes.visit(mut search: PotentialBiomes, layer: u8, id: i32) {
+    let since_1_7 = search.version >= Version.V1_7
+    if layer >= LayerId.BIOME_256 && !can_biome_generate(search.version, layer, id, search.force_ocean_variants) { return }
+    match layer {
+        LayerId.SPECIAL_1024 => {
+            if since_1_7 && id & 0xff <= FREEZING { search.visit(LayerId.MUSHROOM_256, id) }
+            if since_1_7 && id == OCEANIC { search.visit(LayerId.MUSHROOM_256, Biome.MUSHROOM_FIELDS) }
+        }
+        LayerId.MUSHROOM_256 => if since_1_7 {
+            if id & 0xff <= FREEZING || id == Biome.MUSHROOM_FIELDS { search.visit(LayerId.DEEP_OCEAN_256, id) }
+            if id == OCEANIC { search.visit(LayerId.DEEP_OCEAN_256, Biome.DEEP_OCEAN) }
+        } else {
+            search.visit_major_1_6(id)
+        }
+        LayerId.DEEP_OCEAN_256 => { if since_1_7 { search.visit_major(id) } }
+        LayerId.BIOME_256 | LayerId.BAMBOO_256 | LayerId.ZOOM_64 => if since_1_7 { search.visit_edges(id) } else { search.visit_hills(id) }
+        LayerId.BIOME_EDGE_64 => search.visit_hills(id)
+        LayerId.HILLS_64 => if since_1_7 {
+            if id == Biome.PLAINS { search.visit(LayerId.SUNFLOWER_64, Biome.SUNFLOWER_PLAINS) }
+            search.visit(LayerId.SUNFLOWER_64, id)
+        } else {
+            search.visit_shore_1_6(id)
+        }
+        LayerId.ZOOM_16 => if search.version <= Version.V1_0 { search.visit(LayerId.SHORE_16, id) } else { search.visit_shore(id) }
+        LayerId.SUNFLOWER_64 => search.visit_shore(id)
+        LayerId.SHORE_16 | LayerId.SWAMP_RIVER_16 => search.visit_river(id)
+        LayerId.RIVER_MIX_4 => search.visit_ocean(id)
+        LayerId.OCEAN_MIX_4 | LayerId.VORONOI_1 => search.found.add(id)
+        _ => { }
+    }
+}
+
+priv fn PotentialBiomes.visit_all(mut search: PotentialBiomes, layer: u8, ids: [i32]) {
+    for id in ids { search.visit(layer, id) }
+}
+
+/// Visits a biome and its mutated form.
+priv fn PotentialBiomes.visit_mutable(mut search: PotentialBiomes, layer: u8, id: i32) {
+    search.visit(layer, id)
+    search.visit(layer, Biome.mutated(search.version, id))
+}
+
+priv fn PotentialBiomes.visit_major_1_6(mut search: PotentialBiomes, id: i32) {
+    let layer = LayerId.BIOME_256
+    if id == Biome.OCEAN || id == Biome.MUSHROOM_FIELDS {
+        search.visit(layer, id)
+        return
+    }
+    search.visit_all(layer, [Biome.DESERT, Biome.FOREST, Biome.MOUNTAINS, Biome.SWAMP, Biome.PLAINS, Biome.TAIGA])
+    if search.version >= Version.V1_2 { search.visit(layer, Biome.JUNGLE) }
+    if id != Biome.PLAINS { search.visit(layer, Biome.SNOWY_TUNDRA) }
+}
+
+priv fn PotentialBiomes.visit_major(mut search: PotentialBiomes, id: i32) {
+    let layer = LayerId.BIOME_256
+    let is_special = id & 0xf00 != 0
+    match id & 0xff {
+        WARM => if is_special {
+            search.visit_all(layer, [Biome.BADLANDS_PLATEAU, Biome.WOODED_BADLANDS_PLATEAU])
+        } else {
+            search.visit_all(layer, [Biome.DESERT, Biome.SAVANNA, Biome.PLAINS])
+        }
+        LUSH => if is_special {
+            search.visit(layer, Biome.JUNGLE)
+        } else {
+            search.visit_all(layer, [Biome.FOREST, Biome.DARK_FOREST, Biome.MOUNTAINS, Biome.PLAINS, Biome.BIRCH_FOREST, Biome.SWAMP])
+        }
+        COLD => if is_special {
+            search.visit(layer, Biome.GIANT_TREE_TAIGA)
+        } else {
+            search.visit_all(layer, [Biome.FOREST, Biome.MOUNTAINS, Biome.TAIGA, Biome.PLAINS])
+        }
+        FREEZING => search.visit_all(layer, [Biome.SNOWY_TUNDRA, Biome.SNOWY_TAIGA])
+        _ => search.visit(layer, id & 0xff)
+    }
+}
+
+priv fn PotentialBiomes.visit_edges(mut search: PotentialBiomes, id: i32) {
+    let layer = LayerId.BIOME_EDGE_64
+    match id {
+        Biome.JUNGLE => { if search.version >= Version.V1_14 { search.visit(layer, Biome.BAMBOO_JUNGLE) } }
+        Biome.WOODED_BADLANDS_PLATEAU | Biome.BADLANDS_PLATEAU => search.visit(layer, Biome.BADLANDS)
+        Biome.GIANT_TREE_TAIGA => search.visit(layer, Biome.TAIGA)
+        Biome.DESERT => search.visit(layer, Biome.WOODED_MOUNTAINS)
+        Biome.SWAMP => search.visit_all(layer, [Biome.JUNGLE_EDGE, Biome.PLAINS])
+        _ => { }
+    }
+    search.visit(layer, id)
+}
+
+priv fn PotentialBiomes.visit_hills(mut search: PotentialBiomes, id: i32) {
+    let layer = LayerId.HILLS_64
+    let since_1_7 = search.version >= Version.V1_7
+    if Biome.is_shallow_ocean(id) { search.visit(layer, id) } else { search.visit_mutable(layer, id) }
+    match id {
+        Biome.DESERT => search.visit(layer, Biome.DESERT_HILLS)
+        Biome.FOREST => search.visit(layer, Biome.WOODED_HILLS)
+        Biome.BIRCH_FOREST => search.visit_mutable(layer, Biome.BIRCH_FOREST_HILLS)
+        Biome.DARK_FOREST => search.visit_mutable(layer, Biome.PLAINS)
+        Biome.TAIGA => search.visit(layer, Biome.TAIGA_HILLS)
+        Biome.GIANT_TREE_TAIGA => search.visit_mutable(layer, Biome.GIANT_TREE_TAIGA_HILLS)
+        Biome.SNOWY_TAIGA => search.visit(layer, Biome.SNOWY_TAIGA_HILLS)
+        Biome.PLAINS => {
+            if since_1_7 { search.visit(layer, Biome.WOODED_HILLS) }
+            search.visit_mutable(layer, Biome.FOREST)
+        }
+        Biome.SNOWY_TUNDRA => search.visit(layer, Biome.SNOWY_MOUNTAINS)
+        Biome.JUNGLE => search.visit(layer, Biome.JUNGLE_HILLS)
+        Biome.BAMBOO_JUNGLE => search.visit(layer, Biome.BAMBOO_JUNGLE_HILLS)
+        Biome.OCEAN => { if since_1_7 { search.visit(layer, Biome.DEEP_OCEAN) } }
+        Biome.MOUNTAINS => { if since_1_7 { search.visit_mutable(layer, Biome.WOODED_MOUNTAINS) } }
+        Biome.SAVANNA => search.visit_mutable(layer, Biome.SAVANNA_PLATEAU)
+        _ => {
+            if Biome.are_similar(search.version, id, Biome.WOODED_BADLANDS_PLATEAU) {
+                search.visit_mutable(layer, Biome.BADLANDS)
+            } else if Biome.is_deep_ocean(id) {
+                search.visit_mutable(layer, Biome.PLAINS)
+                search.visit_mutable(layer, Biome.FOREST)
+            }
+        }
+    }
+}
+
+priv fn PotentialBiomes.visit_shore_1_6(mut search: PotentialBiomes, id: i32) {
+    let layer = LayerId.SHORE_16
+    match id {
+        Biome.MUSHROOM_FIELDS => search.visit(layer, Biome.MUSHROOM_FIELD_SHORE)
+        Biome.MOUNTAINS => search.visit(layer, Biome.MOUNTAIN_EDGE)
+        Biome.OCEAN | Biome.RIVER | Biome.SWAMP => { }
+        _ => search.visit(layer, Biome.BEACH)
+    }
+    search.visit(layer, id)
+}
+
+priv fn PotentialBiomes.visit_shore(mut search: PotentialBiomes, id: i32) {
+    let layer = LayerId.SHORE_16
+    search.visit(layer, id)
+    if Biome.category(search.version, id) == Biome.JUNGLE {
+        search.visit_all(layer, [Biome.BEACH, Biome.JUNGLE_EDGE])
+        return
+    }
+    if Biome.is_snowy(id) {
+        search.visit(layer, Biome.SNOWY_BEACH)
+        return
+    }
+    match id {
+        Biome.MUSHROOM_FIELDS => search.visit(layer, Biome.MUSHROOM_FIELD_SHORE)
+        Biome.MOUNTAINS | Biome.WOODED_MOUNTAINS | Biome.MOUNTAIN_EDGE => search.visit(layer, Biome.STONE_SHORE)
+        Biome.BADLANDS | Biome.WOODED_BADLANDS_PLATEAU => search.visit(layer, Biome.DESERT)
+        Biome.OCEAN | Biome.DEEP_OCEAN | Biome.RIVER | Biome.SWAMP => { }
+        _ => search.visit(layer, Biome.BEACH)
+    }
+}
+
+priv fn PotentialBiomes.visit_river(mut search: PotentialBiomes, id: i32) {
+    let layer = LayerId.RIVER_MIX_4
+    search.visit(layer, id)
+    match id {
+        Biome.SNOWY_TUNDRA => search.visit(layer, Biome.FROZEN_RIVER)
+        Biome.MUSHROOM_FIELDS | Biome.MUSHROOM_FIELD_SHORE => search.visit(layer, Biome.MUSHROOM_FIELD_SHORE)
+        Biome.OCEAN => { }
+        _ => { if search.version <= Version.V1_6 || !Biome.is_oceanic(id) { search.visit(layer, Biome.RIVER) } }
+    }
+}
+
+priv fn PotentialBiomes.visit_ocean(mut search: PotentialBiomes, id: i32) {
+    let layer = LayerId.VORONOI_1
+    if search.version >= Version.V1_13 && Biome.is_oceanic(id) {
+        match id {
+            Biome.OCEAN => search.visit_all(layer, [Biome.WARM_OCEAN, Biome.LUKEWARM_OCEAN, Biome.COLD_OCEAN, Biome.FROZEN_OCEAN])
+            Biome.DEEP_OCEAN => search.visit_all(layer, [Biome.DEEP_LUKEWARM_OCEAN, Biome.DEEP_COLD_OCEAN, Biome.DEEP_FROZEN_OCEAN])
+            _ => { return }
+        }
+    }
+    search.visit(layer, id)
+}

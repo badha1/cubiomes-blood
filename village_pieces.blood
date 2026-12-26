@@ -1,0 +1,187 @@
+/// The pieces of villages before 1.14.
+namespace cubiomes
+
+@derive(Copy)
+priv struct VillagePiece { kind: PieceKind, size: Pos3, weight: i32 }
+
+/// The houses, in the order of `VillageHouses`.
+priv const HOUSES: [VillagePiece; 9] = [
+    VillagePiece { kind: PieceKind.SmallHouse, size: Pos3 { x: 5, y: 6, z: 5 }, weight: 4 },
+    VillagePiece { kind: PieceKind.Church, size: Pos3 { x: 5, y: 12, z: 9 }, weight: 20 },
+    VillagePiece { kind: PieceKind.House, size: Pos3 { x: 9, y: 9, z: 6 }, weight: 20 },
+    VillagePiece { kind: PieceKind.WoodHut, size: Pos3 { x: 4, y: 6, z: 5 }, weight: 3 },
+    VillagePiece { kind: PieceKind.Hall, size: Pos3 { x: 9, y: 7, z: 11 }, weight: 15 },
+    VillagePiece { kind: PieceKind.LargeField, size: Pos3 { x: 13, y: 4, z: 9 }, weight: 3 },
+    VillagePiece { kind: PieceKind.SmallField, size: Pos3 { x: 7, y: 4, z: 9 }, weight: 3 },
+    VillagePiece { kind: PieceKind.Blacksmith, size: Pos3 { x: 10, y: 6, z: 7 }, weight: 15 },
+    VillagePiece { kind: PieceKind.LargeHouse, size: Pos3 { x: 9, y: 7, z: 12 }, weight: 8 },
+]
+priv const TORCH_SIZE: Pos3 = Pos3 { x: 3, y: 4, z: 2 }
+/// The box around all of `HOUSES`.
+priv const HOUSE_REACH: Pos3 = Pos3 { x: 13, y: 12, z: 12 }
+
+priv struct Village {
+    pieces: Vec<Piece> = Vec.new()
+    boxes: PieceBoxes = PieceBoxes.new(32, 35)
+    /// The roads that have not been extended yet.
+    pending: Vec<u64> = Vec.new()
+    random: JavaRandom
+    /// How many of each house may still be added.
+    left: [i32; 9]
+    /// The number of the last house.
+    last: Option<u64> = .None
+}
+
+/// The pieces of a village, all at height 64, or `None` for versions without this kind of village.
+///
+/// Before 1.10 the biomes limit how far the village extends, so that the generator must have the
+/// overworld and the seed set.
+pub fn Generator.village_pieces(generator: Generator, chunk_x: i32, chunk_z: i32) -> Option<Vec<Piece>> {
+    let version = generator.version
+    if version < Version.V1_0 || version >= Version.V1_14 { return .None }
+    let (houses, r) = village_houses(version, generator.seed, chunk_x, chunk_z)
+    let village = Village {
+        random: r
+        left: [
+            houses.small_houses, houses.churches, houses.libraries, houses.wood_huts, houses.butchers
+            houses.large_farms, houses.small_farms, houses.blacksmiths, houses.large_houses
+        ]
+    }
+    let rotation = start_rotation(version, mut village.random)
+    // Whether the village has zombies.
+    if version >= Version.V1_10 { let _ = village.random.next_int(50) }
+    let pos = Pos3 { x: chunk_x * 16 + 2, y: 64, z: chunk_z * 16 + 2 }
+    let bounds = Bounds.facing(pos, Pos3 {}, Pos3 { x: 6, y: 15, z: 6 }, SOUTH)
+    village.boxes.push(bounds)
+    village.pieces.push(village_piece(PieceKind.Well, pos, bounds, rotation))
+    for side in [WEST, EAST, NORTH, SOUTH] { village.add_road(generator, bounds.outside(side, 1), side) }
+    while village.pending.len() > 0 {
+        let index = village.random.next_int(village.pending.len().to_i32()).to_u64()
+        if village.pending.try_remove(index) is .Some(next) { village.extend_road(generator, next) }
+    }
+    .Some(village.pieces)
+}
+
+priv fn village_piece(kind: PieceKind, pos: Pos3, bounds: Bounds, facing: i32) -> Piece {
+    Piece { name: kind.name(), kind, pos, bounds, rotation: facing }
+}
+
+/// The longer side of a piece on the ground.
+priv fn Bounds.length(bounds: Bounds) -> i32 { std.num.max(bounds.max.x - bounds.min.x, bounds.max.z - bounds.min.z) + 1 }
+
+/// Adds houses along both sides of a road, and then perhaps roads at its end.
+priv fn Village.extend_road(mut village: Village, generator: Generator, index: u64) {
+    let road = village.pieces[index].bounds
+    let facing = village.pieces[index].rotation
+    let length = road.length()
+    let left = left_side(facing)
+    let right = right_side(facing)
+    let has_houses = false
+    for side in [left, right] {
+        let across = village.random.next_int(5)
+        while across < length - 8 {
+            if village.add_house(generator, road.outside(side, across), side) is .Some(house) {
+                across += house.length()
+                has_houses = true
+            }
+            across += 2 + village.random.next_int(5)
+        }
+    }
+    if !has_houses { return }
+    let across = if facing == NORTH || facing == WEST { 0 } else { length - 3 }
+    for side in [left, right] {
+        if village.random.next_int(3) > 0 { village.add_road(generator, road.outside(side, across), side) }
+    }
+}
+
+/// Adds a road of three to five sections of seven blocks, or a shorter one if it does not fit.
+priv fn Village.add_road(mut village: Village, generator: Generator, at: Pos, facing: i32) {
+    if !is_near_start(village.pieces, at, PIECE_DISTANCE_MAX) { return }
+    let pos = Pos3 { x: at.x, y: 64, z: at.z }
+    let sections = village.random.next_int_between(3, 5)
+    for shorter in 0..sections {
+        let bounds = Bounds.facing(pos, Pos3 {}, Pos3 { x: 3, y: 3, z: (sections - shorter) * 7 }, facing)
+        // The first one is the longest and contains the others.
+        if shorter == 0 { village.boxes.look_near(bounds) }
+        if village.boxes.collides(bounds) { continue }
+        if !generator.is_village_ground(bounds) { return }
+        village.pending.push(village.pieces.len())
+        village.boxes.push(bounds)
+        village.pieces.push(village_piece(PieceKind.Road, pos, bounds, facing))
+        return
+    }
+}
+
+/// Adds a random house, or a torch if none fits. Returns its box.
+priv fn Village.add_house(mut village: Village, generator: Generator, at: Pos, facing: i32) -> Option<Bounds> {
+    if !is_near_start(village.pieces, at, PIECE_DISTANCE_MAX) { return .None }
+    let pos = Pos3 { x: at.x, y: 64, z: at.z }
+    let (kind, bounds) = village.pick_house(generator.version, pos, facing)?
+    if !generator.is_village_ground(bounds) { return .None }
+    village.boxes.push(bounds)
+    village.pieces.push(village_piece(kind, pos, bounds, facing))
+    .Some(bounds)
+}
+
+/// Makes five attempts to choose a house. One that is chosen counts even if the biome then stops it.
+priv fn Village.pick_house(mut village: Village, version: Version, pos: Pos3, facing: i32) -> Option<(PieceKind, Bounds)> {
+    let weight_total: i32 = 0
+    let kinds_left: i32 = 0
+    for number in 0..HOUSES.len() {
+        if village.left[number] == 0 { continue }
+        weight_total += HOUSES[number].weight
+        kinds_left += 1
+    }
+    if kinds_left == 0 { return .None }
+    village.boxes.look_near(Bounds.facing(pos, Pos3 {}, HOUSE_REACH, facing))
+    for _ in 0..5 {
+        let draw = village.random.next_int(weight_total)
+        for number in 0..HOUSES.len() {
+            if village.left[number] == 0 { continue }
+            let house = HOUSES[number]
+            draw -= house.weight
+            if draw >= 0 { continue }
+            if village.last == Option.Some(number) && kinds_left > 1 { break }
+            let bounds = Bounds.facing(pos, Pos3 {}, house.size, facing)
+            // A house that does not fit gives way to the ones after it.
+            if village.boxes.collides(bounds) { continue }
+            village.random.skip(house_draws(version, house.kind))
+            village.left[number] -= 1
+            village.last = .Some(number)
+            return .Some((house.kind, bounds))
+        }
+    }
+    let bounds = Bounds.facing(pos, Pos3 {}, TORCH_SIZE, facing)
+    if village.boxes.collides(bounds) { .None } else { .Some((PieceKind.Torch, bounds)) }
+}
+
+/// The random numbers that a house draws for its details.
+priv fn house_draws(version: Version, kind: PieceKind) -> u64 {
+    match kind {
+        .SmallHouse => 1
+        .WoodHut => 2
+        // The crops. Until 1.4 there was only wheat.
+        .LargeField => if version < Version.V1_4 { 0 } else { 4 }
+        .SmallField => if version < Version.V1_4 { 0 } else { 2 }
+        _ => 0
+    }
+}
+
+/// Before 1.10, each piece had to be in village biomes.
+priv fn Generator.is_village_ground(generator: Generator, bounds: Bounds) -> bool {
+    if generator.version >= Version.V1_10 { return true }
+    let center_x = (bounds.min.x + bounds.max.x) / 2
+    let center_z = (bounds.min.z + bounds.max.z) / 2
+    let radius = (bounds.length() - 1) / 2 + 4
+    let x = (center_x - radius) >> 2
+    let z = (center_z - radius) >> 2
+    let size_x = ((center_x + radius) >> 2) - x + 1
+    let size_z = ((center_z + radius) >> 2) - z + 1
+    let range = Range { scale: 4, x, z, size_x, size_z, y: 16 }
+    let ids = generator.buffer(range)
+    generator.generate(mut ids, range)
+    for i in 0..range.len() {
+        if !is_viable_structure_biome(StructureKind.Village, generator.version, ids[i]) { return false }
+    }
+    true
+}

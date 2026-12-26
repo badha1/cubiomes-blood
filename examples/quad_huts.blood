@@ -1,0 +1,38 @@
+/// Prints seeds with four Swamp Huts around the origin that are close enough to run at the same time.
+namespace examples.quad_huts
+
+const SEED_COUNT_MAX: u64 = 10
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let version = cubiomes.Version.V1_18
+        let kind = cubiomes.StructureKind.SwampHut
+        let .Some(config) = cubiomes.StructureConfig.of(kind, version) else { return }
+        let .Some(check) = cubiomes.QuadBaseCheck.of(kind, config, 128) else { return }
+
+        // The positions depend on the lower 48 bits of a seed. The best constellations share a few
+        // combinations of their lower 20 bits, so that only 2^28 seeds are left to test for each. This
+        // looks at the first part of them; leave out `end` to find them all.
+        let low_bits = cubiomes.LowBits.for_salt(cubiomes.QUAD_LOW_20_IDEAL, config.salt)
+        let bases = cubiomes.search_seeds(cubiomes.SeedSpace { low_bits: .Some(low_bits), end: 1 << 44 }, check)
+
+        let generator = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
+        let count: u64 = 0
+        for base in bases {
+            // A base has its huts in the regions (0, 0) to (1, 1). This moves them around the origin.
+            let low = cubiomes.move_structure(base, -1, -1)
+            let huts: Vec<cubiomes.Pos> = []
+            for (x, z) in [(-1i32, -1i32), (-1, 0), (0, -1), (0, 0)] {
+                if cubiomes.structure_attempt(kind, version, low, x, z) is .Some(pos) { huts.push(pos) }
+            }
+            for high in 0..65536u64 {
+                let seed = (low & 0xffffffffffff) | (high << 48)
+                generator.set_seed(cubiomes.Dimension.Overworld, seed)
+                if !huts.all({ pos => generator.is_viable_structure(kind, pos.x, pos.z) }) { continue }
+                std.sys.Stdio.write_out(std.bytes.of_str("${seed.to_i64()}\n"))?
+                count += 1
+                if count == SEED_COUNT_MAX { return }
+            }
+        }
+    }
+}

@@ -1,0 +1,290 @@
+/// The status effects and potions that suspicious stews, tipped arrows and potions carry.
+namespace cubiomes
+
+@derive(Copy, Eq, Ord)
+pub enum MobEffect {
+    Speed, Slowness, Haste, MiningFatigue, Strength, InstantHealth, InstantDamage, JumpBoost, Nausea
+    Regeneration, Resistance, FireResistance, WaterBreathing, Invisibility, Blindness, NightVision, Hunger
+    Weakness, Poison, Wither, HealthBoost, Absorption, Saturation, Glowing, Levitation, Luck, Unluck
+    SlowFalling, ConduitPower, DolphinsGrace, BadOmen, HeroOfTheVillage, Darkness, TrialOmen, RaidOmen
+    WindCharged, Weaving, Oozing, Infested, BreathOfTheNautilus
+}
+
+@derive(Copy, Eq)
+pub struct MobEffectInstance {
+    pub effect: MobEffect
+    /// In ticks, of which there are 20 in a second.
+    pub duration_ticks: i32
+}
+
+@derive(Copy, Eq, Ord)
+pub enum Potion {
+    Water, Mundane, Thick, Awkward, NightVision, LongNightVision, Invisibility, LongInvisibility, Leaping
+    LongLeaping, StrongLeaping, FireResistance, LongFireResistance, Swiftness, LongSwiftness, StrongSwiftness
+    Slowness, LongSlowness, StrongSlowness, TurtleMaster, LongTurtleMaster, StrongTurtleMaster, WaterBreathing
+    LongWaterBreathing, Healing, StrongHealing, Harming, StrongHarming, Poison, LongPoison, StrongPoison
+    Regeneration, LongRegeneration, StrongRegeneration, Strength, LongStrength, StrongStrength, Weakness
+    LongWeakness, Luck, SlowFalling, LongSlowFalling, WindCharged, Weaving, Oozing, Infested
+}
+
+/// The effect's resource id without its namespace.
+pub fn MobEffect.name(effect: MobEffect) -> str {
+    match effect {
+        .Speed => "speed"
+        .Slowness => "slowness"
+        .Haste => "haste"
+        .MiningFatigue => "mining_fatigue"
+        .Strength => "strength"
+        .InstantHealth => "instant_health"
+        .InstantDamage => "instant_damage"
+        .JumpBoost => "jump_boost"
+        .Nausea => "nausea"
+        .Regeneration => "regeneration"
+        .Resistance => "resistance"
+        .FireResistance => "fire_resistance"
+        .WaterBreathing => "water_breathing"
+        .Invisibility => "invisibility"
+        .Blindness => "blindness"
+        .NightVision => "night_vision"
+        .Hunger => "hunger"
+        .Weakness => "weakness"
+        .Poison => "poison"
+        .Wither => "wither"
+        .HealthBoost => "health_boost"
+        .Absorption => "absorption"
+        .Saturation => "saturation"
+        .Glowing => "glowing"
+        .Levitation => "levitation"
+        .Luck => "luck"
+        .Unluck => "unluck"
+        .SlowFalling => "slow_falling"
+        .ConduitPower => "conduit_power"
+        .DolphinsGrace => "dolphins_grace"
+        .BadOmen => "bad_omen"
+        .HeroOfTheVillage => "hero_of_the_village"
+        .Darkness => "darkness"
+        .TrialOmen => "trial_omen"
+        .RaidOmen => "raid_omen"
+        .WindCharged => "wind_charged"
+        .Weaving => "weaving"
+        .Oozing => "oozing"
+        .Infested => "infested"
+        .BreathOfTheNautilus => "breath_of_the_nautilus"
+    }
+}
+
+/// The effect with a resource id, with or without the `minecraft` namespace.
+pub fn MobEffect.parse(id: str) -> Option<MobEffect> {
+    let effect: MobEffect = match without_namespace(id) {
+        "speed" => .Speed
+        "slowness" => .Slowness
+        "haste" => .Haste
+        "mining_fatigue" => .MiningFatigue
+        "strength" => .Strength
+        "instant_health" => .InstantHealth
+        "instant_damage" => .InstantDamage
+        "jump_boost" => .JumpBoost
+        "nausea" => .Nausea
+        "regeneration" => .Regeneration
+        "resistance" => .Resistance
+        "fire_resistance" => .FireResistance
+        "water_breathing" => .WaterBreathing
+        "invisibility" => .Invisibility
+        "blindness" => .Blindness
+        "night_vision" => .NightVision
+        "hunger" => .Hunger
+        "weakness" => .Weakness
+        "poison" => .Poison
+        "wither" => .Wither
+        "health_boost" => .HealthBoost
+        "absorption" => .Absorption
+        "saturation" => .Saturation
+        "glowing" => .Glowing
+        "levitation" => .Levitation
+        "luck" => .Luck
+        "unluck" => .Unluck
+        "slow_falling" => .SlowFalling
+        "conduit_power" => .ConduitPower
+        "dolphins_grace" => .DolphinsGrace
+        "bad_omen" => .BadOmen
+        "hero_of_the_village" => .HeroOfTheVillage
+        "darkness" => .Darkness
+        "trial_omen" => .TrialOmen
+        "raid_omen" => .RaidOmen
+        "wind_charged" => .WindCharged
+        "weaving" => .Weaving
+        "oozing" => .Oozing
+        "infested" => .Infested
+        "breath_of_the_nautilus" => .BreathOfTheNautilus
+        _ => return .None
+    }
+    .Some(effect)
+}
+
+/// Whether the effect happens at once. Its duration is then a number of applications, not of ticks.
+pub fn MobEffect.is_instant(effect: MobEffect) -> bool {
+    match effect {
+        .InstantHealth | .InstantDamage | .Saturation => true
+        _ => false
+    }
+}
+
+/// The potion's resource id without its namespace.
+pub fn Potion.name(potion: Potion) -> str {
+    match potion {
+        .Water => "water"
+        .Mundane => "mundane"
+        .Thick => "thick"
+        .Awkward => "awkward"
+        .NightVision => "night_vision"
+        .LongNightVision => "long_night_vision"
+        .Invisibility => "invisibility"
+        .LongInvisibility => "long_invisibility"
+        .Leaping => "leaping"
+        .LongLeaping => "long_leaping"
+        .StrongLeaping => "strong_leaping"
+        .FireResistance => "fire_resistance"
+        .LongFireResistance => "long_fire_resistance"
+        .Swiftness => "swiftness"
+        .LongSwiftness => "long_swiftness"
+        .StrongSwiftness => "strong_swiftness"
+        .Slowness => "slowness"
+        .LongSlowness => "long_slowness"
+        .StrongSlowness => "strong_slowness"
+        .TurtleMaster => "turtle_master"
+        .LongTurtleMaster => "long_turtle_master"
+        .StrongTurtleMaster => "strong_turtle_master"
+        .WaterBreathing => "water_breathing"
+        .LongWaterBreathing => "long_water_breathing"
+        .Healing => "healing"
+        .StrongHealing => "strong_healing"
+        .Harming => "harming"
+        .StrongHarming => "strong_harming"
+        .Poison => "poison"
+        .LongPoison => "long_poison"
+        .StrongPoison => "strong_poison"
+        .Regeneration => "regeneration"
+        .LongRegeneration => "long_regeneration"
+        .StrongRegeneration => "strong_regeneration"
+        .Strength => "strength"
+        .LongStrength => "long_strength"
+        .StrongStrength => "strong_strength"
+        .Weakness => "weakness"
+        .LongWeakness => "long_weakness"
+        .Luck => "luck"
+        .SlowFalling => "slow_falling"
+        .LongSlowFalling => "long_slow_falling"
+        .WindCharged => "wind_charged"
+        .Weaving => "weaving"
+        .Oozing => "oozing"
+        .Infested => "infested"
+    }
+}
+
+/// The potion with a resource id, with or without the `minecraft` namespace.
+pub fn Potion.parse(id: str) -> Option<Potion> {
+    let potion: Potion = match without_namespace(id) {
+        "water" => .Water
+        "mundane" => .Mundane
+        "thick" => .Thick
+        "awkward" => .Awkward
+        "night_vision" => .NightVision
+        "long_night_vision" => .LongNightVision
+        "invisibility" => .Invisibility
+        "long_invisibility" => .LongInvisibility
+        "leaping" => .Leaping
+        "long_leaping" => .LongLeaping
+        "strong_leaping" => .StrongLeaping
+        "fire_resistance" => .FireResistance
+        "long_fire_resistance" => .LongFireResistance
+        "swiftness" => .Swiftness
+        "long_swiftness" => .LongSwiftness
+        "strong_swiftness" => .StrongSwiftness
+        "slowness" => .Slowness
+        "long_slowness" => .LongSlowness
+        "strong_slowness" => .StrongSlowness
+        "turtle_master" => .TurtleMaster
+        "long_turtle_master" => .LongTurtleMaster
+        "strong_turtle_master" => .StrongTurtleMaster
+        "water_breathing" => .WaterBreathing
+        "long_water_breathing" => .LongWaterBreathing
+        "healing" => .Healing
+        "strong_healing" => .StrongHealing
+        "harming" => .Harming
+        "strong_harming" => .StrongHarming
+        "poison" => .Poison
+        "long_poison" => .LongPoison
+        "strong_poison" => .StrongPoison
+        "regeneration" => .Regeneration
+        "long_regeneration" => .LongRegeneration
+        "strong_regeneration" => .StrongRegeneration
+        "strength" => .Strength
+        "long_strength" => .LongStrength
+        "strong_strength" => .StrongStrength
+        "weakness" => .Weakness
+        "long_weakness" => .LongWeakness
+        "luck" => .Luck
+        "slow_falling" => .SlowFalling
+        "long_slow_falling" => .LongSlowFalling
+        "wind_charged" => .WindCharged
+        "weaving" => .Weaving
+        "oozing" => .Oozing
+        "infested" => .Infested
+        _ => return .None
+    }
+    .Some(potion)
+}
+
+/// The effects of drinking the potion: none, one, or two for the turtle master.
+pub fn Potion.effects(potion: Potion) -> Vec<MobEffectInstance> {
+    let effects: Vec<MobEffectInstance> = Vec.new()
+    match potion {
+        .Water | .Mundane | .Thick | .Awkward => {}
+        .NightVision => effects.push(MobEffectInstance { effect: .NightVision, duration_ticks: 3600 })
+        .LongNightVision => effects.push(MobEffectInstance { effect: .NightVision, duration_ticks: 9600 })
+        .Invisibility => effects.push(MobEffectInstance { effect: .Invisibility, duration_ticks: 3600 })
+        .LongInvisibility => effects.push(MobEffectInstance { effect: .Invisibility, duration_ticks: 9600 })
+        .Leaping => effects.push(MobEffectInstance { effect: .JumpBoost, duration_ticks: 3600 })
+        .LongLeaping => effects.push(MobEffectInstance { effect: .JumpBoost, duration_ticks: 9600 })
+        .StrongLeaping => effects.push(MobEffectInstance { effect: .JumpBoost, duration_ticks: 1800 })
+        .FireResistance => effects.push(MobEffectInstance { effect: .FireResistance, duration_ticks: 3600 })
+        .LongFireResistance => effects.push(MobEffectInstance { effect: .FireResistance, duration_ticks: 9600 })
+        .Swiftness => effects.push(MobEffectInstance { effect: .Speed, duration_ticks: 3600 })
+        .LongSwiftness => effects.push(MobEffectInstance { effect: .Speed, duration_ticks: 9600 })
+        .StrongSwiftness => effects.push(MobEffectInstance { effect: .Speed, duration_ticks: 1800 })
+        .Slowness => effects.push(MobEffectInstance { effect: .Slowness, duration_ticks: 1800 })
+        .LongSlowness => effects.push(MobEffectInstance { effect: .Slowness, duration_ticks: 4800 })
+        .StrongSlowness => effects.push(MobEffectInstance { effect: .Slowness, duration_ticks: 400 })
+        .TurtleMaster | .StrongTurtleMaster => {
+            effects.push(MobEffectInstance { effect: .Slowness, duration_ticks: 400 })
+            effects.push(MobEffectInstance { effect: .Resistance, duration_ticks: 400 })
+        }
+        .LongTurtleMaster => {
+            effects.push(MobEffectInstance { effect: .Slowness, duration_ticks: 800 })
+            effects.push(MobEffectInstance { effect: .Resistance, duration_ticks: 800 })
+        }
+        .WaterBreathing => effects.push(MobEffectInstance { effect: .WaterBreathing, duration_ticks: 3600 })
+        .LongWaterBreathing => effects.push(MobEffectInstance { effect: .WaterBreathing, duration_ticks: 9600 })
+        .Healing | .StrongHealing => effects.push(MobEffectInstance { effect: .InstantHealth, duration_ticks: 1 })
+        .Harming | .StrongHarming => effects.push(MobEffectInstance { effect: .InstantDamage, duration_ticks: 1 })
+        .Poison => effects.push(MobEffectInstance { effect: .Poison, duration_ticks: 900 })
+        .LongPoison => effects.push(MobEffectInstance { effect: .Poison, duration_ticks: 1800 })
+        .StrongPoison => effects.push(MobEffectInstance { effect: .Poison, duration_ticks: 432 })
+        .Regeneration => effects.push(MobEffectInstance { effect: .Regeneration, duration_ticks: 900 })
+        .LongRegeneration => effects.push(MobEffectInstance { effect: .Regeneration, duration_ticks: 1800 })
+        .StrongRegeneration => effects.push(MobEffectInstance { effect: .Regeneration, duration_ticks: 450 })
+        .Strength => effects.push(MobEffectInstance { effect: .Strength, duration_ticks: 3600 })
+        .LongStrength => effects.push(MobEffectInstance { effect: .Strength, duration_ticks: 9600 })
+        .StrongStrength => effects.push(MobEffectInstance { effect: .Strength, duration_ticks: 1800 })
+        .Weakness => effects.push(MobEffectInstance { effect: .Weakness, duration_ticks: 1800 })
+        .LongWeakness => effects.push(MobEffectInstance { effect: .Weakness, duration_ticks: 4800 })
+        .Luck => effects.push(MobEffectInstance { effect: .Luck, duration_ticks: 6000 })
+        .SlowFalling => effects.push(MobEffectInstance { effect: .SlowFalling, duration_ticks: 1800 })
+        .LongSlowFalling => effects.push(MobEffectInstance { effect: .SlowFalling, duration_ticks: 4800 })
+        .WindCharged => effects.push(MobEffectInstance { effect: .WindCharged, duration_ticks: 3600 })
+        .Weaving => effects.push(MobEffectInstance { effect: .Weaving, duration_ticks: 3600 })
+        .Oozing => effects.push(MobEffectInstance { effect: .Oozing, duration_ticks: 3600 })
+        .Infested => effects.push(MobEffectInstance { effect: .Infested, duration_ticks: 3600 })
+    }
+    effects
+}

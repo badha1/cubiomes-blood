@@ -1,0 +1,17 @@
+/// Finds a seed with Mushroom Fields at the origin.
+namespace examples.biome_at
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        // Set up a generator for the biomes of Minecraft 1.18.
+        let generator = cubiomes.Generator.new(cubiomes.Version.V1_18, cubiomes.GeneratorOptions {})
+        for seed in 0..1000000u64 {
+            generator.set_seed(cubiomes.Dimension.Overworld, seed)
+            // Scale 1 stands for block coordinates and scale 4 for biome coordinates.
+            if generator.biome_at(1, 0, 63, 0) == cubiomes.Biome.MUSHROOM_FIELDS {
+                std.sys.Stdio.write_out(std.bytes.of_str("Seed ${seed.to_i64()} has Mushroom Fields at block position (0, 0).\n"))?
+                return
+            }
+        }
+    }
+}

@@ -1,0 +1,474 @@
+/// The Overworld biomes of Beta 1.7 and earlier, and an estimate of the sea level terrain.
+namespace cubiomes
+
+priv const BETA_BIOMES: [i32; 10] = [
+    Biome.PLAINS, Biome.DESERT, Biome.FOREST, Biome.TAIGA, Biome.SWAMP,
+    Biome.SNOWY_TUNDRA, Biome.SAVANNA, Biome.SEASONAL_FOREST, Biome.RAINFOREST, Biome.SHRUBLAND,
+]
+
+/// The biome for a temperature and humidity, both from 0 to 1.
+pub fn beta_biome(temperature: f32, humidity: f32) -> i32
+    requires temperature >= 0.0 && temperature <= 1.0 requires humidity >= 0.0 && humidity <= 1.0 {
+    BETA_BIOMES[BETA_BIOME_TABLE[(temperature * 63.0).to_u64() + (humidity * 63.0).to_u64() * 64].to_u64()]
+}
+
+// ── Climate ────────────────────────────────────────────────────────────────────
+
+pub struct BetaBiomeNoise {
+    pub temperature: OctaveNoise = OctaveNoise {}
+    pub humidity: OctaveNoise = OctaveNoise {}
+    /// A fine noise that is mixed into both others.
+    pub detail: OctaveNoise = OctaveNoise {}
+}
+
+/// The climate of a block column, both values from 0 to 1.
+@derive(Copy)
+pub struct BetaClimate {
+    pub temperature: f64
+    pub humidity: f64
+}
+
+@overflow(wrap)
+pub fn BetaBiomeNoise.set_seed(mut noise: BetaBiomeNoise, seed: u64) {
+    let r = JavaRandom.new(seed * 9871)
+    noise.temperature.init_beta(mut r, BetaOctaves { count: 4, lacunarity: 0.025 / 1.5, lacunarity_factor: 0.25, persistence: 0.55 })
+    r = JavaRandom.new(seed * 39811)
+    noise.humidity.init_beta(mut r, BetaOctaves { count: 4, lacunarity: 0.05 / 1.5, lacunarity_factor: 1.0 / 3.0, persistence: 0.55 })
+    r = JavaRandom.new(seed * 0x84a59)
+    noise.detail.init_beta(mut r, BetaOctaves { count: 2, lacunarity: 0.25 / 1.5, lacunarity_factor: 10.0 / 17.0, persistence: 0.55 })
+}
+
+/// Samples the climate at a block position.
+pub fn BetaBiomeNoise.sample_climate(noise: BetaBiomeNoise, x: i32, z: i32) -> BetaClimate {
+    let block_x = x.to_f64()
+    let block_z = z.to_f64()
+    let detail = noise.sample_detail(x, z) * 1.1 + 0.5
+    let coldness = 1.0 - ((noise.temperature.sample_beta_biome(block_x, block_z) * 0.15 + 0.7) * 0.99 + detail * 0.01)
+    let humidity = (noise.humidity.sample_beta_biome(block_x, block_z) * 0.15 + 0.5) * 0.998 + detail * 0.002
+    BetaClimate { temperature: clamp(1.0 - coldness * coldness, 0.0, 1.0), humidity: clamp(humidity, 0.0, 1.0) }
+}
+
+@inline
+priv fn BetaBiomeNoise.sample_detail(noise: BetaBiomeNoise, x: i32, z: i32) -> f64 { noise.detail.sample_beta_biome(x.to_f64(), z.to_f64()) }
+
+@inline
+pub fn BetaClimate.biome(climate: BetaClimate) -> i32 {
+    beta_biome(climate.temperature.to_f32(), climate.humidity.to_f32())
+}
+
+@inline
+fn BetaClimate.ocean(climate: BetaClimate) -> i32 {
+    if climate.temperature < 0.5 { Biome.FROZEN_OCEAN } else { Biome.OCEAN }
+}
+
+/// The biome at a block position, without oceans.
+pub fn BetaBiomeNoise.biome_at(noise: BetaBiomeNoise, x: i32, z: i32) -> i32 { noise.sample_climate(x, z).biome() }
+
+// ── Sea level terrain ──────────────────────────────────────────────────────────
+
+pub struct BetaSurfaceNoise {
+    pub octaves_min: OctaveNoise = OctaveNoise {}
+    pub octaves_max: OctaveNoise = OctaveNoise {}
+    pub octaves_main: OctaveNoise = OctaveNoise {}
+    pub continent_scale: OctaveNoise = OctaveNoise {}
+    pub continent_depth: OctaveNoise = OctaveNoise {}
+    /// Where the octaves of the first three are sampled on the y axis, which is the same in every column.
+    levels_min: Vec<[BetaLevel; 2]> = Vec.new()
+    levels_max: Vec<[BetaLevel; 2]> = Vec.new()
+    levels_main: Vec<[BetaLevel; 2]> = Vec.new()
+}
+
+pub fn BetaSurfaceNoise.set_seed(mut noise: BetaSurfaceNoise, seed: u64) {
+    let r = JavaRandom.new(seed)
+    noise.octaves_min.init_beta(mut r, BetaOctaves { count: 16, lacunarity: 684.412 })
+    noise.octaves_max.init_beta(mut r, BetaOctaves { count: 16, lacunarity: 684.412 })
+    noise.octaves_main.init_beta(mut r, BetaOctaves { count: 8, lacunarity: 684.412 / 80.0 })
+    r.skip(262 * 8)
+    noise.continent_scale.init_beta(mut r, BetaOctaves { count: 10, lacunarity: 1.121 })
+    noise.continent_depth.init_beta(mut r, BetaOctaves { count: 16, lacunarity: 200.0 })
+    set_beta_levels(mut noise.levels_min, noise.octaves_min, 1.0)
+    set_beta_levels(mut noise.levels_max, noise.octaves_max, 1.0)
+    set_beta_levels(mut noise.levels_main, noise.octaves_main, 0.5)
+}
+
+priv fn set_beta_levels(mut levels: Vec<[BetaLevel; 2]>, noise: OctaveNoise, y_factor: f64) {
+    levels.clear()
+    for i in 0..noise.octaves.len() { levels.push(beta_levels(noise.octaves[i], y_factor)) }
+}
+
+/// Samples octaves at the two cell heights around sea level. Octaves finer than `lacunarity_max` are
+/// skipped.
+priv fn sample_beta_levels(noise: OctaveNoise, levels: [[BetaLevel; 2]], x: f64, z: f64, lacunarity_max: f64) -> [f64; 2] {
+    let v: [f64; 2] = [0.0, 0.0]
+    for i in 0..noise.octaves.len() {
+        let f = noise.octaves[i].lacunarity
+        if f <= lacunarity_max {
+            for k in 0..2u64 { v[k] += noise.octaves[i].amplitude * noise.octaves[i].sample_beta_level(levels[i][k], x * f, z * f) }
+        }
+    }
+    v
+}
+
+/// The noise of a column at the two cell heights around sea level, before the climate is applied.
+@derive(Copy)
+priv struct BetaColumn {
+    scale: f64 = 0.0
+    depth: f64 = 0.0
+    low: [f64; 2] = [0.0, 0.0]
+    high: [f64; 2] = [0.0, 0.0]
+    selector: [f64; 2] = [0.0, 0.0]
+}
+
+/// Samples a column. Octaves finer than `lacunarity_max` are skipped.
+priv fn BetaSurfaceNoise.column(noise: BetaSurfaceNoise, x: f64, z: f64, lacunarity_max: f64) -> BetaColumn {
+    let selector = sample_beta_levels(noise.octaves_main, noise.levels_main, x, z, lacunarity_max)
+    // Outside of -10..10, the selector takes all of one and nothing of the other. The margin makes up for
+    // the rounding in `density`.
+    let needs_low = selector[0] < 10.001 || selector[1] < 10.001
+    let needs_high = selector[0] > -10.001 || selector[1] > -10.001
+    BetaColumn {
+        scale: noise.continent_scale.sample_smeared(x, 0.0, z, 0.0, 0.0, true)
+        depth: noise.continent_depth.sample_smeared(x, 0.0, z, 0.0, 0.0, true)
+        low: if needs_low { sample_beta_levels(noise.octaves_min, noise.levels_min, x, z, lacunarity_max) } else { [0.0, 0.0] }
+        high: if needs_high { sample_beta_levels(noise.octaves_max, noise.levels_max, x, z, lacunarity_max) } else { [0.0, 0.0] }
+        selector
+    }
+}
+
+/// The terrain density of a column at the two cell heights around sea level.
+priv fn BetaColumn.density(column: BetaColumn, climate: BetaClimate) -> [f64; 2] {
+    let dryness = 1.0 - climate.temperature * climate.humidity
+    dryness *= dryness
+    dryness *= dryness
+    let scale = std.num.min((column.scale + 256.0) / 512.0 * (1.0 - dryness), 1.0)
+    let depth = column.depth / 8000.0
+    if depth < 0.0 { depth = -depth * 0.3 }
+    depth = depth * 3.0 - 2.0
+    if depth < 0.0 {
+        depth /= 2.0
+        depth = if depth < -1.0 { -1.0 / 1.4 / 2.0 } else { depth / 1.4 / 2.0 }
+        scale = 0.0
+    } else {
+        depth = if depth > 1.0 { 1.0 / 8.0 } else { depth / 8.0 }
+    }
+    scale = if scale < 0.0 { 0.5 } else { scale + 0.5 }
+    let surface = 17.0 / 2.0 + depth * 17.0 / 16.0 * 4.0
+
+    let density: [f64; 2] = [0.0, 0.0]
+    for i in 0..2u64 {
+        let falloff = (i.to_f64() + 7.0 - surface) * 12.0 / scale
+        if falloff < 0.0 { falloff *= 4.0 }
+        let selector = (column.selector[i] / 10.0 + 1.0) / 2.0
+        density[i] = clamped_lerp(selector, column.low[i] / 512.0, column.high[i] / 512.0) - falloff
+    }
+    density
+}
+
+/// Estimates the surface height at a block position from the density around sea level.
+pub fn BetaSurfaceNoise.surface_height(surface: BetaSurfaceNoise, noise: BetaBiomeNoise, x: i32, z: i32) -> f64 {
+    let density = surface.column(x.to_f64() * 0.25, z.to_f64() * 0.25, std.f64.INFINITY).density(noise.sample_climate(x, z))
+    63.0 + (density[0] * 0.125 + density[1] * 0.875) * 0.5
+}
+
+// ── Areas ──────────────────────────────────────────────────────────────────────
+
+/// Preparing the rows of `beta_grid.blood` takes longer than sampling fewer cells than this.
+priv const BETA_GRID_LEN_MIN: u64 = 64
+
+/// Generates the biomes of a range without oceans. Every plane of the range is the same.
+@overflow(wrap)
+pub fn BetaBiomeNoise.generate(noise: BetaBiomeNoise, mut out: [i32], range: Range) requires range.scale >= 1 requires range.size_y >= 1 {
+    let positions = block_positions(range)
+    if range.plane_len() < BETA_GRID_LEN_MIN {
+        for i in 0..range.plane_len() {
+            let z = (range.z + (i / positions.len()).to_i32()) * range.scale + (range.scale >> 1)
+            out[i] = noise.biome_at(positions[i % positions.len()], z)
+        }
+        repeat_plane(mut out, range)
+        return
+    }
+    let climates = new_beta_climate_row(positions)
+    let lands: Vec<bool> = Vec.filled(positions.len(), true)
+    let at: u64 = 0
+    for j in 0..range.size_z {
+        let z = (range.z + j) * range.scale + (range.scale >> 1)
+        climates.sample(noise, z)
+        climates.fill_biomes(noise, mut out, at, positions, z, lands)
+        at += positions.len()
+    }
+    repeat_plane(mut out, range)
+}
+
+/// The block at the center of every cell on the x axis.
+@overflow(wrap)
+priv fn block_positions(range: Range) -> Vec<i32> {
+    let positions: Vec<i32> = Vec.with_capacity(range.size_x.to_u64())
+    for i in 0..range.size_x { positions.push((range.x + i) * range.scale + (range.scale >> 1)) }
+    positions
+}
+
+/// Generates the biomes of a range, with oceans where the terrain is below sea level.
+pub fn BetaBiomeNoise.generate_with_oceans(noise: BetaBiomeNoise, surface: BetaSurfaceNoise, mut out: [i32], range: Range)
+    requires range.scale >= 1 requires range.size_y >= 1 {
+    if range.scale < 4 {
+        if range.plane_len() < BETA_GRID_LEN_MIN {
+            noise.generate_fine_few(surface, mut out, range)
+        } else {
+            noise.generate_fine(surface, mut out, range)
+        }
+    } else if range.plane_len() < BETA_GRID_LEN_MIN {
+        noise.generate_few(surface, mut out, range)
+    } else {
+        noise.generate_coarse(surface, mut out, range)
+    }
+    repeat_plane(mut out, range)
+}
+
+/// Whether the cell with its center at (x, z) is above sea level, at scale 1:4 and above.
+priv fn BetaSurfaceNoise.is_land(surface: BetaSurfaceNoise, climate: BetaClimate, x: i32, z: i32, lacunarity_max: f64) -> bool {
+    let density = surface.column(x.to_f64() * 0.25, z.to_f64() * 0.25, lacunarity_max).density(climate)
+    density[0] * 0.125 + density[1] * 0.875 > 0.0
+}
+
+/// Samples each cell of a small range exactly.
+@overflow(wrap)
+priv fn BetaBiomeNoise.generate_few(noise: BetaBiomeNoise, surface: BetaSurfaceNoise, mut out: [i32], range: Range) {
+    let middle = range.scale >> 1
+    let lacunarity_max = 4.0 / range.scale.to_f64()
+    let at: u64 = 0
+    for j in 0..range.size_z {
+        for i in 0..range.size_x {
+            let x = (range.x + i) * range.scale + middle
+            let z = (range.z + j) * range.scale + middle
+            let climate = noise.sample_climate(x, z)
+            out[at] = if surface.is_land(climate, x, z, lacunarity_max) { climate.biome() } else { climate.ocean() }
+            at += 1
+        }
+    }
+}
+
+/// At scale 1:4 and above, each cell is sampled once at its center.
+@overflow(wrap)
+priv fn BetaBiomeNoise.generate_coarse(noise: BetaBiomeNoise, surface: BetaSurfaceNoise, mut out: [i32], range: Range) {
+    let middle = range.scale >> 1
+    let lacunarity_max = 4.0 / range.scale.to_f64()
+    let positions = block_positions(range)
+    let climates = new_beta_climate_row(positions)
+    let lands: Vec<bool> = Vec.filled(positions.len(), false)
+    let terrain = new_beta_terrain_row(surface, positions[0].to_f64() * 0.25, range.scale.to_f64() * 0.25, positions.len(), lacunarity_max)
+    let at: u64 = 0
+    for j in 0..range.size_z {
+        let z = (range.z + j) * range.scale + middle
+        let row_z = z.to_f64() * 0.25
+        climates.sample(noise, z)
+        terrain.sample(surface, row_z)
+        for i in 0..positions.len() {
+            let x = positions[i]
+            let land = is_beta_land(terrain.column(i), climates.bounds(i, 0.0, BETA_DETAIL_MAX))
+            if land is .None {
+                let bounds = terrain.column_refined(surface, i, x.to_f64() * 0.25, row_z)
+                land = is_beta_land(bounds, climates.bounds(i, noise.sample_detail(x, z), 0.0))
+            }
+            lands[i] = land ?? surface.is_land(noise.sample_climate(x, z), x, z, lacunarity_max)
+        }
+        climates.fill_biomes(noise, mut out, at, positions, z, lands)
+        at += positions.len()
+    }
+}
+
+/// The offsets within a chunk at which the game samples the climate of the noise columns.
+priv const BETA_CLIMATE_OFFSETS: [i32; 5] = [1, 4, 7, 10, 13]
+
+/// At scales 1:1 and 1:2, the density is interpolated between the noise columns, which are 4 blocks
+/// apart. This samples a small range exactly. Two rows of columns are kept, so that each is sampled once.
+@overflow(wrap)
+priv fn BetaBiomeNoise.generate_fine_few(noise: BetaBiomeNoise, surface: BetaSurfaceNoise, mut out: [i32], range: Range) {
+    let cell_size = 4 / range.scale
+    let x_min = floor_div(range.x, cell_size)
+    let x_max = floor_div(range.x + range.size_x - 1, cell_size)
+    let count = (x_max - x_min + 2).to_u64()
+    let columns: Vec<BetaColumn> = Vec.with_capacity(count * 2)
+    let z_min = floor_div(range.z, cell_size)
+    for i in 0..count * 2 {
+        let column = if i < count { surface.column((x_min + i.to_i32()).to_f64(), z_min.to_f64(), std.f64.INFINITY) } else { BetaColumn {} }
+        columns.push(column)
+    }
+    let near: u64 = 0
+    for cell_z in z_min..floor_div(range.z + range.size_z - 1, cell_size) + 1 {
+        let far = count - near
+        for i in 0..count { columns[far + i] = surface.column((x_min + i.to_i32()).to_f64(), (cell_z + 1).to_f64(), std.f64.INFINITY) }
+        for cell_x in x_min..x_max + 1 {
+            let i = (cell_x - x_min).to_u64()
+            let corners = [columns[near + i], columns[near + i + 1], columns[far + i], columns[far + i + 1]]
+            noise.generate_cell(mut out, range, cell_x, cell_z, corners)
+        }
+        near = far
+    }
+}
+
+/// Fills the blocks of a cell from its corners at (x, z), (x + 1, z), (x, z + 1) and (x + 1, z + 1).
+@overflow(wrap)
+priv fn BetaBiomeNoise.generate_cell(noise: BetaBiomeNoise, mut out: [i32], range: Range, cell_x: i32, cell_z: i32, corners: [BetaColumn; 4]) {
+    let chunk_x = (cell_x * 4) & ~15
+    let chunk_z = (cell_z * 4) & ~15
+    // The density at sea level.
+    let levels: [f64; 4] = [0.0; 4]
+    for k in 0..4u64 {
+        let x = chunk_x + BETA_CLIMATE_OFFSETS[(cell_x & 3).to_u64() + (k & 1)]
+        let z = chunk_z + BETA_CLIMATE_OFFSETS[(cell_z & 3).to_u64() + (k >> 1)]
+        let density = corners[k].density(noise.sample_climate(x, z))
+        levels[k] = density[0] + (density[1] - density[0]) * (7.0 / 8.0)
+    }
+    let cell_size = 4 / range.scale
+    let middle = range.scale >> 1
+    for z in std.num.max(cell_z * cell_size, range.z)..std.num.min((cell_z + 1) * cell_size, range.z + range.size_z) {
+        for x in std.num.max(cell_x * cell_size, range.x)..std.num.min((cell_x + 1) * cell_size, range.x + range.size_x) {
+            let block_x = x * range.scale + middle
+            let block_z = z * range.scale + middle
+            let climate = noise.sample_climate(block_x, block_z)
+            let land = is_block_land(levels, block_x, block_z)
+            out[(z - range.z).to_u64() * range.size_x.to_u64() + (x - range.x).to_u64()] = if land { climate.biome() } else { climate.ocean() }
+        }
+    }
+}
+
+/// Whether the density between the corners of a cell is above zero at a block.
+@inline
+priv fn is_block_land(levels: [f64; 4], x: i32, z: i32) -> bool {
+    let dx = (x & 3).to_f64() * 0.25
+    let dz = (z & 3).to_f64() * 0.25
+    let west = levels[0] + (levels[2] - levels[0]) * dz
+    let east = levels[1] + (levels[3] - levels[1]) * dz
+    west + (east - west) * dx > 0.0
+}
+
+/// A row of noise columns, each at the climate positions of its cells. There are five of them per chunk:
+/// a column between two chunks has another climate in each.
+priv struct BetaCornerRow {
+    /// Whether the density at sea level is above zero, if the bounds tell.
+    lands: Vec<Option<bool>>
+    /// The exact density at sea level, or NaN if nothing needed it yet.
+    levels: Vec<f64>
+    column_z: i32 = 0
+    climate_z: i32 = 0
+}
+
+/// The noise columns around a row of cells.
+priv struct BetaCorners {
+    chunk_x: i32
+    /// Where the climates are sampled.
+    positions: Vec<i32>
+    climates: BetaClimateRow
+    terrain: BetaTerrainRow
+    /// The row that `terrain` was sampled at.
+    terrain_z: Option<i32> = .None
+    rows: [BetaCornerRow; 2]
+}
+
+/// A cell between four noise columns: all land, all ocean, or something between the exact `levels`.
+@derive(Copy)
+priv struct BetaCell { land: Option<bool>, levels: [f64; 4] = [0.0; 4] }
+
+@overflow(wrap)
+priv fn new_beta_corners(surface: BetaSurfaceNoise, cell_x_min: i32, cell_x_max: i32) -> BetaCorners {
+    let chunk_x = cell_x_min >> 2
+    let chunk_count = ((cell_x_max >> 2) - chunk_x + 1).to_u64()
+    let positions: Vec<i32> = Vec.with_capacity(chunk_count * 5)
+    for i in 0..chunk_count * 5 { positions.push((chunk_x + (i / 5).to_i32()) * 16 + BETA_CLIMATE_OFFSETS[i % 5]) }
+    let climates = new_beta_climate_row(positions)
+    let terrain = new_beta_terrain_row(surface, (chunk_x * 4).to_f64(), 1.0, chunk_count * 4 + 1, std.f64.INFINITY)
+    BetaCorners {
+        chunk_x, positions, climates, terrain
+        rows: [BetaCornerRow { lands: Vec.new(), levels: Vec.new() }, BetaCornerRow { lands: Vec.new(), levels: Vec.new() }]
+    }
+}
+
+/// Finds bounds for the columns at `cell_z`. `offset` is their number in the chunk that the cells are in.
+@overflow(wrap)
+priv fn BetaCorners.sample(mut corners: BetaCorners, noise: BetaBiomeNoise, surface: BetaSurfaceNoise, row: u64, chunk_z: i32, offset: i32) {
+    let column_z = chunk_z * 4 + offset
+    let climate_z = chunk_z * 16 + BETA_CLIMATE_OFFSETS[offset.to_u64()]
+    let z = column_z.to_f64()
+    if corners.terrain_z != .Some(column_z) {
+        corners.terrain.sample(surface, z)
+        corners.terrain_z = .Some(column_z)
+    }
+    corners.climates.sample(noise, climate_z)
+    corners.rows[row].column_z = column_z
+    corners.rows[row].climate_z = climate_z
+    corners.rows[row].lands.clear()
+    corners.rows[row].levels.clear()
+    for i in 0..corners.positions.len() {
+        let column = i / 5 * 4 + i % 5
+        let land = is_beta_land(corners.terrain.column(column), corners.climates.bounds(i, 0.0, BETA_DETAIL_MAX))
+        if land is .None {
+            let x = (corners.chunk_x * 4).to_f64() + column.to_f64()
+            let bounds = corners.terrain.column_refined(surface, column, x, z)
+            let detail = noise.sample_detail(corners.positions[i], climate_z)
+            land = is_beta_land(bounds, corners.climates.bounds(i, detail, 0.0))
+        }
+        corners.rows[row].lands.push(land)
+        corners.rows[row].levels.push(std.f64.NAN)
+    }
+}
+
+/// The exact density at sea level of a column.
+@overflow(wrap)
+priv fn BetaCorners.level(mut corners: BetaCorners, noise: BetaBiomeNoise, surface: BetaSurfaceNoise, row: u64, i: u64) -> f64 {
+    if corners.rows[row].levels[i].is_nan() {
+        let x = corners.chunk_x * 4 + (i / 5 * 4 + i % 5).to_i32()
+        let column = surface.column(x.to_f64(), corners.rows[row].column_z.to_f64(), std.f64.INFINITY)
+        let density = column.density(noise.sample_climate(corners.positions[i], corners.rows[row].climate_z))
+        corners.rows[row].levels[i] = density[0] + (density[1] - density[0]) * (7.0 / 8.0)
+    }
+    corners.rows[row].levels[i]
+}
+
+/// The cell at `cell_x` between the rows `near` and `far`.
+@overflow(wrap)
+priv fn BetaCorners.cell(mut corners: BetaCorners, noise: BetaBiomeNoise, surface: BetaSurfaceNoise, near: u64, far: u64, cell_x: i32) -> BetaCell {
+    let i = (((cell_x >> 2) - corners.chunk_x) * 5 + (cell_x & 3)).to_u64()
+    let land = corners.rows[near].lands[i]
+    let is_same = land == corners.rows[near].lands[i + 1] && land == corners.rows[far].lands[i] && land == corners.rows[far].lands[i + 1]
+    if is_same && land is .Some(_) { return BetaCell { land } }
+    let levels: [f64; 4] = [0.0; 4]
+    for k in 0..4u64 { levels[k] = corners.level(noise, surface, if k < 2 { near } else { far }, i + (k & 1)) }
+    BetaCell { land: .None, levels }
+}
+
+/// Generates a range at scale 1:1 or 1:2 in rows. Bounds decide the cells whose corners are all above or
+/// all below sea level.
+@overflow(wrap)
+priv fn BetaBiomeNoise.generate_fine(noise: BetaBiomeNoise, surface: BetaSurfaceNoise, mut out: [i32], range: Range) {
+    let middle = range.scale >> 1
+    let positions = block_positions(range)
+    let climates = new_beta_climate_row(positions)
+    let lands: Vec<bool> = Vec.filled(positions.len(), false)
+    let cell_x_min = positions[0] >> 2
+    let cell_x_max = positions[positions.len() - 1] >> 2
+    let corners = new_beta_corners(surface, cell_x_min, cell_x_max)
+    let cells: Vec<BetaCell> = Vec.with_capacity((cell_x_max - cell_x_min + 1).to_u64())
+    let cell_z_before: Option<i32> = .None
+    let at: u64 = 0
+    for j in 0..range.size_z {
+        let z = (range.z + j) * range.scale + middle
+        let cell_z = z >> 2
+        if cell_z_before != .Some(cell_z) {
+            // The rows take turns, so that the far one is the near one of the next cells in the chunk.
+            let near = (cell_z & 1).to_u64()
+            if cell_z_before is .None || cell_z & 3 == 0 { corners.sample(noise, surface, near, cell_z >> 2, cell_z & 3) }
+            corners.sample(noise, surface, 1 - near, cell_z >> 2, (cell_z & 3) + 1)
+            cells.clear()
+            for cell_x in cell_x_min..=cell_x_max { cells.push(corners.cell(noise, surface, near, 1 - near, cell_x)) }
+            cell_z_before = .Some(cell_z)
+        }
+        climates.sample(noise, z)
+        for i in 0..positions.len() {
+            let x = positions[i]
+            let cell = ((x >> 2) - cell_x_min).to_u64()
+            lands[i] = cells[cell].land ?? is_block_land(cells[cell].levels, x, z)
+        }
+        climates.fill_biomes(noise, mut out, at, positions, z, lands)
+        at += positions.len()
+    }
+}

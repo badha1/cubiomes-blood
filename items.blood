@@ -1,0 +1,418 @@
+/// The items that chests can hold.
+namespace cubiomes
+
+@derive(Copy, Eq, Ord)
+pub enum Item {
+    AbandonedCampMap, ActivatorRail, Air, AncientDebris, Apple, Arrow, Bamboo, BeetrootSeeds, Bell
+    BoltArmorTrimSmithingTemplate, Bone, BoneBlock, Book, Bow, Bowl, Bread, Bucket, Bundle
+    BuriedAncientCityMap, BuriedMineshaftMap, BuriedTreasureMap, BuriedTrialChambersMap, Carrot, Chain, Clock
+    Coal, CoastArmorTrimSmithingTemplate, Cobweb, Compass, CookedCod, CookedPorkchop, CookedSalmon, CopperAxe
+    CopperBoots, CopperChestplate, CopperHorseArmor, CopperIngot, CopperLeggings, CopperNautilusArmor
+    CopperSpear, CopperSword, Crossbow, CryingObsidian, DarkOakLog, DesertPyramidMap, DetectorRail, Diamond
+    DiamondAxe, DiamondBlock, DiamondBoots, DiamondChestplate, DiamondHelmet, DiamondHorseArmor
+    DiamondLeggings, DiamondNautilusArmor, DiamondPickaxe, DiamondShovel, DiamondSpear, DiamondSword
+    DuneArmorTrimSmithingTemplate, Emerald, EmeraldBlock, EnchantedGoldenApple, EnderPearl, ExperienceBottle
+    EyeArmorTrimSmithingTemplate, Feather, FireCharge, FireworkRocket, FishingRod, Flint, FlintAndSteel
+    FlowArmorTrimSmithingTemplate, FlowBannerPattern, GildedBlackstone, GlassBottle, GlisteringMelonSlice
+    GlowBerries, GoatHorn, GoldenApple, GoldenAxe, GoldenBoots, GoldenCarrot, GoldenChestplate, GoldenHelmet
+    GoldenHoe, GoldenHorseArmor, GoldenLeggings, GoldenNautilusArmor, GoldenPickaxe, GoldenShovel, GoldenSword
+    GoldBlock, GoldIngot, GoldNugget, Gunpowder, GusterBannerPattern, HeartOfTheSea, HeavyCore, HoneyBottle
+    IronAxe, IronBlock, IronBoots, IronChestplate, IronHelmet, IronHorseArmor, IronIngot, IronLeggings
+    IronNautilusArmor, IronNugget, IronPickaxe, IronShovel, IronSpear, IronSword, JunglePyramidMap, LapisLazuli
+    Lead, Leather, LeatherBoots, LeatherChestplate, LeatherHelmet, LeatherLeggings, LightWeightedPressurePlate
+    Lodestone, MagmaCream, Map, MelonSeeds, MossBlock, MusicDiscBounce, MusicDiscCreator, MusicDiscFlurry
+    MusicDiscOtherside, MusicDiscPigstep, MusicDiscPrecipice, NameTag, NetheriteScrap
+    NetheriteUpgradeSmithingTemplate, NetherWart, OakSapling, Obsidian, OminousBottle, Paper
+    PiglinBannerPattern, PoisonousPotato, Potato, Potion, PoweredRail, PrismarineCrystals, Pumpkin
+    PumpkinSeeds, RabbitHide, Rail, Redstone, RibArmorTrimSmithingTemplate, RottenFlesh, Saddle, Sand
+    SentryArmorTrimSmithingTemplate, Shears, Shield, SnoutArmorTrimSmithingTemplate, SpectralArrow, SpiderEye
+    SpireArmorTrimSmithingTemplate, Spyglass, StoneAxe, StoneSpear, StrawBed, String, SuspiciousStew
+    TippedArrow, Tnt, Torch, Trident, TripwireHook, WarmOceanRuinsMap, Wheat, WhiteCandle, WhiteCushion
+    WildArmorTrimSmithingTemplate, WindCharge, WoodenAxe, WoodlandMansionMap
+}
+
+/// The item's resource id without its namespace. Two items were renamed: `sapling` became `oak_sapling`
+/// in 1.13 and `chain` became `iron_chain` in 1.21.9.
+pub fn Item.name(item: Item, version: Version) -> str {
+    match item {
+        .AbandonedCampMap => "abandoned_camp_map"
+        .ActivatorRail => "activator_rail"
+        .Air => "air"
+        .AncientDebris => "ancient_debris"
+        .Apple => "apple"
+        .Arrow => "arrow"
+        .Bamboo => "bamboo"
+        .BeetrootSeeds => "beetroot_seeds"
+        .Bell => "bell"
+        .BoltArmorTrimSmithingTemplate => "bolt_armor_trim_smithing_template"
+        .Bone => "bone"
+        .BoneBlock => "bone_block"
+        .Book => "book"
+        .Bow => "bow"
+        .Bowl => "bowl"
+        .Bread => "bread"
+        .Bucket => "bucket"
+        .Bundle => "bundle"
+        .BuriedAncientCityMap => "buried_ancient_city_map"
+        .BuriedMineshaftMap => "buried_mineshaft_map"
+        .BuriedTreasureMap => "buried_treasure_map"
+        .BuriedTrialChambersMap => "buried_trial_chambers_map"
+        .Carrot => "carrot"
+        .Chain => if version < Version.V1_21_9 { "chain" } else { "iron_chain" }
+        .Clock => "clock"
+        .Coal => "coal"
+        .CoastArmorTrimSmithingTemplate => "coast_armor_trim_smithing_template"
+        .Cobweb => "cobweb"
+        .Compass => "compass"
+        .CookedCod => "cooked_cod"
+        .CookedPorkchop => "cooked_porkchop"
+        .CookedSalmon => "cooked_salmon"
+        .CopperAxe => "copper_axe"
+        .CopperBoots => "copper_boots"
+        .CopperChestplate => "copper_chestplate"
+        .CopperHorseArmor => "copper_horse_armor"
+        .CopperIngot => "copper_ingot"
+        .CopperLeggings => "copper_leggings"
+        .CopperNautilusArmor => "copper_nautilus_armor"
+        .CopperSpear => "copper_spear"
+        .CopperSword => "copper_sword"
+        .Crossbow => "crossbow"
+        .CryingObsidian => "crying_obsidian"
+        .DarkOakLog => "dark_oak_log"
+        .DesertPyramidMap => "desert_pyramid_map"
+        .DetectorRail => "detector_rail"
+        .Diamond => "diamond"
+        .DiamondAxe => "diamond_axe"
+        .DiamondBlock => "diamond_block"
+        .DiamondBoots => "diamond_boots"
+        .DiamondChestplate => "diamond_chestplate"
+        .DiamondHelmet => "diamond_helmet"
+        .DiamondHorseArmor => "diamond_horse_armor"
+        .DiamondLeggings => "diamond_leggings"
+        .DiamondNautilusArmor => "diamond_nautilus_armor"
+        .DiamondPickaxe => "diamond_pickaxe"
+        .DiamondShovel => "diamond_shovel"
+        .DiamondSpear => "diamond_spear"
+        .DiamondSword => "diamond_sword"
+        .DuneArmorTrimSmithingTemplate => "dune_armor_trim_smithing_template"
+        .Emerald => "emerald"
+        .EmeraldBlock => "emerald_block"
+        .EnchantedGoldenApple => "enchanted_golden_apple"
+        .EnderPearl => "ender_pearl"
+        .ExperienceBottle => "experience_bottle"
+        .EyeArmorTrimSmithingTemplate => "eye_armor_trim_smithing_template"
+        .Feather => "feather"
+        .FireCharge => "fire_charge"
+        .FireworkRocket => "firework_rocket"
+        .FishingRod => "fishing_rod"
+        .Flint => "flint"
+        .FlintAndSteel => "flint_and_steel"
+        .FlowArmorTrimSmithingTemplate => "flow_armor_trim_smithing_template"
+        .FlowBannerPattern => "flow_banner_pattern"
+        .GildedBlackstone => "gilded_blackstone"
+        .GlassBottle => "glass_bottle"
+        .GlisteringMelonSlice => "glistering_melon_slice"
+        .GlowBerries => "glow_berries"
+        .GoatHorn => "goat_horn"
+        .GoldenApple => "golden_apple"
+        .GoldenAxe => "golden_axe"
+        .GoldenBoots => "golden_boots"
+        .GoldenCarrot => "golden_carrot"
+        .GoldenChestplate => "golden_chestplate"
+        .GoldenHelmet => "golden_helmet"
+        .GoldenHoe => "golden_hoe"
+        .GoldenHorseArmor => "golden_horse_armor"
+        .GoldenLeggings => "golden_leggings"
+        .GoldenNautilusArmor => "golden_nautilus_armor"
+        .GoldenPickaxe => "golden_pickaxe"
+        .GoldenShovel => "golden_shovel"
+        .GoldenSword => "golden_sword"
+        .GoldBlock => "gold_block"
+        .GoldIngot => "gold_ingot"
+        .GoldNugget => "gold_nugget"
+        .Gunpowder => "gunpowder"
+        .GusterBannerPattern => "guster_banner_pattern"
+        .HeartOfTheSea => "heart_of_the_sea"
+        .HeavyCore => "heavy_core"
+        .HoneyBottle => "honey_bottle"
+        .IronAxe => "iron_axe"
+        .IronBlock => "iron_block"
+        .IronBoots => "iron_boots"
+        .IronChestplate => "iron_chestplate"
+        .IronHelmet => "iron_helmet"
+        .IronHorseArmor => "iron_horse_armor"
+        .IronIngot => "iron_ingot"
+        .IronLeggings => "iron_leggings"
+        .IronNautilusArmor => "iron_nautilus_armor"
+        .IronNugget => "iron_nugget"
+        .IronPickaxe => "iron_pickaxe"
+        .IronShovel => "iron_shovel"
+        .IronSpear => "iron_spear"
+        .IronSword => "iron_sword"
+        .JunglePyramidMap => "jungle_pyramid_map"
+        .LapisLazuli => "lapis_lazuli"
+        .Lead => "lead"
+        .Leather => "leather"
+        .LeatherBoots => "leather_boots"
+        .LeatherChestplate => "leather_chestplate"
+        .LeatherHelmet => "leather_helmet"
+        .LeatherLeggings => "leather_leggings"
+        .LightWeightedPressurePlate => "light_weighted_pressure_plate"
+        .Lodestone => "lodestone"
+        .MagmaCream => "magma_cream"
+        .Map => "map"
+        .MelonSeeds => "melon_seeds"
+        .MossBlock => "moss_block"
+        .MusicDiscBounce => "music_disc_bounce"
+        .MusicDiscCreator => "music_disc_creator"
+        .MusicDiscFlurry => "music_disc_flurry"
+        .MusicDiscOtherside => "music_disc_otherside"
+        .MusicDiscPigstep => "music_disc_pigstep"
+        .MusicDiscPrecipice => "music_disc_precipice"
+        .NameTag => "name_tag"
+        .NetheriteScrap => "netherite_scrap"
+        .NetheriteUpgradeSmithingTemplate => "netherite_upgrade_smithing_template"
+        .NetherWart => "nether_wart"
+        .OakSapling => if version < Version.V1_13 { "sapling" } else { "oak_sapling" }
+        .Obsidian => "obsidian"
+        .OminousBottle => "ominous_bottle"
+        .Paper => "paper"
+        .PiglinBannerPattern => "piglin_banner_pattern"
+        .PoisonousPotato => "poisonous_potato"
+        .Potato => "potato"
+        .Potion => "potion"
+        .PoweredRail => "powered_rail"
+        .PrismarineCrystals => "prismarine_crystals"
+        .Pumpkin => "pumpkin"
+        .PumpkinSeeds => "pumpkin_seeds"
+        .RabbitHide => "rabbit_hide"
+        .Rail => "rail"
+        .Redstone => "redstone"
+        .RibArmorTrimSmithingTemplate => "rib_armor_trim_smithing_template"
+        .RottenFlesh => "rotten_flesh"
+        .Saddle => "saddle"
+        .Sand => "sand"
+        .SentryArmorTrimSmithingTemplate => "sentry_armor_trim_smithing_template"
+        .Shears => "shears"
+        .Shield => "shield"
+        .SnoutArmorTrimSmithingTemplate => "snout_armor_trim_smithing_template"
+        .SpectralArrow => "spectral_arrow"
+        .SpiderEye => "spider_eye"
+        .SpireArmorTrimSmithingTemplate => "spire_armor_trim_smithing_template"
+        .Spyglass => "spyglass"
+        .StoneAxe => "stone_axe"
+        .StoneSpear => "stone_spear"
+        .StrawBed => "straw_bed"
+        .String => "string"
+        .SuspiciousStew => "suspicious_stew"
+        .TippedArrow => "tipped_arrow"
+        .Tnt => "tnt"
+        .Torch => "torch"
+        .Trident => "trident"
+        .TripwireHook => "tripwire_hook"
+        .WarmOceanRuinsMap => "warm_ocean_ruins_map"
+        .Wheat => "wheat"
+        .WhiteCandle => "white_candle"
+        .WhiteCushion => "white_cushion"
+        .WildArmorTrimSmithingTemplate => "wild_armor_trim_smithing_template"
+        .WindCharge => "wind_charge"
+        .WoodenAxe => "wooden_axe"
+        .WoodlandMansionMap => "woodland_mansion_map"
+    }
+}
+
+/// The item with a resource id, with or without the `minecraft` namespace.
+pub fn Item.parse(id: str) -> Option<Item> {
+    let item: Item = match without_namespace(id) {
+        "abandoned_camp_map" => .AbandonedCampMap
+        "activator_rail" => .ActivatorRail
+        "air" => .Air
+        "ancient_debris" => .AncientDebris
+        "apple" => .Apple
+        "arrow" => .Arrow
+        "bamboo" => .Bamboo
+        "beetroot_seeds" => .BeetrootSeeds
+        "bell" => .Bell
+        "bolt_armor_trim_smithing_template" => .BoltArmorTrimSmithingTemplate
+        "bone" => .Bone
+        "bone_block" => .BoneBlock
+        "book" => .Book
+        "bow" => .Bow
+        "bowl" => .Bowl
+        "bread" => .Bread
+        "bucket" => .Bucket
+        "bundle" => .Bundle
+        "buried_ancient_city_map" => .BuriedAncientCityMap
+        "buried_mineshaft_map" => .BuriedMineshaftMap
+        "buried_treasure_map" => .BuriedTreasureMap
+        "buried_trial_chambers_map" => .BuriedTrialChambersMap
+        "carrot" => .Carrot
+        "chain" | "iron_chain" => .Chain
+        "clock" => .Clock
+        "coal" => .Coal
+        "coast_armor_trim_smithing_template" => .CoastArmorTrimSmithingTemplate
+        "cobweb" => .Cobweb
+        "compass" => .Compass
+        "cooked_cod" => .CookedCod
+        "cooked_porkchop" => .CookedPorkchop
+        "cooked_salmon" => .CookedSalmon
+        "copper_axe" => .CopperAxe
+        "copper_boots" => .CopperBoots
+        "copper_chestplate" => .CopperChestplate
+        "copper_horse_armor" => .CopperHorseArmor
+        "copper_ingot" => .CopperIngot
+        "copper_leggings" => .CopperLeggings
+        "copper_nautilus_armor" => .CopperNautilusArmor
+        "copper_spear" => .CopperSpear
+        "copper_sword" => .CopperSword
+        "crossbow" => .Crossbow
+        "crying_obsidian" => .CryingObsidian
+        "dark_oak_log" => .DarkOakLog
+        "desert_pyramid_map" => .DesertPyramidMap
+        "detector_rail" => .DetectorRail
+        "diamond" => .Diamond
+        "diamond_axe" => .DiamondAxe
+        "diamond_block" => .DiamondBlock
+        "diamond_boots" => .DiamondBoots
+        "diamond_chestplate" => .DiamondChestplate
+        "diamond_helmet" => .DiamondHelmet
+        "diamond_horse_armor" => .DiamondHorseArmor
+        "diamond_leggings" => .DiamondLeggings
+        "diamond_nautilus_armor" => .DiamondNautilusArmor
+        "diamond_pickaxe" => .DiamondPickaxe
+        "diamond_shovel" => .DiamondShovel
+        "diamond_spear" => .DiamondSpear
+        "diamond_sword" => .DiamondSword
+        "dune_armor_trim_smithing_template" => .DuneArmorTrimSmithingTemplate
+        "emerald" => .Emerald
+        "emerald_block" => .EmeraldBlock
+        "enchanted_golden_apple" => .EnchantedGoldenApple
+        "ender_pearl" => .EnderPearl
+        "experience_bottle" => .ExperienceBottle
+        "eye_armor_trim_smithing_template" => .EyeArmorTrimSmithingTemplate
+        "feather" => .Feather
+        "fire_charge" => .FireCharge
+        "firework_rocket" => .FireworkRocket
+        "fishing_rod" => .FishingRod
+        "flint" => .Flint
+        "flint_and_steel" => .FlintAndSteel
+        "flow_armor_trim_smithing_template" => .FlowArmorTrimSmithingTemplate
+        "flow_banner_pattern" => .FlowBannerPattern
+        "gilded_blackstone" => .GildedBlackstone
+        "glass_bottle" => .GlassBottle
+        "glistering_melon_slice" => .GlisteringMelonSlice
+        "glow_berries" => .GlowBerries
+        "goat_horn" => .GoatHorn
+        "golden_apple" => .GoldenApple
+        "golden_axe" => .GoldenAxe
+        "golden_boots" => .GoldenBoots
+        "golden_carrot" => .GoldenCarrot
+        "golden_chestplate" => .GoldenChestplate
+        "golden_helmet" => .GoldenHelmet
+        "golden_hoe" => .GoldenHoe
+        "golden_horse_armor" => .GoldenHorseArmor
+        "golden_leggings" => .GoldenLeggings
+        "golden_nautilus_armor" => .GoldenNautilusArmor
+        "golden_pickaxe" => .GoldenPickaxe
+        "golden_shovel" => .GoldenShovel
+        "golden_sword" => .GoldenSword
+        "gold_block" => .GoldBlock
+        "gold_ingot" => .GoldIngot
+        "gold_nugget" => .GoldNugget
+        "gunpowder" => .Gunpowder
+        "guster_banner_pattern" => .GusterBannerPattern
+        "heart_of_the_sea" => .HeartOfTheSea
+        "heavy_core" => .HeavyCore
+        "honey_bottle" => .HoneyBottle
+        "iron_axe" => .IronAxe
+        "iron_block" => .IronBlock
+        "iron_boots" => .IronBoots
+        "iron_chestplate" => .IronChestplate
+        "iron_helmet" => .IronHelmet
+        "iron_horse_armor" => .IronHorseArmor
+        "iron_ingot" => .IronIngot
+        "iron_leggings" => .IronLeggings
+        "iron_nautilus_armor" => .IronNautilusArmor
+        "iron_nugget" => .IronNugget
+        "iron_pickaxe" => .IronPickaxe
+        "iron_shovel" => .IronShovel
+        "iron_spear" => .IronSpear
+        "iron_sword" => .IronSword
+        "jungle_pyramid_map" => .JunglePyramidMap
+        "lapis_lazuli" => .LapisLazuli
+        "lead" => .Lead
+        "leather" => .Leather
+        "leather_boots" => .LeatherBoots
+        "leather_chestplate" => .LeatherChestplate
+        "leather_helmet" => .LeatherHelmet
+        "leather_leggings" => .LeatherLeggings
+        "light_weighted_pressure_plate" => .LightWeightedPressurePlate
+        "lodestone" => .Lodestone
+        "magma_cream" => .MagmaCream
+        "map" => .Map
+        "melon_seeds" => .MelonSeeds
+        "moss_block" => .MossBlock
+        "music_disc_bounce" => .MusicDiscBounce
+        "music_disc_creator" => .MusicDiscCreator
+        "music_disc_flurry" => .MusicDiscFlurry
+        "music_disc_otherside" => .MusicDiscOtherside
+        "music_disc_pigstep" => .MusicDiscPigstep
+        "music_disc_precipice" => .MusicDiscPrecipice
+        "name_tag" => .NameTag
+        "netherite_scrap" => .NetheriteScrap
+        "netherite_upgrade_smithing_template" => .NetheriteUpgradeSmithingTemplate
+        "nether_wart" => .NetherWart
+        "oak_sapling" | "sapling" => .OakSapling
+        "obsidian" => .Obsidian
+        "ominous_bottle" => .OminousBottle
+        "paper" => .Paper
+        "piglin_banner_pattern" => .PiglinBannerPattern
+        "poisonous_potato" => .PoisonousPotato
+        "potato" => .Potato
+        "potion" => .Potion
+        "powered_rail" => .PoweredRail
+        "prismarine_crystals" => .PrismarineCrystals
+        "pumpkin" => .Pumpkin
+        "pumpkin_seeds" => .PumpkinSeeds
+        "rabbit_hide" => .RabbitHide
+        "rail" => .Rail
+        "redstone" => .Redstone
+        "rib_armor_trim_smithing_template" => .RibArmorTrimSmithingTemplate
+        "rotten_flesh" => .RottenFlesh
+        "saddle" => .Saddle
+        "sand" => .Sand
+        "sentry_armor_trim_smithing_template" => .SentryArmorTrimSmithingTemplate
+        "shears" => .Shears
+        "shield" => .Shield
+        "snout_armor_trim_smithing_template" => .SnoutArmorTrimSmithingTemplate
+        "spectral_arrow" => .SpectralArrow
+        "spider_eye" => .SpiderEye
+        "spire_armor_trim_smithing_template" => .SpireArmorTrimSmithingTemplate
+        "spyglass" => .Spyglass
+        "stone_axe" => .StoneAxe
+        "stone_spear" => .StoneSpear
+        "straw_bed" => .StrawBed
+        "string" => .String
+        "suspicious_stew" => .SuspiciousStew
+        "tipped_arrow" => .TippedArrow
+        "tnt" => .Tnt
+        "torch" => .Torch
+        "trident" => .Trident
+        "tripwire_hook" => .TripwireHook
+        "warm_ocean_ruins_map" => .WarmOceanRuinsMap
+        "wheat" => .Wheat
+        "white_candle" => .WhiteCandle
+        "white_cushion" => .WhiteCushion
+        "wild_armor_trim_smithing_template" => .WildArmorTrimSmithingTemplate
+        "wind_charge" => .WindCharge
+        "wooden_axe" => .WoodenAxe
+        "woodland_mansion_map" => .WoodlandMansionMap
+        _ => return .None
+    }
+    .Some(item)
+}
+
+/// A resource id without the `minecraft` namespace that the game adds to ids that lack one.
+fn without_namespace(id: str) -> str {
+    id.strip_prefix("minecraft:") ?? id.clone()
+}

@@ -1,0 +1,205 @@
+/// The pieces of mineshafts.
+namespace cubiomes
+
+/// Corridors with rails, with cobwebs around a spider spawner, and with that spawner placed, in
+/// `Piece.details`.
+pub const MINE_RAILS: i32 = 1
+pub const MINE_SPIDERS: i32 = 2
+pub const MINE_SPAWNER_PLACED: i32 = 4
+
+/// Pieces are no longer added this far from the first room.
+priv const MINE_DISTANCE_MAX: i32 = 80
+
+priv struct Mineshaft {
+    pieces: Vec<Piece> = Vec.with_capacity(PIECES_EXPECTED)
+    boxes: PieceBoxes = PieceBoxes.new(PIECES_EXPECTED, 20)
+    random: JavaRandom
+    depth_max: i32
+}
+
+/// The pieces of a mineshaft. The first room is at height 50. The chests are not listed.
+pub fn mineshaft_pieces(version: Version, seed: u64, chunk_x: i32, chunk_z: i32) -> Vec<Piece> {
+    let r = chunk_random(seed, chunk_x, chunk_z)
+    skip_mineshaft_attempt(version, mut r)
+    let mine = Mineshaft { random: r, depth_max: if version == Version.B1_8 { 10 } else { 8 } }
+    let pos = Pos3 { x: chunk_x * 16 + 2, y: 50, z: chunk_z * 16 + 2 }
+    let max_x = pos.x + 7 + mine.random.next_int(6)
+    let max_y = pos.y + 4 + mine.random.next_int(6)
+    let max_z = pos.z + 7 + mine.random.next_int(6)
+    mine.add(PieceKind.MineRoom, Bounds { min: pos, max: Pos3 { x: max_x, y: max_y, z: max_z } }, 0, 0, 0)
+    mine.pieces
+}
+
+/// Draws the numbers that decided whether there is a mineshaft here.
+priv fn skip_mineshaft_attempt(version: Version, mut r: JavaRandom) {
+    if version < Version.V1_13 {
+        r.skip(1)
+        if version == Version.B1_8 {
+            let _ = r.next_int(80)
+        } else if version < Version.V1_4 {
+            let _ = r.next_int(100)
+        } else {
+            let _ = r.next_double()
+        }
+        let _ = r.next_int(80)
+    } else if version >= Version.V1_19_2 {
+        let _ = r.next_double()
+    }
+}
+
+/// Adds a piece and then everything that grows from it.
+priv fn Mineshaft.add(mut mine: Mineshaft, kind: PieceKind, bounds: Bounds, facing: i32, depth: i32, details: i32) {
+    mine.boxes.push(bounds)
+    mine.pieces.push(Piece { name: kind.name(), kind, pos: bounds.min, bounds, rotation: facing, depth, details })
+    match kind {
+        .MineRoom => mine.extend_room(bounds)
+        .MineCorridor => mine.extend_corridor(bounds, facing, depth)
+        .MineCrossing => mine.extend_crossing(bounds, facing, depth)
+        _ => mine.extend(bounds.outside(facing, 0), bounds.min.y, facing, depth)
+    }
+}
+
+/// Adds a random piece in a direction if one fits. The recursion ends at `depth_max`.
+priv fn Mineshaft.extend(mut mine: Mineshaft, at: Pos, y: i32, facing: i32, depth: i32) {
+    if depth > mine.depth_max || !is_near_start(mine.pieces, at, MINE_DISTANCE_MAX) { return }
+    let pos = Pos3 { x: at.x, y, z: at.z }
+    let draw = mine.random.next_int(100)
+    if draw >= 80 {
+        let height = if mine.random.next_int(4) == 0 { 7 } else { 3 }
+        let bounds = Bounds.facing(pos, Pos3 { x: -1 }, Pos3 { x: 5, y: height, z: 5 }, facing)
+        mine.boxes.look_near(bounds)
+        if !mine.boxes.collides(bounds) { mine.add(PieceKind.MineCrossing, bounds, facing, depth + 1, 0) }
+        return
+    }
+    if draw >= 70 {
+        let bounds = Bounds.facing(pos, Pos3 { y: -5 }, Pos3 { x: 3, y: 8, z: 9 }, facing)
+        mine.boxes.look_near(bounds)
+        if !mine.boxes.collides(bounds) { mine.add(PieceKind.MineStairs, bounds, facing, depth + 1, 0) }
+        return
+    }
+    // The longest corridor that fits, of up to four sections.
+    let sections = mine.random.next_int(3) + 2
+    for shorter in 0..sections {
+        let bounds = Bounds.facing(pos, Pos3 {}, Pos3 { x: 3, y: 3, z: (sections - shorter) * 5 }, facing)
+        // The first one is the longest and contains the others.
+        if shorter == 0 { mine.boxes.look_near(bounds) }
+        if mine.boxes.collides(bounds) { continue }
+        let details: i32 = 0
+        if mine.random.next_int(3) == 0 {
+            details = MINE_RAILS
+        } else if mine.random.next_int(23) == 0 {
+            details = MINE_SPIDERS
+        }
+        mine.add(PieceKind.MineCorridor, bounds, facing, depth + 1, details)
+        return
+    }
+}
+
+priv fn Mineshaft.extend_corridor(mut mine: Mineshaft, bounds: Bounds, facing: i32, depth: i32) {
+    let length = if facing & 1 == 0 { bounds.max.z - bounds.min.z + 1 } else { bounds.max.x - bounds.min.x + 1 }
+    let draw = mine.random.next_int(4)
+    let side = if draw <= 1 { facing } else if draw == 2 { left_side(facing) } else { right_side(facing) }
+    // Branches at the end leave from the last three blocks.
+    let across = if side == facing || facing == NORTH || facing == WEST { 0 } else { length - 4 }
+    let y = bounds.min.y - 1 + mine.random.next_int(3)
+    mine.extend(bounds.outside(side, across), y, side, depth)
+
+    if depth >= mine.depth_max { return }
+    let across: i32 = 3
+    while across + 4 <= length {
+        let branch = mine.random.next_int(5)
+        if branch <= 1 {
+            let toward = if branch == 0 { left_side(facing) } else { right_side(facing) }
+            mine.extend(bounds.outside(toward, across), bounds.min.y, toward, depth + 1)
+        }
+        across += 5
+    }
+}
+
+/// The sides that a crossing leads to. The game lists them in this order.
+priv const CROSSING_SIDES: [[i32; 3]; 4] = [[NORTH, WEST, EAST], [NORTH, SOUTH, EAST], [SOUTH, WEST, EAST], [NORTH, SOUTH, WEST]]
+
+priv fn Mineshaft.extend_crossing(mut mine: Mineshaft, bounds: Bounds, facing: i32, depth: i32) {
+    for side in CROSSING_SIDES[facing.to_u64()] { mine.extend(bounds.outside(side, 1), bounds.min.y, side, depth) }
+    let has_upper_floor = bounds.max.y - bounds.min.y + 1 > 3
+    if !has_upper_floor { return }
+    for side in [NORTH, WEST, EAST, SOUTH] {
+        if mine.random.next(1) != 0 { mine.extend(bounds.outside(side, 1), bounds.min.y + 4, side, depth) }
+    }
+}
+
+priv fn Mineshaft.extend_room(mut mine: Mineshaft, bounds: Bounds) {
+    let height = std.num.max(bounds.max.y - bounds.min.y - 3, 1)
+    for side in [NORTH, SOUTH, WEST, EAST] {
+        let length = if side & 1 == 0 { bounds.max.x - bounds.min.x + 1 } else { bounds.max.z - bounds.min.z + 1 }
+        let across: i32 = 0
+        while across < length {
+            across += mine.random.next_int(length)
+            if across + 3 > length { break }
+            let y = bounds.min.y + mine.random.next_int(height) + 1
+            mine.extend(bounds.outside(side, across), y, side, 0)
+            across += 4
+        }
+    }
+}
+
+// ── Chests ─────────────────────────────────────────────────────────────────────
+
+/// It is assumed that no part of the mineshaft is left out because of water or lava next to it.
+fn mineshaft_pieces_with_chests(loot: ChestSeeds, chunk_x: i32, chunk_z: i32) -> Vec<Piece> {
+    let pieces = mineshaft_pieces(loot.version, loot.seed, chunk_x, chunk_z)
+    let all = pieces_bounds(pieces)
+    for x in all.min.x >> 4..=all.max.x >> 4 {
+        for z in all.min.z >> 4..=all.max.z >> 4 {
+            let chunk = Pos { x: x * 16, z: z * 16 }
+            let r = loot.random(chunk)
+            for piece in mut pieces {
+                if piece.kind == PieceKind.MineCorridor && piece.bounds.intersects_chunk(chunk.x, chunk.z) { piece.build_mine_corridor(chunk, mut r) }
+            }
+        }
+    }
+    pieces
+}
+
+priv fn Piece.has_block_in_chunk(piece: Piece, x: i32, z: i32, chunk: Pos) -> bool {
+    piece.bounds.block(piece.rotation, x, z).is_in_chunk(chunk.x, chunk.z)
+}
+
+/// Draws what the game draws for the part of a corridor in a chunk.
+priv fn Piece.build_mine_corridor(mut piece: Piece, chunk: Pos, mut r: RandomSource) {
+    let length = if piece.rotation & 1 == 0 { piece.bounds.max.z - piece.bounds.min.z + 1 } else { piece.bounds.max.x - piece.bounds.min.x + 1 }
+    // The gaps in the ceiling, and the cobwebs of a spider corridor.
+    r.skip((3 * length).to_u64())
+    if piece.details & MINE_SPIDERS != 0 { r.skip((3 * 2 * length).to_u64()) }
+    for section in 0..length / 5 {
+        let middle = 2 + section * 5
+        piece.draw_support(middle, chunk, mut r)
+        if r.next_int(100) == 0 { piece.add_minecart(2, middle - 1, chunk, mut r) }
+        if r.next_int(100) == 0 { piece.add_minecart(0, middle + 1, chunk, mut r) }
+        if piece.details & (MINE_SPIDERS | MINE_SPAWNER_PLACED) == MINE_SPIDERS {
+            let z = middle - 1 + r.next_int(3)
+            if piece.has_block_in_chunk(1, z, chunk) { piece.details |= MINE_SPAWNER_PLACED }
+        }
+    }
+    if piece.details & MINE_RAILS != 0 {
+        for z in 0..length { if piece.has_block_in_chunk(1, z, chunk) { let _ = r.next_float() } }
+    }
+}
+
+/// The beam across the corridor, with its torches, and the cobwebs around it.
+priv fn Piece.draw_support(piece: Piece, middle: i32, chunk: Pos, mut r: RandomSource) {
+    let is_whole = piece.has_block_in_chunk(0, middle, chunk) && piece.has_block_in_chunk(1, middle, chunk) && piece.has_block_in_chunk(2, middle, chunk)
+    // Every fourth beam is split and has no torches.
+    if is_whole { if r.next_int(4) != 0 { r.skip(2) } }
+    for z in [middle - 1, middle + 1, middle - 2, middle + 2] {
+        if piece.has_block_in_chunk(0, z, chunk) { let _ = r.next_float() }
+        if piece.has_block_in_chunk(2, z, chunk) { let _ = r.next_float() }
+    }
+}
+
+priv fn Piece.add_minecart(mut piece: Piece, x: i32, z: i32, chunk: Pos, mut r: RandomSource) {
+    if !piece.has_block_in_chunk(x, z, chunk) { return }
+    // The direction of the rail.
+    let _ = r.next_boolean()
+    piece.add_chest_in_chunk(x, z, "chests/abandoned_mineshaft", chunk, mut r)
+}

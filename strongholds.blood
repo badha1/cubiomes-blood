@@ -1,0 +1,296 @@
+/// The positions of strongholds and of the world spawn.
+namespace cubiomes
+
+/// Whether strongholds prefer to generate in a biome.
+pub fn is_stronghold_biome(version: Version, biome: i32) -> bool {
+    if !Biome.is_overworld(version, biome) || Biome.is_oceanic(biome) { return false }
+    match biome {
+        Biome.PLAINS | Biome.MUSHROOM_FIELDS | Biome.TAIGA_HILLS => version >= Version.V1_7
+        Biome.SWAMP => version <= Version.V1_6
+        Biome.RIVER | Biome.FROZEN_RIVER | Biome.BEACH | Biome.SNOWY_BEACH | Biome.SWAMP_HILLS => false
+        Biome.MUSHROOM_FIELD_SHORE => version >= Version.V1_13
+        Biome.STONE_SHORE => version <= Version.V1_17
+        // The game lost these in 1.16 and 1.17 (MC-199298).
+        Biome.BAMBOO_JUNGLE | Biome.BAMBOO_JUNGLE_HILLS => version <= Version.V1_15 || version >= Version.V1_18
+        // MC-278965
+        Biome.CHERRY_GROVE => version >= Version.V1_21_9
+        Biome.MANGROVE_SWAMP | Biome.DEEP_DARK | Biome.DAPPLED_FOREST => false
+        _ => true
+    }
+}
+
+pub fn stronghold_biomes(version: Version) -> BiomeSet {
+    let set = BiomeSet {}
+    for id in 0..64i32 {
+        if is_stronghold_biome(version, id) { set.add(id) }
+        if is_stronghold_biome(version, id + 128) { set.add(id + 128) }
+    }
+    set
+}
+
+/// Walks through the strongholds of a world in the order in which the game places them.
+@derive(Copy)
+pub struct StrongholdFinder {
+    pub version: Version
+    /// Where the next stronghold is, to within 112 blocks on both axes. It depends only on the lower
+    /// 48 bits of the seed.
+    pub approximate: Pos
+    /// The number of strongholds found so far.
+    pub index: i32 = 0
+    /// The ring of the next stronghold.
+    pub ring: i32 = 0
+    /// The number of strongholds in that ring.
+    pub ring_len: i32 = 3
+    /// The number of strongholds found in that ring.
+    pub ring_index: i32 = 0
+    /// The angle of the next stronghold, in radians.
+    pub angle: f64
+    /// The distance of the next stronghold from the origin, in chunks.
+    pub distance: f64
+    priv biomes: BiomeSet
+    priv random: JavaRandom
+}
+
+pub fn StrongholdFinder.new(version: Version, seed: u64) -> StrongholdFinder {
+    let random = JavaRandom.new(seed)
+    let angle = 2.0 * std.f64.PI * random.next_double()
+    let distance = stronghold_distance(version, 0, mut random)
+    StrongholdFinder { version, approximate: stronghold_center(angle, distance), angle, distance, biomes: stronghold_biomes(version), random }
+}
+
+/// The number of strongholds in a world.
+@inline
+pub fn stronghold_count(version: Version) -> i32 { if version >= Version.V1_9 { 128 } else { 3 } }
+
+priv fn stronghold_distance(version: Version, ring: i32, mut random: JavaRandom) -> f64 {
+    if version < Version.V1_9 { return (1.25 + random.next_double()) * 32.0 }
+    4.0 * 32.0 + 6.0 * ring.to_f64() * 32.0 + (random.next_double() - 0.5) * 32.0 * 2.5
+}
+
+@overflow(wrap)
+priv fn stronghold_center(angle: f64, distance: f64) -> Pos {
+    Pos { x: (angle.cos() * distance).round().to_i32() * 16 + 8, z: (angle.sin() * distance).round().to_i32() * 16 + 8 }
+}
+
+/// Finds the staircase of the next stronghold. The generator needs to be for the Overworld.
+@overflow(wrap)
+pub fn StrongholdFinder.next(mut finder: StrongholdFinder, generator: Generator) -> Pos
+    requires finder.version >= Version.B1_8
+    requires finder.index < stronghold_count(finder.version) {
+    let start = finder.approximate
+    let found: LocatedBiome = if finder.version > Version.V1_19_2 {
+        let random = JavaRandom.new(finder.random.next_long())
+        generator.locate_biome(start.x, 0, start.z, 112, finder.biomes, mut random)
+    } else {
+        generator.locate_biome(start.x, 0, start.z, 112, finder.biomes, mut finder.random)
+    }
+    finder.advance()
+    stronghold_staircase(found.pos)
+}
+
+/// Goes past the next stronghold without looking for biomes, and returns its approximate position.
+/// Up to 1.19.2 the biomes decide where the later strongholds are, so this needs a later version.
+pub fn StrongholdFinder.next_approximate(mut finder: StrongholdFinder) -> Pos
+    requires finder.version > Version.V1_19_2
+    requires finder.index < stronghold_count(finder.version) {
+    let start = finder.approximate
+    let _ = finder.random.next_long()
+    finder.advance()
+    stronghold_staircase(start)
+}
+
+/// The staircase is at (4, 4) in the chunk of a position.
+@inline
+priv fn stronghold_staircase(pos: Pos) -> Pos { Pos { x: (pos.x & ~15) + 4, z: (pos.z & ~15) + 4 } }
+
+@overflow(wrap)
+priv fn StrongholdFinder.advance(mut finder: StrongholdFinder) {
+    finder.ring_index += 1
+    finder.angle += 2.0 * std.f64.PI / finder.ring_len.to_f64()
+    if finder.ring_index == finder.ring_len {
+        finder.ring += 1
+        finder.ring_index = 0
+        finder.ring_len = std.num.min(finder.ring_len + 2 * finder.ring_len / (finder.ring + 1), 128 - finder.index)
+        finder.angle += finder.random.next_double() * std.f64.PI * 2.0
+    }
+    finder.distance = stronghold_distance(finder.version, finder.ring, mut finder.random)
+    finder.approximate = stronghold_center(finder.angle, finder.distance)
+    finder.index += 1
+}
+
+// ── Spawn ──────────────────────────────────────────────────────────────────────
+
+/// The biomes in which the game looks for a spawn up to 1.17.
+priv fn spawn_biomes(version: Version) -> BiomeSet {
+    if version <= Version.V1_0 { return BiomeSet.of([Biome.FOREST, Biome.SWAMP, Biome.TAIGA]) }
+    BiomeSet.of([Biome.FOREST, Biome.PLAINS, Biome.TAIGA, Biome.TAIGA_HILLS, Biome.WOODED_HILLS, Biome.JUNGLE, Biome.JUNGLE_HILLS])
+}
+
+/// How badly the climate at a block fits the spawn. The best is the lowest.
+@overflow(wrap)
+priv fn spawn_misfit(version: Version, noise: BiomeNoise, x: i32, z: i32) -> u64 {
+    let climate = noise.sample_climate(x >> 2, 0, z >> 2, ClimateOptions { skip_depth: true })
+    let shared = range_misfit(climate[0], -10000, 10000) + range_misfit(climate[1], -10000, 10000)
+        + range_misfit(climate[2], -1100, 10000) + range_misfit(climate[3], -10000, 10000) + range_misfit(climate[4], 0, 0)
+    let weirdness = std.num.min(range_misfit(climate[5], -10000, -1600), range_misfit(climate[5], 1600, 10000))
+    let misfit = shared + weirdness
+    let distance_squared = (x.to_i64() * x.to_i64() + z.to_i64() * z.to_i64()).to_u64()
+    if version > Version.V1_21_1 { return misfit * 2048 * 2048 + distance_squared }
+    let scaled = distance_squared.to_f64() / 6250000.0
+    (scaled * scaled * 1e8).to_u64() + misfit
+}
+
+/// The squared distance of a value to a range.
+@inline @overflow(wrap)
+priv fn range_misfit(value: i64, min: i64, max: i64) -> u64 {
+    let distance = if value > max { value - max } else if value < min { min - value } else { 0 }
+    (distance * distance).to_u64()
+}
+
+@derive(Copy)
+priv struct SpawnCandidate { pos: Pos, misfit: u64 }
+
+/// Improves a candidate from circles around it, out to `radius_max` blocks and `step` blocks apart.
+@overflow(wrap)
+priv fn SpawnCandidate.improve(mut best: SpawnCandidate, version: Version, noise: BiomeNoise, radius_max: f64, step: f64) requires step > 0.0 {
+    let center = best.pos
+    let radius = step
+    while radius <= radius_max {
+        // The angles are summed up, because the game does so and the last one depends on it.
+        let angle = 0.0
+        while angle <= std.f64.PI * 2.0 {
+            let x = center.x + (angle.sin() * radius).to_i32()
+            let z = center.z + (angle.cos() * radius).to_i32()
+            let misfit = spawn_misfit(version, noise, x, z)
+            if misfit < best.misfit { best = SpawnCandidate { pos: Pos { x, z }, misfit } }
+            angle += step / radius
+        }
+        radius += step
+    }
+}
+
+@derive(Copy)
+pub struct SpawnEstimate {
+    pub pos: Pos
+    /// The random numbers that the game continues with to search for grass, up to 1.17.
+    pub random: JavaRandom
+}
+
+/// Finds the approximate spawn of a world. The generator needs to be for the Overworld. Up to
+/// Beta 1.7 the game looks for sand from random positions, so this returns the origin.
+pub fn Generator.estimate_spawn(generator: Generator) -> SpawnEstimate {
+    let version = generator.version
+    let estimate = SpawnEstimate { pos: Pos {}, random: JavaRandom.new(generator.seed) }
+    if version <= Version.B1_7 { return estimate }
+    if generator.overworld is .Climate(noise) {
+        let best = SpawnCandidate { pos: Pos {}, misfit: spawn_misfit(version, noise, 0, 0) }
+        best.improve(version, noise, 2048.0, 512.0)
+        best.improve(version, noise, 512.0, 32.0)
+        estimate.pos = Pos { x: best.pos.x & ~15, z: best.pos.z & ~15 }
+        return estimate
+    }
+    let found = generator.locate_biome(0, 63, 0, 256, spawn_biomes(version), mut estimate.random)
+    let fallback = if version >= Version.V1_9 { Pos { x: 8, z: 8 } } else { Pos {} }
+    estimate.pos = if found.passes > 0 { found.pos } else { fallback }
+    estimate
+}
+
+/// Finds the spawn of a world. The generator needs to be for the Overworld. This is slow, and can be
+/// wrong because the spawn depends on where grass blocks are.
+pub fn Generator.spawn(generator: Generator) -> Pos {
+    let estimate = generator.estimate_spawn()
+    let version = generator.version
+    if version <= Version.B1_7 { return estimate.pos }
+    let surface = SurfaceNoise.new(Dimension.Overworld, generator.seed, version)
+    if version <= Version.V1_12 { return generator.wander_to_grass(.Some(surface), estimate) }
+    let chunk = Pos { x: estimate.pos.x & ~15, z: estimate.pos.z & ~15 }
+    if version <= Version.V1_17 {
+        generator.spiral_to_grass(.Some(surface), chunk) ?? Pos { x: chunk.x + 8, z: chunk.z + 8 }
+    } else {
+        generator.spiral_to_land(.Some(surface), chunk) ?? Pos { x: chunk.x + 8, z: chunk.z + 8 }
+    }
+}
+
+/// Whether the surface at a height is grass in a biome.
+@inline
+priv fn has_grass(biome: i32, height: f32) -> bool {
+    if Biome.terrain(biome) is .Some(terrain) { return terrain.grass > 0 && height >= terrain.grass.to_f32() }
+    false
+}
+
+@overflow(wrap)
+priv fn Generator.wander_to_grass(generator: Generator, surface: Option<SurfaceNoise>, estimate: SpawnEstimate) -> Pos {
+    let pos = estimate.pos
+    let random = estimate.random
+    for _ in 0..1000 {
+        let height: [f32; 1] = [0.0]
+        let biome: [i32; 1] = [0]
+        let _ = generator.approximate_heights(surface, mut height, mut biome, Area { x: pos.x >> 2, z: pos.z >> 2, width: 1, height: 1 })
+        if has_grass(biome[0], height[0]) { break }
+        pos.x += random.next_int(64) - random.next_int(64)
+        pos.z += random.next_int(64) - random.next_int(64)
+    }
+    pos
+}
+
+/// Walks through chunks in a square spiral, as the game does.
+@derive(Copy)
+priv struct ChunkSpiral { x: i32 = 0, z: i32 = 0, step_x: i32 = 0, step_z: i32 = -1 }
+
+priv fn ChunkSpiral.advance(mut spiral: ChunkSpiral) {
+    let x = spiral.x
+    let z = spiral.z
+    if x == z || (x < 0 && x == -z) || (x > 0 && x == 1 - z) {
+        let step_x = spiral.step_x
+        spiral.step_x = -spiral.step_z
+        spiral.step_z = step_x
+    }
+    spiral.x += spiral.step_x
+    spiral.z += spiral.step_z
+}
+
+@overflow(wrap)
+priv fn Generator.spiral_to_grass(generator: Generator, surface: Option<SurfaceNoise>, start: Pos) -> Option<Pos> {
+    let spiral = ChunkSpiral {}
+    for _ in 0..1024 {
+        if spiral.x > -16 && spiral.x <= 16 && spiral.z > -16 && spiral.z <= 16 {
+            let x = start.x + spiral.x * 16
+            let z = start.z + spiral.z * 16
+            let heights: [f32; 16] = [0.0; 16]
+            let biomes: [i32; 16] = [0; 16]
+            let _ = generator.approximate_heights(surface, mut heights, mut biomes, Area { x: x >> 2, z: z >> 2, width: 4, height: 4 })
+            for i in 0..4i32 {
+                for j in 0..4i32 {
+                    let at = (j * 4 + i).to_u64()
+                    if has_grass(biomes[at], heights[at]) { return .Some(Pos { x: x + i * 4, z: z + j * 4 }) }
+                }
+            }
+        }
+        spiral.advance()
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn Generator.spiral_to_land(generator: Generator, surface: Option<SurfaceNoise>, start: Pos) -> Option<Pos> {
+    let spiral = ChunkSpiral {}
+    // The spiral covers the 11 by 11 chunks around the start.
+    for _ in 0..121 {
+        for i in 0..4i32 {
+            for j in 0..4i32 {
+                let x = start.x + spiral.x * 16 + i * 4
+                let z = start.z + spiral.z * 16 + j * 4
+                let height: [f32; 1] = [0.0]
+                let biome: [i32; 1] = [0]
+                let _ = generator.approximate_heights(surface, mut height, mut biome, Area { x: x >> 2, z: z >> 2, width: 1, height: 1 })
+                let is_frozen = match biome[0] {
+                    Biome.FROZEN_OCEAN | Biome.DEEP_FROZEN_OCEAN | Biome.FROZEN_RIVER => true
+                    _ => false
+                }
+                if height[0] > 63.0 || is_frozen { return .Some(Pos { x, z }) }
+            }
+        }
+        spiral.advance()
+    }
+    .None
+}

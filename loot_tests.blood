@@ -1,0 +1,210 @@
+namespace cubiomes
+
+/// The contents of a chest as text: equal stacks added up, in alphabetical order.
+fn loot_text(table: LootTable, seed: u64) -> str {
+    let names: Vec<str> = []
+    let counts: Vec<i32> = []
+    for stack in table.chest_loot(seed) {
+        let enchantments: Vec<str> = []
+        for e in stack.enchantments { enchantments.push("${e.enchantment.name()} ${e.level}") }
+        enchantments.sort()
+        let name = without_namespace(table.item_names[stack.item])
+        for e in enchantments { name = "$name+$e" }
+        let place: Option<u64> = .None
+        for i in 0..names.len() { if names[i] == name { place = .Some(i) } }
+        if place is .Some(i) { counts[i] += stack.count } else {
+            names.push(name)
+            counts.push(stack.count)
+        }
+    }
+    let lines: Vec<str> = []
+    for i in 0..names.len() { lines.push("${names[i]} x${counts[i]}") }
+    lines.sort()
+    std.text.join(lines, ", ")
+}
+
+priv const TRIM: str = "eye_armor_trim_smithing_template x1"
+
+test "stronghold chests of 26.3 hold what they do in the game" {
+    for (name, seed, expected) in [
+        ("corridor", 3447489880046750390i64, "apple x2, bread x3, ender_pearl x1, $TRIM")
+        ("library", -3936241895135843426i64, "book x9, book+looting 2 x1, book+mending 1+smite 4 x1, $TRIM, paper x15")
+        ("library", -8810524954827231578i64, "book x5, book+efficiency 3+piercing 3 x1, compass x1, $TRIM, paper x17")
+        ("crossing", 1348204196818699851i64, "coal x7, iron_ingot x2")
+        ("crossing", 8579856192373242195i64, "bread x3, iron_ingot x4, redstone x11")
+        ("corridor", -2669918015300919170i64, "apple x3, ender_pearl x1, iron_leggings x1")
+        ("corridor", -1839377622803992734i64, "bread x1, iron_pickaxe x1")
+        ("corridor", 8968825157336189011i64, "apple x1, ender_pearl x1, iron_leggings x1")
+        ("library", -3204400700003780750i64, "book x4, book+impaling 4+loyalty 3+power 3 x1, book+knockback 2+quick_charge 1 x1, compass x1, $TRIM")
+        ("library", 1484191649403803537i64, "book x6, book+breach 2+flame 1+loyalty 3 x1, $TRIM, paper x6")
+    ] {
+        let .Some(table) = LootTable.builtin("chests/stronghold_$name", Version.V26_3) else { assert false; continue }
+        assert loot_text(table, seed.to_u64()) == expected
+    }
+}
+
+test "every built-in loot table can be read and generates loot" {
+    for source in LOOT_SOURCES {
+        for version in [source.since, Version.NEWEST] {
+            let .Some(table) = LootTable.builtin(source.name, version) else { assert false; continue }
+            for name in table.item_names { assert Item.parse(name).is_some() }
+            for seed in 0..100u64 {
+                for stack in table.chest_loot(seed) {
+                    assert stack.item < table.item_names.len()
+                    assert stack.count >= 1
+                }
+            }
+        }
+    }
+    assert LootTable.builtin("chests/no_such_chest", Version.NEWEST).is_none()
+    assert LootTable.builtin("chests/ruined_portal", Version.V1_15).is_none()
+}
+
+/// Why a loot table can't be read, or `None` if it can.
+fn loot_refusal(json: str) -> Option<str> {
+    let source = LootSource { name: "test", since: Version.V1_13, rules: Version.V1_13, json: json.clone() }
+    let table = LootTable.parse("test", Version.V1_13, [source]) catch {
+        std.json.Bad { .. } => { return .Some("not the expected JSON") }
+        UnsupportedLoot { reason } => { return .Some(reason) }
+    }
+    assert table.is_some()
+    .None
+}
+
+test "the blacksmith of 1.8.9 has a sword, a chestplate and iron" {
+    let seed: u64 = 2774189717356022016
+    let generator = Generator.new(Version.V1_8, GeneratorOptions {})
+    generator.set_seed(Dimension.Overworld, seed)
+    let pieces = generator.village_pieces(112 >> 4, -464 >> 4) ?? []
+    let .Some(chest) = blacksmith_chest(Version.V1_8, seed, pieces) else { assert false; return }
+    for i in 0..27u64 {
+        let expected: Option<SlotItem> = match i {
+            2 => .Some(SlotItem { item: Item.IronChestplate, count: 1 })
+            5 => .Some(SlotItem { item: Item.IronSword, count: 1 })
+            14 => .Some(SlotItem { item: Item.IronIngot, count: 5 })
+            _ => .None
+        }
+        assert chest[i] == expected
+    }
+    let no_pieces: Vec<Piece> = []
+    assert blacksmith_chest(Version.V1_8, seed, no_pieces).is_none()
+}
+
+test "an outpost of 1.21.9 has a book with Fortune" {
+    let pieces = structure_pieces(StructureKind.Outpost, Version.V1_21_9, (-7594343816690189614i64).to_u64(), 1344, -9872, Biome.NONE) ?? []
+    assert pieces.len() == 1
+    assert pieces[0].chests.len() == 1
+    let chest = pieces[0].chests[0]
+    assert chest.table == "chests/pillager_outpost"
+    let .Some(table) = LootTable.builtin(chest.table, Version.V1_21_9) else { assert false; return }
+    assert std.text.contains(loot_text(table, chest.seed), "book+fortune 1 x1")
+}
+
+/// Checks which pieces have which chests, in order.
+priv fn check_chests(pieces: [Piece], expected: [(u64, i32, i32, i64, str)]) {
+    let next: u64 = 0
+    for i in 0..pieces.len {
+        for chest in pieces[i].chests {
+            assert next < expected.len
+            let (piece, x, z, seed, table) = expected[next]
+            assert i == piece
+            assert chest.pos.x == x
+            assert chest.pos.z == z
+            assert chest.seed == seed.to_u64()
+            assert chest.table == table
+            next += 1
+        }
+    }
+    assert next == expected.len
+}
+
+test "the chests of a mineshaft have the seeds of the game" {
+    let pieces = structure_pieces(StructureKind.Mineshaft, Version.V26_3, 3369970434276511809, 112, -48, Biome.OLD_GROWTH_BIRCH_FOREST) ?? []
+    assert pieces.len() == 150
+    // The seventh and eighth chest don't generate in the game, because caves are in the way.
+    check_chests(pieces, [
+        (3, 120, -20, -4041050700429928222, "chests/abandoned_mineshaft")
+        (32, 104, -17, -6582812262988681321, "chests/abandoned_mineshaft")
+        (36, 89, 0, -6021927060282425232, "chests/abandoned_mineshaft")
+        (92, 128, -46, -3843451099099621343, "chests/abandoned_mineshaft")
+        (102, 156, -65, 7194228460717663736, "chests/abandoned_mineshaft")
+        (126, 160, -28, 8746672172609158251, "chests/abandoned_mineshaft")
+        (129, 155, -20, -639644489539700087, "chests/abandoned_mineshaft")
+        (140, 154, -17, -8781631419607476400, "chests/abandoned_mineshaft")
+        (148, 189, -18, 4897799277421823215, "chests/abandoned_mineshaft")
+    ])
+}
+
+test "the chests of a stronghold have the seeds of the game" {
+    let pieces = structure_pieces(StructureKind.Stronghold, Version.V26_3, 6813112401348474747, 3620, 11092, Biome.NONE) ?? []
+    assert pieces.len() > 200
+    // The chest of piece 33 has another seed in the game, because of a cave.
+    check_chests(pieces[0..200], [
+        (2, 3642, 11091, -7783917009199580571, "chests/stronghold_crossing")
+        (4, 3632, 11083, 1707677396999511439, "chests/stronghold_corridor")
+        (7, 3648, 11094, -6783316198500537794, "chests/stronghold_corridor")
+        (18, 3657, 11076, 6438059911862607198, "chests/stronghold_corridor")
+        (31, 3623, 11068, 6311473853180359809, "chests/stronghold_crossing")
+        (33, 3663, 11063, 32654030035791926, "chests/stronghold_corridor")
+        (43, 3606, 11096, -1374795455116478569, "chests/stronghold_library")
+        (43, 3610, 11105, -6364935338105936614, "chests/stronghold_library")
+        (48, 3662, 11105, 7403474397850315272, "chests/stronghold_library")
+        (48, 3671, 11101, 8877412670680680006, "chests/stronghold_library")
+    ])
+}
+
+/// The tables and seeds of a structure's chests.
+priv fn check_loot_seeds(pieces: [Piece], expected: [(str, i64)]) {
+    let next: u64 = 0
+    for piece in pieces {
+        for chest in piece.chests {
+            assert next < expected.len
+            let (table, seed) = expected[next]
+            assert chest.table == table
+            assert chest.seed == seed.to_u64()
+            next += 1
+        }
+    }
+    assert next == expected.len
+}
+
+test "the chests of a jungle temple have the seeds of the game" {
+    let pieces = structure_pieces(StructureKind.JungleTemple, Version.V26_2, (-4911581849163216631i64).to_u64(), 256, -2016, Biome.NONE) ?? []
+    assert pieces.len() == 1
+    check_loot_seeds(pieces, [
+        ("chests/jungle_temple_dispenser", 230780238426740339)
+        ("chests/jungle_temple_dispenser", 318519966113226178)
+        ("chests/jungle_temple", -894605277458083196)
+        ("chests/jungle_temple", 3293249825004981781)
+    ])
+}
+
+test "an abandoned camp has the barrels of the game" {
+    let seed = (-3829811542736183482i64).to_u64()
+    let generator = Generator.new(Version.V26_3, GeneratorOptions {})
+    generator.set_seed(Dimension.Overworld, seed)
+    let biome = generator.biome_at(4, 224 >> 2, 320 >> 2, -384 >> 2)
+    assert biome == Biome.SAVANNA
+    let pieces = structure_pieces(StructureKind.AbandonedCamp, Version.V26_3, seed, 224, -384, biome) ?? []
+    assert pieces.len() == 2
+    assert pieces[0].name.ends_with("tent_savanna_9")
+    assert pieces[1].name.ends_with("campsite_default_special_14")
+    check_loot_seeds(pieces, [
+        ("barrels/abandoned_camp_barrel", -5681689646423109866)
+        ("barrels/abandoned_camp_barrel", 4514331715204795226)
+    ])
+}
+
+priv fn loot_with_functions(functions: str) -> str {
+    r#"{"pools":[{"rolls":2,"entries":[{"type":"minecraft:item","name":"minecraft:bread","functions":["#
+        .concat(functions).concat("]}]}]}")
+}
+
+test "a loot table that the library can't reproduce is refused" {
+    assert loot_refusal(loot_with_functions("")).is_none()
+    assert loot_refusal(loot_with_functions(r#"{"function":"minecraft:no_such_function"}"#)).is_some()
+    assert loot_refusal("{").is_some()
+    assert loot_refusal(r#"{"pools":[{"rolls":1001,"entries":[]}]}"#).is_some()
+    // A table that refers to itself never ends.
+    assert loot_refusal(r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:loot_table","value":"minecraft:test"}]}]}"#).is_some()
+}

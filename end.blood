@@ -1,0 +1,486 @@
+/// The End biomes and islands of 1.9 and later.
+namespace cubiomes
+
+pub struct EndNoise {
+    pub perlin: PerlinNoise = PerlinNoise {}
+    pub version: Version
+}
+
+pub fn EndNoise.new(version: Version) -> EndNoise { EndNoise { version } }
+
+pub fn EndNoise.set_seed(mut noise: EndNoise, seed: u64) {
+    let r = JavaRandom.new(seed)
+    r.skip(17292)
+    noise.perlin.init_java(mut r)
+}
+
+/// Whether a position is in one of the rings without islands that an integer overflow causes from
+/// 1.14 on (MC-159283). The squared distance is in units of eight blocks.
+@inline
+priv fn EndNoise.in_empty_ring(noise: EndNoise, distance_squared: i64) -> bool {
+    if noise.version <= Version.V1_13 || noise.version >= Version.V26_3 { return false }
+    distance_squared & 0x80000000 != 0
+}
+
+// ── Islands ────────────────────────────────────────────────────────────────────
+//
+// About one chunk in fifty of the outer End has an island. The terrain depends on the smallest
+// product of the squared distance to an island and its squared falloff, so it is enough to find
+// the islands of an area once and to visit the positions around each.
+
+/// An island of the outer End, at a position in units of eight blocks.
+@derive(Copy)
+priv struct EndMass {
+    x: i32
+    z: i32
+    /// The steepness, from 9 to 21.
+    falloff: i32
+}
+
+/// The smallest falloff, which bounds how far an island reaches.
+priv const END_FALLOFF_MIN: i32 = 9
+
+/// Where the chunks on a diagonal, with the same `x + z`, can have islands.
+///
+/// An island needs simplex noise below -0.9. At whole coordinates, the position between the lattice
+/// points depends only on `x + z`, and lies on a line from one lattice point to another. A value
+/// that low needs the point that is closer to have one certain gradient of the twelve.
+@derive(Copy)
+priv struct IslandDiagonal {
+    /// The offset from a chunk to that lattice point, along both axes.
+    shift: i64
+    /// The remainder of the hash with that gradient, or `NO_GRADIENT`.
+    gradient: u8
+}
+
+/// Marks diagonals without islands. No remainder is this large.
+priv const NO_GRADIENT: u8 = 255
+
+/// The parts of the way between the lattice points where the noise can be below -0.9 are from here
+/// to the middle, and the mirror image of that. The exact limit is 0.2452.
+priv const ISLAND_PART_MIN: f64 = 0.24
+
+@inline @overflow(wrap)
+priv fn island_diagonal(sum: i64) -> IslandDiagonal {
+    let position = sum.to_f64() * SIMPLEX_SKEW
+    let floor = position.floor()
+    let part = position - floor
+    if part < 0.5 {
+        IslandDiagonal { shift: floor.to_i64(), gradient: if part > ISLAND_PART_MIN { 3 } else { NO_GRADIENT } }
+    } else {
+        IslandDiagonal { shift: floor.to_i64() + 1, gradient: if part < 1.0 - ISLAND_PART_MIN { 0 } else { NO_GRADIENT } }
+    }
+}
+
+/// The steepness of the island in a chunk on a diagonal, or 0 if the chunk has none.
+@inline @overflow(wrap)
+priv fn EndNoise.island_falloff(noise: EndNoise, diagonal: IslandDiagonal, chunk_x: i64, chunk_z: i64) -> i32 {
+    let row = noise.perlin.d[(chunk_z + diagonal.shift).to_u8()]
+    if noise.perlin.d[row + (chunk_x + diagonal.shift).to_u8()] % 12 != diagonal.gradient { return 0 }
+    noise.likely_falloff(chunk_x, chunk_z)
+}
+
+@overflow(wrap)
+priv fn EndNoise.likely_falloff(noise: EndNoise, chunk_x: i64, chunk_z: i64) -> i32 {
+    if chunk_x * chunk_x + chunk_z * chunk_z <= 4096 { return 0 }
+    // The threshold is a 32-bit float in the game.
+    let threshold: f32 = -0.9
+    if noise.perlin.sample_simplex_2d(chunk_x.to_f64(), chunk_z.to_f64()) >= threshold.to_f64() { return 0 }
+    let elevation = chunk_x.to_f32().abs() * 3439.0 + chunk_z.to_f32().abs() * 147.0
+    (elevation.to_u64() % 13).to_i32() + END_FALLOFF_MIN
+}
+
+/// Finds the islands within `reach` units of eight blocks around an area in the same units. They
+/// are ordered by z.
+@overflow(wrap)
+priv fn EndNoise.masses(noise: EndNoise, area: Area, reach: i32) -> Vec<EndMass> {
+    let x_first = floor_div(area.x - reach, 2)
+    let z_first = floor_div(area.z - reach, 2)
+    let width = floor_div(area.x + area.width - 1 + reach, 2) - x_first + 1
+    let height = floor_div(area.z + area.height - 1 + reach, 2) - z_first + 1
+    let diagonals: Vec<IslandDiagonal> = Vec.with_capacity((width + height).to_u64())
+    for i in 0..width + height { diagonals.push(island_diagonal(x_first.to_i64() + z_first.to_i64() + i.to_i64())) }
+    let found: Vec<EndMass> = []
+    for j in 0..height {
+        let z = z_first + j
+        for i in 0..width {
+            let diagonal = diagonals[(i + j).to_u64()]
+            let falloff = noise.island_falloff(diagonal, (x_first + i).to_i64(), z.to_i64())
+            if falloff != 0 { found.push(EndMass { x: (x_first + i) * 2, z: z * 2, falloff }) }
+        }
+    }
+    found
+}
+
+/// Lowers `nearest[i]` to the smallest product at the position `x + i * step`, for products up to
+/// the square of `limit`. `first` is the first island that can reach row `z`, and moves with it.
+@overflow(wrap)
+priv fn mark_masses(masses: [EndMass], mut first: u64, mut nearest: [i32], x: i32, z: i32, step: i32, limit: i32) {
+    let reach = limit / END_FALLOFF_MIN
+    while first < masses.len() && masses[first].z < z - reach { first += 1 }
+    let at = first
+    while at < masses.len() && masses[at].z <= z + reach {
+        let mass = masses[at]
+        at += 1
+        let radius = limit / mass.falloff
+        let distance_z = z - mass.z
+        if distance_z > radius || distance_z < -radius { continue }
+        let steepness = mass.falloff * mass.falloff
+        let i = std.num.max(-floor_div(x - mass.x + radius, step), 0)
+        let last = std.num.min(floor_div(mass.x + radius - x, step), nearest.len().to_i32() - 1)
+        while i <= last {
+            let distance_x = x + i * step - mass.x
+            let product = (distance_x * distance_x + distance_z * distance_z) * steepness
+            if product < nearest[i.to_u64()] { nearest[i.to_u64()] = product }
+            i += 1
+        }
+    }
+}
+
+// ── Biomes ─────────────────────────────────────────────────────────────────────
+
+/// Islands with a larger product do not affect the biome. This is the square of `END_BIOME_LIMIT`.
+priv const END_BIOME_PRODUCT_MAX: i32 = 14400
+priv const END_BIOME_LIMIT: i32 = 120
+
+/// Generates the biomes of an area of chunks, which is scale 1:16.
+@overflow(wrap)
+pub fn EndNoise.generate_chunks(noise: EndNoise, mut out: [i32], area: Area) {
+    // The height that decides the biome is that at the middle of the chunk.
+    let middles = Area { x: area.x * 2 + 1, z: area.z * 2 + 1, width: area.width * 2 - 1, height: area.height * 2 - 1 }
+    let masses = noise.masses(middles, END_BIOME_LIMIT / END_FALLOFF_MIN)
+    let width = area.width.to_u64()
+    let first: u64 = 0
+    for j in 0..area.height {
+        let start = j.to_u64() * width
+        for i in start..start + width { out[i] = END_BIOME_PRODUCT_MAX + 1 }
+        mark_masses(masses, mut first, mut out[start..start + width], middles.x, middles.z + j * 2, 2, END_BIOME_LIMIT)
+        for i in 0..width { out[start + i] = noise.chunk_biome(area.x.to_i64() + i.to_i64(), (area.z + j).to_i64(), out[start + i]) }
+    }
+}
+
+/// The biome of a chunk, from the smallest product at its middle.
+@inline @overflow(wrap)
+priv fn EndNoise.chunk_biome(noise: EndNoise, x: i64, z: i64, nearest: i32) -> i32 {
+    if x * x + z * z <= 4096 { return Biome.THE_END }
+    let middle_x = 2 * x + 1
+    let middle_z = 2 * z + 1
+    if noise.in_empty_ring(middle_x * middle_x + middle_z * middle_z) { return Biome.END_BARRENS }
+    if nearest > END_BIOME_PRODUCT_MAX { return Biome.SMALL_END_ISLANDS }
+    if nearest < 3600 { return Biome.END_HIGHLANDS }
+    if nearest <= 10000 { Biome.END_MIDLANDS } else { Biome.END_BARRENS }
+}
+
+/// Generates the biomes of an area at scale 1:4, where every chunk has a single biome.
+@overflow(wrap)
+priv fn EndNoise.generate_quarters(noise: EndNoise, mut out: [i32], area: Area) {
+    let x = area.x >> 2
+    let z = area.z >> 2
+    let chunks = Area { x, z, width: ((area.x + area.width) >> 2) + 1 - x, height: ((area.z + area.height) >> 2) + 1 - z }
+    let biomes: Vec<i32> = Vec.with_capacity(chunks.len())
+    for _ in 0..chunks.len() { biomes.push(0) }
+    noise.generate_chunks(mut biomes, chunks)
+    let width = area.width.to_u64()
+    for j in 0..area.height {
+        let start = j.to_u64() * width
+        let row_z = (area.z + j) >> 2
+        if j > 0 && row_z == (area.z + j - 1) >> 2 {
+            // The rows of a chunk are the same.
+            for i in start..start + width { out[i] = out[i - width] }
+            continue
+        }
+        let row = (row_z - z).to_u64() * chunks.width.to_u64()
+        for i in 0..area.width { out[start + i.to_u64()] = biomes[row + (((area.x + i) >> 2) - x).to_u64()] }
+    }
+}
+
+/// Estimates biomes at the scales above 1:16 from the island height at each cell.
+@overflow(wrap)
+priv fn EndNoise.generate_coarse(noise: EndNoise, mut out: [i32], range: Range) {
+    let scale = (range.scale.to_f64() / 8.0).to_f32()
+    let at: u64 = 0
+    for j in 0..range.size_z {
+        for i in 0..range.size_x {
+            let x = ((i + range.x).to_f32() * scale).to_i64()
+            let z = ((j + range.z).to_f32() * scale).to_i64()
+            let distance_squared = x * x + z * z
+            out[at] = if distance_squared <= 16384 {
+                Biome.THE_END
+            } else if noise.in_empty_ring(distance_squared) {
+                Biome.END_BARRENS
+            } else {
+                end_height_biome(noise.island_height(x.to_i32(), z.to_i32(), 4))
+            }
+            at += 1
+        }
+    }
+}
+
+priv fn end_height_biome(height: f32) -> i32 {
+    if height > 40.0 { return Biome.END_HIGHLANDS }
+    if height >= 0.0 { return Biome.END_MIDLANDS }
+    if height >= -20.0 { return Biome.END_BARRENS }
+    Biome.SMALL_END_ISLANDS
+}
+
+/// The number of cells that `EndNoise.generate` needs for a range.
+pub fn EndNoise.buffer_len(range: Range) -> u64 {
+    if range.scale != 1 { return range.len() }
+    range.len() + range.voronoi_source().plane_len()
+}
+
+/// Generates the biomes of a range. `sha` seeds the Voronoi zoom of 1.15 and later, and only matters
+/// at scale 1. The buffer needs `EndNoise.buffer_len` cells. Up to 1.8 there is a single biome.
+@overflow(wrap)
+pub fn EndNoise.generate(noise: EndNoise, mut out: [i32], range: Range, sha: u64)
+    requires noise.version >= Version.V1_0 requires range.scale >= 1 requires range.size_y >= 1 {
+    if noise.version <= Version.V1_8 {
+        for i in 0..range.len() { out[i] = Biome.THE_END }
+        return
+    }
+    match range.scale {
+        1 => {
+            let parent = range.voronoi_source().area()
+            let area = Area { x: range.x - 2, z: range.z - 2, width: range.size_x, height: range.size_z }
+            let source = range.len()
+            noise.generate_quarters(mut out[source..], parent)
+            if noise.version >= Version.V1_15 {
+                // From 1.15 on, the Voronoi zoom also varies with height.
+                for iy in 0..range.size_y {
+                    let plane = iy.to_u64() * range.plane_len()
+                    voronoi_plane(sha, mut out[plane..], source - plane, area, range.y + iy - 2, parent)
+                }
+                return
+            }
+            voronoi_plane_114(0, layer_salt(10), mut out, source, area, parent)
+        }
+        4 => noise.generate_quarters(mut out, range.area())
+        16 => noise.generate_chunks(mut out, range.area())
+        _ => noise.generate_coarse(mut out, range)
+    }
+    repeat_plane(mut out, range)
+}
+
+// ── Terrain ────────────────────────────────────────────────────────────────────
+
+/// How far the game looks for islands, in chunks.
+pub const ISLAND_REACH: i32 = 12
+
+/// The height of the islands, from -100 to 80, at a position in units of eight blocks.
+///
+/// The game uses a `reach` of `ISLAND_REACH`. A smaller `reach` is faster, but misses far ones.
+@overflow(wrap)
+pub fn EndNoise.island_height(noise: EndNoise, x: i32, z: i32, reach: i32) -> f32 {
+    let chunk_x = (x / 2).to_i64()
+    let chunk_z = (z / 2).to_i64()
+    let odd_x = (x % 2).to_i64()
+    let odd_z = (z % 2).to_i64()
+    let limit = reach.to_i64()
+    let nearest = 64 * (x.to_i64() * x.to_i64() + z.to_i64() * z.to_i64())
+    for sum in -limit * 2..limit * 2 + 1 {
+        let diagonal = island_diagonal(chunk_x + chunk_z + sum)
+        if diagonal.gradient == NO_GRADIENT { continue }
+        for i in std.num.max(sum - limit, -limit)..std.num.min(sum + limit, limit) + 1 {
+            let j = sum - i
+            let falloff = noise.island_falloff(diagonal, chunk_x + i, chunk_z + j).to_i64()
+            if falloff != 0 {
+                let dx = odd_x - i * 2
+                let dz = odd_z - j * 2
+                nearest = std.num.min(nearest, (dx * dx + dz * dz) * falloff * falloff)
+            }
+        }
+    }
+    clamp((100.0 - nearest.to_f32().sqrt()).to_f64(), -100.0, 80.0).to_f32()
+}
+
+/// Finds the island heights less 8 along a row of positions, which are the depths of the terrain
+/// there. `first` is as in `mark_masses`.
+@overflow(wrap)
+priv fn sample_end_depths(masses: [EndMass], mut first: u64, mut depths: [f64], x: i32, z: i32) {
+    let nearest: Vec<i32> = Vec.with_capacity(depths.len())
+    for i in 0..depths.len() {
+        let at = x.to_i64() + i.to_i64()
+        // Products above the limit give the lowest height, -100.
+        nearest.push(std.num.min(64 * (at * at + z.to_i64() * z.to_i64()), 40000).to_i32())
+    }
+    mark_masses(masses, mut first, mut nearest, x, z, 1, END_HEIGHT_LIMIT)
+    for i in 0..depths.len() {
+        depths[i] = (clamp((100.0 - nearest[i].to_f32().sqrt()).to_f64(), -100.0, 80.0).to_f32() - 8.0).to_f64()
+    }
+}
+
+/// Like `sample_end_depths`, but gives NaN for the columns in an empty ring.
+@overflow(wrap)
+priv fn sample_ring_depths(noise: EndNoise, masses: [EndMass], mut first: u64, mut depths: [f64], x: i32, z: i32) {
+    sample_end_depths(masses, mut first, mut depths, x, z)
+    for i in 0..depths.len() {
+        let at = x.to_i64() + i.to_i64()
+        if noise.in_empty_ring(at * at + z.to_i64() * z.to_i64()) { depths[i] = std.f64.NAN }
+    }
+}
+
+/// Islands with a product above the square of this do not affect the height.
+priv const END_HEIGHT_LIMIT: i32 = 200
+
+/// The islands that affect the terrain of an area in units of eight blocks.
+priv fn end_terrain_masses(noise: EndNoise, area: Area) -> Vec<EndMass> { noise.masses(area, END_HEIGHT_LIMIT / END_FALLOFF_MIN) }
+
+/// The density at a corner of the terrain cells. `depth` is NaN in an empty ring.
+@overflow(wrap)
+priv fn end_density(surface: SurfaceNoise, depth: f64, x: i32, y: i32, z: i32) -> f64 {
+    if depth.is_nan() { return depth }
+    // The density fades to empty above cell 14 and below cell 8.
+    let upper = clamp((78 - y).to_f64() / 64.0, 0.0, 1.0)
+    let lower = clamp((y - 1).to_f64() / 7.0, 0.0, 1.0)
+    if lower == 0.0 { return -30.0 }
+    lerp(lower, -30.0, lerp(upper, -3000.0, surface.sample_end(x, y, z) + depth))
+}
+
+/// The noise values at which the density of a cell is zero, by its height in cells:
+/// `(30 * (1 - lower) / lower + 3000 * (1 - upper)) / upper`.
+priv const END_DENSITY_ZERO: [f64; 20] = [
+    1e9, 1e9, 180.0, 75.0, 40.0, 22.5, 12.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1000.0 / 21.0, 3000.0 / 31.0, 9000.0 / 61.0, 200.0, 15000.0 / 59.0,
+]
+
+/// Compares `end_density` with 0, if a few octaves are enough to tell. The noise and the islands
+/// never reach above cell 19, and an unknown depth counts as air.
+@overflow(wrap)
+priv fn end_density_side(surface: SurfaceNoise, depth: f64, x: i32, y: i32, z: i32) -> Side {
+    if y >= 20 || depth.is_nan() { return .Below }
+    surface_side(surface, x, y, z, END_DENSITY_ZERO[y.to_u64()] - depth)
+}
+
+/// Samples the terrain density at the cell heights from `cell_y_min` on, one for each element of
+/// `column`. Cells are 8 blocks wide and 4 blocks high. The islands lie below cell 18.
+@overflow(wrap)
+pub fn EndNoise.sample_column(noise: EndNoise, surface: SurfaceNoise, mut column: [f64], x: i32, z: i32, cell_y_min: i32) {
+    let depth: [f64; 1] = [0.0]
+    let first: u64 = 0
+    sample_ring_depths(noise, end_terrain_masses(noise, Area { x, z, width: 1, height: 1 }), mut first, mut depth, x, z)
+    for i in 0..column.len() { column[i] = end_density(surface, depth[0], x, cell_y_min + i.to_i32(), z) }
+}
+
+/// Finds the highest block with a positive density between four noise columns, or 0 if there is
+/// none. The columns start at `cell_y_min`, and `dx` and `dz` are the position between them.
+@overflow(wrap)
+pub fn surface_height(near: [f64], near_z: [f64], near_x: [f64], far: [f64], cell_y_min: i32, blocks_per_cell: i32, dx: f64, dz: f64) -> i32 {
+    let cell = near.len() - 1
+    while cell > 0 {
+        cell -= 1
+        for step in 0..blocks_per_cell {
+            let y = blocks_per_cell - 1 - step
+            let density = lerp3(
+                y.to_f64() / blocks_per_cell.to_f64(), dx, dz,
+                near[cell], near[cell + 1], near_x[cell], near_x[cell + 1],
+                near_z[cell], near_z[cell + 1], far[cell], far[cell + 1],
+            )
+            if density > 0.0 { return (cell_y_min + cell.to_i32()) * blocks_per_cell + y }
+        }
+    }
+    0
+}
+
+/// The height of the End terrain at a block position.
+pub fn end_surface_height(version: Version, seed: u64, x: i32, z: i32) -> i32 {
+    let noise = EndNoise.new(version)
+    noise.set_seed(seed)
+    let height: [f32; 1] = [0.0]
+    noise.generate_heights(SurfaceNoise.new(Dimension.End, seed, version), mut height, Area { x, z, width: 1, height: 1 }, 1, 0)
+    height[0].to_i32()
+}
+
+/// Generates the terrain heights of an area, one for each cell of `scale` blocks. Heights below
+/// `y_min` may be given as 0.
+@overflow(wrap)
+pub fn EndNoise.generate_heights(noise: EndNoise, surface: SurfaceNoise, mut out: [f32], area: Area, scale: i32, y_min: i32)
+    requires scale == 1 || scale == 2 || scale == 4 || scale == 8 {
+    let cell_size = 8 / scale
+    let cell_x = floor_div(area.x, cell_size)
+    let cell_z = floor_div(area.z, cell_size)
+    let corners = Area {
+        x: cell_x
+        z: cell_z
+        width: floor_div(area.x + area.width - 1, cell_size) - cell_x + 2
+        height: floor_div(area.z + area.height - 1, cell_size) - cell_z + 2
+    }
+    // Only the cells from 2 to 18 can hold the surface.
+    let cell_y_min = std.num.max(2, std.num.min(y_min >> 2, 17))
+    let len = (18 - cell_y_min + 1).to_u64()
+    let masses = end_terrain_masses(noise, corners)
+    let first: u64 = 0
+
+    // The corners of two rows of cells, which swap roles from one row to the next.
+    let count = corners.width.to_u64()
+    let depths: Vec<f64> = Vec.with_capacity(count * 2)
+    for _ in 0..count * 2 { depths.push(0.0) }
+    let grid = new_corner_grid(count * 2, len)
+    sample_ring_depths(noise, masses, mut first, mut depths[0..count], cell_x, cell_z)
+    let near: u64 = 0
+    for j in 0..corners.height - 1 {
+        let far = count - near
+        clear_corners(mut grid, far, count)
+        sample_ring_depths(noise, masses, mut first, mut depths[far..far + count], cell_x, cell_z + j + 1)
+        for i in 0..count - 1 {
+            let columns = CellColumns { start: near + i, stride_x: 1, stride_z: far - near }
+            let cell = Pos { x: cell_x + i.to_i32(), z: cell_z + j }
+            end_cell_heights(surface, mut grid, depths, columns, cell, mut out, area, scale, cell_y_min)
+        }
+        near = far
+    }
+}
+
+/// Finds the heights in one column of terrain cells, from the top down.
+@overflow(wrap)
+priv fn end_cell_heights(
+    surface: SurfaceNoise, mut grid: CornerGrid, depths: [f64], columns: CellColumns, cell: Pos,
+    mut out: [f32], area: Area, scale: i32, cell_y_min: i32,
+) {
+    let cell_size = 8 / scale
+    let middle = if scale > 1 { scale.to_f64() / 16.0 } else { 0.0 }
+    let shape = CellShape { width: cell_size, height: 4, middle, order_1_18: false }
+    let len = grid.len
+    let found: [i32; 64] = [0; 64]
+    let missing = cell_size * cell_size
+    let level = len - 1
+    while level > 0 && missing > 0 {
+        level -= 1
+        // Corner `at` belongs to the column `at / len`, which is in the near row or the far one.
+        let density = cell_density(mut grid, columns, level, |at| {
+            let p = end_corner(columns, cell, at / len)
+            end_density_side(surface, depths[at / len], p.x, cell_y_min + (at % len).to_i32(), p.z)
+        }, |at| {
+            let p = end_corner(columns, cell, at / len)
+            end_density(surface, depths[at / len], p.x, cell_y_min + (at % len).to_i32(), p.z)
+        })
+        let solid: [u8; 64] = [0; 64]
+        match density {
+            .Air => { continue }
+            .Solid => { solid = [15; 64] }
+            .Mixed(corners) => cell_blocks(mut solid, corners, shape)
+        }
+        for i in 0..(cell_size * cell_size).to_u64() {
+            if found[i] == 0 && solid[i] != 0 {
+                found[i] = (cell_y_min + level.to_i32()) * 4 + 7 - solid[i].leading_zeros().to_i32()
+                missing -= 1
+            }
+        }
+    }
+    for i in 0..cell_size {
+        let x = cell.x * cell_size + i - area.x
+        if x < 0 || x >= area.width { continue }
+        for j in 0..cell_size {
+            let z = cell.z * cell_size + j - area.z
+            if z < 0 || z >= area.height { continue }
+            out[z.to_u64() * area.width.to_u64() + x.to_u64()] = found[(i * cell_size + j).to_u64()].to_f32()
+        }
+    }
+}
+
+/// The position of one of the four columns around a cell.
+@inline @overflow(wrap)
+priv fn end_corner(columns: CellColumns, cell: Pos, column: u64) -> Pos {
+    let x: i32 = if column == columns.start + columns.stride_x || column == columns.start + columns.stride_x + columns.stride_z { 1 } else { 0 }
+    let z: i32 = if column == columns.start + columns.stride_z || column == columns.start + columns.stride_x + columns.stride_z { 1 } else { 0 }
+    Pos { x: cell.x + x, z: cell.z + z }
+}

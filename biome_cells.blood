@@ -1,0 +1,82 @@
+/// Finds the biome of most climate points directly instead of searching a tree.
+///
+/// Every biome tree splits the climate at the same limits, and its surface leaves fill the cells
+/// between those limits without gaps or overlaps. A point that is strictly inside a surface leaf
+/// can only be nearer to a leaf at another depth, so its cell gives the leaf at once.
+namespace cubiomes
+
+// The limits between the cells, without the outermost ones. A point outside of them is nearest to
+// the leaves at the edge.
+priv const CELL_LIMITS_TEMPERATURE: [i64; 4] = [-4500, -1500, 2000, 5500]
+priv const CELL_LIMITS_HUMIDITY: [i64; 4] = [-3500, -1000, 1000, 3000]
+priv const CELL_LIMITS_CONTINENTALNESS: [i64; 6] = [-10500, -4550, -1900, -1100, 300, 3000]
+priv const CELL_LIMITS_EROSION: [i64; 6] = [-7799, -3750, -2225, 500, 4500, 5500]
+priv const CELL_LIMITS_WEIRDNESS: [i64; 12] = [-9333, -7666, -5666, -4000, -2666, -500, 500, 2666, 4000, 5666, 7666, 9333]
+
+/// The surface leaf of each cell in the lower half, and its copy at a depth of 10000 in the upper.
+priv const BTREE_18_CELLS: [u32; 15925] = biome_cells(BTREE_18_NODES, BTREE_18_RANGES)
+priv const BTREE_19_CELLS: [u32; 15925] = biome_cells(BTREE_19_NODES, BTREE_19_RANGES)
+priv const BTREE_192_CELLS: [u32; 15925] = biome_cells(BTREE_192_NODES, BTREE_192_RANGES)
+priv const BTREE_20_CELLS: [u32; 15925] = biome_cells(BTREE_20_NODES, BTREE_20_RANGES)
+priv const BTREE_21WD_CELLS: [u32; 15925] = biome_cells(BTREE_21WD_NODES, BTREE_21WD_RANGES)
+priv const BTREE_215_CELLS: [u32; 15925] = biome_cells(BTREE_215_NODES, BTREE_215_RANGES)
+priv const BTREE_262_CELLS: [u32; 15925] = biome_cells(BTREE_262_NODES, BTREE_262_RANGES)
+priv const BTREE_263_CELLS: [u32; 15925] = biome_cells(BTREE_263_NODES, BTREE_263_RANGES)
+priv const BTREE_264_CELLS: [u32; 15925] = biome_cells(BTREE_264_NODES, BTREE_264_RANGES)
+
+/// The index of the cell around a climate point. The depth is ignored.
+@inline(always) @overflow(wrap)
+priv fn biome_cell(point: [i64; 6]) -> u64 {
+    let cell = cell_interval(CELL_LIMITS_TEMPERATURE, point[0])
+    cell = cell * 5 + cell_interval(CELL_LIMITS_HUMIDITY, point[1])
+    cell = cell * 7 + cell_interval(CELL_LIMITS_CONTINENTALNESS, point[2])
+    cell = cell * 7 + cell_interval(CELL_LIMITS_EROSION, point[3])
+    cell * 13 + cell_interval(CELL_LIMITS_WEIRDNESS, point[5])
+}
+
+/// The number of limits at or below a value.
+@inline(always) @overflow(wrap)
+priv fn cell_interval(limits: [i64], value: i64) -> u64 {
+    let interval: u64 = 0
+    for i in 0..limits.len() { interval += if value >= limits[i] { 1 } else { 0 } }
+    interval
+}
+
+/// Runs at compile time.
+priv fn biome_cells(nodes: [u64], ranges: [[i32; 2]]) -> [u32; 15925] {
+    let cells: [u32; 15925] = [0; 15925]
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let depth = ranges[(node >> 32) & 0xff]
+        // Only the surface leaves and their copies have a single depth that is not a cave's.
+        if node >> 56 != 0xff || depth[0] != depth[1] || depth[0] > 10000 { continue }
+        fill_leaf_cells(mut cells, node, ranges, if depth[0] == 0 { i.to_u32() } else { i.to_u32() << 16 })
+    }
+    cells
+}
+
+/// Marks the cells that a leaf covers.
+priv fn fill_leaf_cells(mut cells: [u32; 15925], node: u64, ranges: [[i32; 2]], mark: u32) {
+    let low: [i64; 6] = [0; 6]
+    let high: [i64; 6] = [0; 6]
+    for k in 0..6u64 {
+        let range = ranges[(node >> (8 * k)) & 0xff]
+        low[k] = range[0].to_i64()
+        high[k] = range[1].to_i64() - 1
+    }
+    let first = cell_intervals(low)
+    let last = cell_intervals(high)
+    for t in first[0]..=last[0] { for h in first[1]..=last[1] { for c in first[2]..=last[2] {
+        for e in first[3]..=last[3] { for w in first[4]..=last[4] {
+            cells[(((t * 5 + h) * 7 + c) * 7 + e) * 13 + w] |= mark
+        } }
+    } } }
+}
+
+priv fn cell_intervals(point: [i64; 6]) -> [u64; 5] {
+    [
+        cell_interval(CELL_LIMITS_TEMPERATURE, point[0]), cell_interval(CELL_LIMITS_HUMIDITY, point[1])
+        cell_interval(CELL_LIMITS_CONTINENTALNESS, point[2]), cell_interval(CELL_LIMITS_EROSION, point[3])
+        cell_interval(CELL_LIMITS_WEIRDNESS, point[5])
+    ]
+}

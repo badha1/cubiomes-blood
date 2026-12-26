@@ -1,0 +1,211 @@
+/// Turns a dump of the game's biome search tree into the compact table that `climate.blood` searches.
+///
+/// `docs/MultiNoiseBiomeSourceMixin.java` is a mod that writes the dump. Then run, for example:
+///
+///     blood run biome_tree.main -- dump.txt 262 26.2 tables/btree262.blood
+///
+/// Every line of the dump is a node, `/*id*/{{low,high,...},{child,...},biome},`, with six pairs of
+/// numbers. The nodes are in depth-first order. The root has no numbers and all but the leaves have the
+/// biome `none`.
+namespace biome_tree
+
+pub struct BadTree { pub line: u64, pub reason: str }
+
+struct Node {
+    /// The numbers of the ranges in the table.
+    ranges: [i32; 12]
+    children: Vec<u64>
+    biome: Option<i32>
+}
+
+/// A leaf has this in the upper byte and its biome in the one below.
+const LEAF: u64 = 0xff
+const TREE_DEPTH_MAX: u64 = 8
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let arguments = std.os.args()
+        if arguments.len() != 4 {
+            std.sys.Stdio.eprintln("usage: biome_tree DUMP_FILE TABLE_NAME VERSIONS TARGET_FILE")
+            return 2
+        }
+        let dump = std.sys.Fs.read_text(arguments[0])?
+        let table = tree_table(dump, arguments[1], arguments[2]) catch {
+            BadTree { line, reason } => {
+                std.sys.Stdio.eprintln("${arguments[0]}:$line: $reason")
+                return 1
+            }
+        }
+        std.sys.Fs.write_atomic(arguments[3], std.bytes.of_str(table))?
+    }
+    0
+}
+
+fn read_nodes(text: str) -> Vec<Node> fails { BadTree } {
+    let nodes: Vec<Node> = []
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if lines[i].trim().is_empty() { continue }
+        nodes.push(read_node(lines[i], nodes.len(), i + 1)?)
+    }
+    if nodes.is_empty() { fail BadTree { line: 1, reason: "there are no nodes" } }
+    nodes
+}
+
+fn read_node(line: str, index: u64, line_number: u64) -> Node fails { BadTree } {
+    let start = "/*$index*/{{"
+    if !line.starts_with(start) { fail BadTree { line: line_number, reason: "expected $start" } }
+    let parts = (line.strip_prefix(start) ?? "").split("},")
+    if parts.len() != 4 { fail BadTree { line: line_number, reason: "expected three fields" } }
+    let numbers = read_numbers(parts[0], line_number)?
+    // The root stands for all climates, so its ranges don't matter.
+    if numbers.is_empty() && index == 0 { numbers = Vec.filled(12, 0) }
+    if numbers.len() != 12 { fail BadTree { line: line_number, reason: "expected 12 numbers" } }
+    let ranges = [0i32; 12]
+    for i in 0..12u64 { ranges[i] = numbers[i] }
+    let children: Vec<u64> = []
+    for id in read_numbers(parts[1].strip_prefix("{") ?? "", line_number)? {
+        if id <= 0 { fail BadTree { line: line_number, reason: "expected the ids of later nodes" } }
+        children.push(id.to_u64())
+    }
+    let name = parts[2]
+    let biome: Option<i32> = if name == "none" { .None } else { biome_id(name) }
+    if biome.is_none() != (name == "none") { fail BadTree { line: line_number, reason: "unknown biome $name" } }
+    if biome.is_some() != children.is_empty() { fail BadTree { line: line_number, reason: "expected either children or a biome" } }
+    Node { ranges, children, biome }
+}
+
+fn read_numbers(text: str, line_number: u64) -> Vec<i32> fails { BadTree } {
+    let numbers: Vec<i32> = []
+    for word in text.split(",") {
+        if word.is_empty() { continue }
+        let number: Option<i64> = try std.num.parse_i64(word)
+        let .Some(n) = number else { fail BadTree { line: line_number, reason: "$word is not a number" } }
+        if n.abs() > 1000000 { fail BadTree { line: line_number, reason: "$word is too large" } }
+        numbers.push(n.to_i32())
+    }
+    numbers
+}
+
+fn biome_id(name: str) -> Option<i32> {
+    for id in 0..256i32 {
+        if cubiomes.Biome.name(cubiomes.Version.NEWEST, id) is .Some(known) { if known == name { return .Some(id) } }
+    }
+    .None
+}
+
+fn tree_table(dump: str, name: str, versions: str) -> str fails { BadTree } {
+    let nodes = read_nodes(dump)?
+    let ranges: Vec<(i32, i32)> = []
+    let order: u64 = 0
+    for node in nodes {
+        order = std.num.max(order, node.children.len())
+        for i in 0..6u64 { ranges.push((node.ranges[2 * i], node.ranges[2 * i + 1])) }
+    }
+    ranges.sort()
+    ranges.dedup()
+    if ranges.len() > 256 { fail BadTree { line: 1, reason: "there are more than 256 different ranges" } }
+    let steps = sibling_steps(nodes, order)?
+    let step_texts: Vec<str> = []
+    for step in steps { step_texts.push("$step") }
+
+    let constant = "BTREE_${name.upper()}"
+    let out = std.bytes.Bytes.new()
+    out.push_str("/// The biome parameter search tree for $versions. See \"Biome search trees\" in `climate.blood` for the encoding.\n")
+    out.push_str("namespace cubiomes\n\n")
+    out.push_str("priv const ${constant}_ORDER: u64 = $order\n")
+    out.push_str("priv const ${constant}_STEPS: [u32; ${steps.len()}] = [${std.text.join(step_texts, ", ")}]\n")
+    let caves: Vec<str> = []
+    for i in 0..nodes.len() { if is_cave_leaf(nodes[i]) { caves.push("$i") } }
+    out.push_str("priv const ${constant}_CAVES: [u64; ${caves.len()}] = [${std.text.join(caves, ", ")}]\n\n")
+    let range_texts: Vec<str> = []
+    for (low, high) in ranges { range_texts.push("[$low, $high]") }
+    out.push_str("priv const ${constant}_RANGES: [[i32; 2]; ${ranges.len()}] = [\n")
+    push_rows(mut out, range_texts, 6)
+    out.push_str("]\n\n")
+    out.push_str("priv const ${constant}_NODES: [u64; ${nodes.len()}] = [\n")
+    let node_texts: Vec<str> = []
+    for node in nodes { node_texts.push("0x${hexadecimal(encode_node(node, ranges))}") }
+    push_rows(mut out, node_texts, 5)
+    out.push_str("]\n")
+    out.to_str() ?? ""
+}
+
+/// Whether a leaf is neither at the surface, at depth 0, nor in its copy at depth 1.
+fn is_cave_leaf(node: Node) -> bool {
+    let depth = (node.ranges[8], node.ranges[9])
+    node.biome.is_some() && depth != (0, 0) && depth != (10000, 10000)
+}
+
+/// The distances between siblings at each depth. The dump must have its children where the search will
+/// look for them: it derives their places from these steps, and in the last branch, which can be
+/// shallower than the others, it moves on to the next smaller step that stays within the tree.
+fn sibling_steps(nodes: [Node], order: u64) -> Vec<u64> fails { BadTree } {
+    // The first branch is always complete, so it has the full depth.
+    let depth_max: u64 = 0
+    let first: u64 = 0
+    while !nodes[first].children.is_empty() {
+        first += 1
+        depth_max += 1
+        if first >= nodes.len || depth_max > TREE_DEPTH_MAX { fail BadTree { line: 1, reason: "the first branch is too deep" } }
+    }
+    let sizes: Vec<u64> = [0]
+    for _ in 0..depth_max { sizes.push(sizes[sizes.len() - 1] * order + 1) }
+    let steps: Vec<u64> = []
+    for k in 0..sizes.len() { steps.push(sizes[sizes.len() - 1 - k]) }
+    check_children(nodes, order, steps)?
+    steps
+}
+
+fn check_children(nodes: [Node], order: u64, steps: [u64]) fails { BadTree } {
+    let depths: Vec<Option<u64>> = Vec.filled(nodes.len, .None)
+    depths[0] = .Some(0)
+    for i in 0..nodes.len {
+        let line = i + 1
+        let .Some(depth) = depths[i] else { fail BadTree { line, reason: "no earlier node has this child" } }
+        let expected: Vec<u64> = []
+        if steps[depth] != 0 {
+            let step_index = depth
+            while i + steps[step_index] >= nodes.len { step_index += 1 }
+            // Only the last node can't have a child, and the search must find it at the full depth.
+            if steps[step_index] == 0 { fail BadTree { line, reason: "the last branch ends too early" } }
+            let child = i + 1
+            while child < nodes.len && expected.len() < order {
+                expected.push(child)
+                depths[child] = .Some(step_index + 1)
+                child += steps[step_index]
+            }
+        }
+        if nodes[i].children != expected { fail BadTree { line, reason: "the search would look for other children" } }
+    }
+}
+
+fn encode_node(node: Node, ranges: [(i32, i32)]) -> u64 {
+    let code = if node.biome is .Some(biome) { (LEAF << 8) | biome.to_u64() } else { node.children[0] }
+    // The first climate parameter goes into the lowest byte.
+    for i in 0..6u64 {
+        let k = 5 - i
+        let place: u64 = 0
+        while ranges[place] != (node.ranges[2 * k], node.ranges[2 * k + 1]) { place += 1 }
+        code = (code << 8) | place
+    }
+    code
+}
+
+fn hexadecimal(value: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        let digit = ((value >> (60 - 4 * i)) & 15).to_u8()
+        out.push_byte(if digit < 10 { '0' + digit } else { 'a' + (digit - 10) })
+    }
+    out.to_str() ?? ""
+}
+
+fn push_rows(mut out: std.bytes.Bytes, items: [str], per_row: u64) {
+    for i in 0..items.len {
+        out.push_str(if i % per_row == 0 { "    " } else { " " })
+        out.push_str(items[i])
+        out.push_str(",")
+        if i % per_row == per_row - 1 || i == items.len - 1 { out.push_str("\n") }
+    }
+}

@@ -1,0 +1,95 @@
+/// Generation of large areas on all processor cores.
+///
+/// The results are exactly those of the functions with the same names in `generator.blood`. An area is
+/// cut into strips along the z axis, and each strip is generated on its own.
+namespace cubiomes
+
+/// Smaller areas are done before the other cores have started.
+priv const PARALLEL_LEN_MIN: u64 = 1024
+/// More strips than most processors have cores, so that a slow core or strip doesn't hold up the rest.
+priv const STRIPS_MAX: i32 = 32
+/// Strips repeat some work at their borders, which thinner ones would spend too much time on.
+priv const STRIP_ROWS_MIN: i32 = 16
+
+/// Some rows of an area, from `first` on.
+@derive(Copy)
+priv struct Strip { first: i32, rows: i32 }
+
+priv fn strips(rows: i32) -> Vec<Strip> requires rows >= 1 {
+    // Rounded up, so that there are at most STRIPS_MAX. Climate tiles have twice as many rows as the
+    // thinnest strip.
+    let rows_max = std.num.max((rows + STRIPS_MAX - 1) / STRIPS_MAX, STRIP_ROWS_MIN)
+    let found: Vec<Strip> = Vec.new()
+    let first: i32 = 0
+    while first < rows {
+        let strip = Strip { first, rows: std.num.min(rows_max, rows - first) }
+        found.push(strip)
+        first += strip.rows
+    }
+    found
+}
+
+/// Like `Generator.generate`, but on all cores.
+pub fn Generator.generate_parallel(generator: Generator, mut out: [i32], range: Range) needs { std.tasks.Tasks }
+    requires range.size_x > 0 requires range.size_y > 0 requires range.size_z > 0
+    requires range.scale == 1 || range.scale == 4 || range.scale == 16 || range.scale == 64 || range.scale == 256 {
+    if range.len() < PARALLEL_LEN_MIN {
+        generator.generate(mut out, range)
+        return
+    }
+    let parts = strips(range.size_z)
+    let cells = std.tasks.par_map_dynamic(parts, 1) { strip => generator.generate_strip(range, strip) }
+    for i in 0..parts.len() { copy_strip(mut out, range, parts[i], cells[i]) }
+    if generator.dimension == .Overworld && range.scale > 4 {
+        if generator.overworld is .Climate(noise) { noise.settle_strips(mut out, range) }
+    }
+}
+
+/// The cells of a strip. Those of 1.18 and later at scales above 1:4 depend on the strips before, so that
+/// they are still the leaves for `BiomeNoise.settle_strips`.
+priv fn Generator.generate_strip(generator: Generator, range: Range, strip: Strip) -> Vec<i32> {
+    let part = range
+    part.z = range.z + strip.first
+    part.size_z = strip.rows
+    let cells = generator.buffer(part)
+    if generator.dimension == .Overworld && range.scale > 4 {
+        if generator.overworld is .Climate(noise) {
+            noise.generate_leaves(mut cells, part)
+            return cells
+        }
+    }
+    generator.generate(mut cells, part)
+    cells
+}
+
+priv fn copy_strip(mut out: [i32], range: Range, strip: Strip, cells: [i32]) {
+    let len = strip.rows.to_u64() * range.size_x.to_u64()
+    for iy in 0..range.size_y.to_u64() {
+        let start = iy * range.plane_len() + strip.first.to_u64() * range.size_x.to_u64()
+        std.slice.copy_from(mut out[start..start + len], cells[iy * len..(iy + 1) * len])
+    }
+}
+
+/// Like `Generator.approximate_heights`, but on all cores.
+pub fn Generator.approximate_heights_parallel(generator: Generator, surface: Option<SurfaceNoise>, mut heights: [f32], mut ids: [i32], area: Area) -> bool needs { std.tasks.Tasks }
+    requires area.width > 0 requires area.height > 0 {
+    let parts = strips(area.height)
+    let has_ids = ids.len() > 0
+    let found = std.tasks.par_map_dynamic(parts, 1) { strip =>
+        let len = area.width.to_u64() * strip.rows.to_u64()
+        let strip_heights: Vec<f32> = Vec.filled(len, 0.0f32)
+        let strip_ids: Vec<i32> = Vec.filled(if has_ids { len } else { 0 }, 0i32)
+        let part = Area { x: area.x, z: area.z + strip.first, width: area.width, height: strip.rows }
+        let is_known = generator.approximate_heights(surface, mut strip_heights, mut strip_ids, part)
+        (is_known, strip_heights, strip_ids)
+    }
+    if !found[0].0 { return false }
+    for i in 0..parts.len() {
+        let start = parts[i].first.to_u64() * area.width.to_u64()
+        let end = start + found[i].1.len()
+        std.slice.copy_from(mut heights[start..end], found[i].1)
+        // Only the Overworld has biomes to write.
+        if has_ids && generator.dimension == .Overworld { std.slice.copy_from(mut ids[start..end], found[i].2) }
+    }
+    true
+}

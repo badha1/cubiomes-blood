@@ -1,0 +1,230 @@
+/// The contents of chests.
+///
+/// A `LootTable` says what a chest can hold, and the loot seed that `Chest` and the pieces of a structure
+/// give decides what it does hold. Making a table takes much longer than generating loot from it, so make
+/// it once for a search.
+namespace cubiomes
+
+pub struct ItemStack {
+    /// The number of the item in the table's `item_names`.
+    pub item: u64
+    pub count: i32
+    pub enchantments: Vec<EnchantmentLevel>
+    /// The effect of a suspicious stew, potion or tipped arrow.
+    pub effect: Option<MobEffectInstance>
+}
+
+pub struct LootTable {
+    /// The version whose rules the enchantments follow. It is that of the table's file, which can be
+    /// older than the version the table was looked up for.
+    pub version: Version
+    /// The resource ids, with their namespace, of all the items that the table can generate.
+    pub item_names: Vec<str>
+    /// The pools of the table itself, last, and before them those of the tables it refers to. A table
+    /// only refers to earlier ones, so that following the references always ends.
+    tables: Vec<Vec<LootPool>>
+}
+
+/// A choice between entries that is made one or more times.
+struct LootPool {
+    conditions: Vec<LootCondition>
+    rolls: IntRange
+    entries: Vec<LootEntry>
+    /// The number of every entry, repeated as many times as its weight.
+    picks: Vec<u32>
+    /// Whether the entries to choose from can differ from one roll to the next.
+    has_conditional_entries: bool
+}
+
+struct LootEntry {
+    result: LootResult
+    weight: i32
+    conditions: Vec<LootCondition>
+    functions: Vec<LootFunction>
+}
+
+@derive(Copy, Eq)
+enum LootResult { Nothing, Item(u64), Table(u64) }
+
+@derive(Copy, Eq)
+enum LootCondition {
+    Chance(f32)
+    /// A condition on the surroundings, which a loot table alone can't check.
+    Never
+}
+
+/// Something that changes an item after it was chosen.
+enum LootFunction {
+    SetCount(IntRange)
+    SetEffect(MobEffectInstance)
+    /// One of the effects, for a duration in seconds, or in ticks if the effect is instant.
+    ChooseEffect(Vec<(MobEffect, IntRange)>)
+    Enchant(Vec<EnchantmentLevel>)
+    EnchantRandomly(Vec<Enchantment>)
+    EnchantWithLevels(LevelledEnchanting)
+    /// A property that `ItemStack` doesn't have, such as damage, but whose choice takes a random number.
+    SkipRandom
+}
+
+/// What an enchanting table does with a number of levels.
+struct LevelledEnchanting {
+    levels: IntRange
+    /// How far the item's enchantability can raise the enchanting level: twice by less than this.
+    spread: i32
+    /// The offers of every enchanting level up to the highest in reach. Those below the lowest are empty.
+    offers: Vec<EnchantmentOffers>
+}
+
+/// The numbers from `min` to `max`, both included.
+@derive(Copy, Eq)
+struct IntRange { min: i32, max: i32 }
+
+/// A number from the range. If there is only one, this takes no random number.
+fn IntRange.choose(range: IntRange, mut r: RandomSource) -> i32 {
+    if range.min >= range.max { range.min } else { r.next_int_between(range.min, range.max) }
+}
+
+/// The contents of a chest with the given loot seed, in the order in which the game generates them.
+/// Which slots they end up in isn't part of the result.
+pub fn LootTable.chest_loot(table: LootTable, seed: u64) -> Vec<ItemStack> {
+    let r = RandomSource.new(RandomKind.Java, seed)
+    table.generate(mut r)
+}
+
+/// Like `chest_loot`, but from any source of random numbers, which continues after the loot.
+pub fn LootTable.generate(table: LootTable, mut r: RandomSource) -> Vec<ItemStack> {
+    let stacks: Vec<ItemStack> = Vec.new()
+    table.generate_into(table.tables.len() - 1, mut r, mut stacks)
+    stacks
+}
+
+/// What the item is, or `None` if it is not one that the built-in tables generate.
+pub fn LootTable.item(table: LootTable, stack: ItemStack) -> Option<Item> { Item.parse(table.item_names[stack.item]) }
+
+/// Whether a chest with this table can hold the item.
+pub fn LootTable.can_hold(table: LootTable, item: Item) -> bool {
+    table.item_names.any({ name => Item.parse(name) is .Some(other) && other == item })
+}
+
+priv fn LootTable.generate_into(table: LootTable, index: u64, mut r: RandomSource, mut stacks: Vec<ItemStack>) {
+    // Loops over the elements themselves would copy them.
+    for i in 0..table.tables[index].len() {
+        if all_hold(table.tables[index][i].conditions, mut r) {
+            for _ in 0..table.tables[index][i].rolls.choose(mut r) {
+                if table.tables[index][i].choose(mut r) is .Some(number) {
+                    match table.tables[index][i].entries[number].result {
+                        .Nothing => {}
+                        .Item(item) => stacks.push(table.tables[index][i].entries[number].make_stack(item, mut r))
+                        .Table(other) => {
+                            assert other < index
+                            table.generate_into(other, mut r, mut stacks)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks the conditions in order, up to the first that doesn't hold.
+priv fn all_hold(conditions: [LootCondition], mut r: RandomSource) -> bool {
+    for condition in conditions {
+        let holds = match condition {
+            .Chance(chance) => r.next_float() < chance
+            .Never => false
+        }
+        if !holds { return false }
+    }
+    true
+}
+
+/// The number of the chosen entry. A choice from a single entry takes no random number.
+priv fn LootPool.choose(pool: LootPool, mut r: RandomSource) -> Option<u64> {
+    if pool.has_conditional_entries { return pool.choose_conditional(mut r) }
+    let count = pool.picks.len()
+    if count == 0 { return .None }
+    let has_choice = pool.picks[0] != pool.picks[count - 1]
+    let pick = if has_choice { r.next_int(count.to_i32()).to_u64() } else { 0 }
+    .Some(pool.picks[pick].to_u64())
+}
+
+priv fn LootPool.choose_conditional(pool: LootPool, mut r: RandomSource) -> Option<u64> {
+    let candidates: Vec<u64> = Vec.new()
+    let weight_total: i32 = 0
+    for i in 0..pool.entries.len() {
+        if all_hold(pool.entries[i].conditions, mut r) && pool.entries[i].weight > 0 {
+            candidates.push(i)
+            weight_total += pool.entries[i].weight
+        }
+    }
+    if candidates.len() <= 1 { return candidates.try_pop() }
+    let left = r.next_int(weight_total)
+    for i in candidates {
+        left -= pool.entries[i].weight
+        if left < 0 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn LootEntry.make_stack(entry: LootEntry, item: u64, mut r: RandomSource) -> ItemStack {
+    let stack = ItemStack { item, count: 1, enchantments: Vec.new(), effect: .None }
+    for function in entry.functions {
+        match function {
+            .SetCount(count) => stack.count = count.choose(mut r)
+            .SetEffect(effect) => stack.effect = .Some(effect)
+            .ChooseEffect(effects) => {
+                let (effect, duration) = effects[r.next_int(effects.len().to_i32()).to_u64()]
+                let amount = duration.choose(mut r)
+                stack.effect = .Some(MobEffectInstance {
+                    effect
+                    duration_ticks: if effect.is_instant() { amount } else { amount * 20 }
+                })
+            }
+            .Enchant(enchantments) => stack.enchantments.append_copy(enchantments)
+            .EnchantRandomly(enchantments) => {
+                let enchantment = enchantments[r.next_int(enchantments.len().to_i32()).to_u64()]
+                let level = IntRange { min: 1, max: enchantment.level_max() }.choose(mut r)
+                stack.enchantments.clear()
+                stack.enchantments.push(EnchantmentLevel { enchantment, level })
+            }
+            .EnchantWithLevels(enchanting) => stack.enchantments = enchanting.enchant(mut r)
+            .SkipRandom => r.skip(1)
+        }
+    }
+    stack
+}
+
+/// The highest enchanting level that `enchant` can reach.
+fn LevelledEnchanting.level_max(levels: IntRange, spread: i32) -> u64 {
+    let level = levels.max + 1 + 2 * (spread - 1)
+    // The random factor stays below 1.15.
+    (level.to_f64() * 1.15 + 0.5).floor().to_u64()
+}
+
+/// An enchanting level that `enchant` doesn't get below.
+fn LevelledEnchanting.level_min(levels: IntRange) -> u64 {
+    // The random factor is at least 0.85.
+    ((levels.min + 1).to_f64() * 0.849 + 0.5).floor().to_u64()
+}
+
+priv fn LevelledEnchanting.enchant(enchanting: LevelledEnchanting, mut r: RandomSource) -> Vec<EnchantmentLevel> {
+    let chosen: Vec<EnchantmentLevel> = Vec.new()
+    let base = enchanting.levels.choose(mut r) + 1
+    let base = base + r.next_int(enchanting.spread) + r.next_int(enchanting.spread)
+    let factor = (r.next_float() + r.next_float() - 1.0) * 0.15f32
+    let level = (base.to_f32() + base.to_f32() * factor + 0.5f32).floor().to_i32()
+    let offers = enchanting.offers[level.to_u64()]
+    // Every round makes at least one offer unavailable, so that there is one round per offer at most.
+    let unavailable: u64 = 0
+    let weight_left = offers.picks.len().to_i32()
+    while weight_left > 0 {
+        let pick = offers.choose(unavailable, r.next_int(weight_left).to_u64())
+        chosen.push(offers.all[pick].choice)
+        if r.next_int(50) > level { break }
+        let added = offers.all[pick].excluded & ~unavailable
+        weight_left -= offers.weight_of(added)
+        unavailable |= added
+        level = level / 2
+    }
+    chosen
+}

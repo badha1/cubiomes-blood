@@ -1,0 +1,373 @@
+/// Reads loot tables in the JSON format of the game's data packs.
+namespace cubiomes
+
+/// The text of one loot table.
+pub struct LootSource {
+    /// The resource id without its namespace, such as `chests/igloo_chest`.
+    pub name: str
+    /// The first version that uses the table.
+    pub since: Version
+    /// The version whose rules the enchantments follow.
+    pub rules: Version
+    pub json: str
+}
+
+/// The table needs something that this library doesn't reproduce. Ignoring it could change the random
+/// numbers of everything after it, so there is no approximate result.
+@derive(Eq)
+pub struct UnsupportedLoot {
+    pub reason: str
+}
+
+/// How many levels of tables can refer to each other.
+priv const TABLE_DEPTH_MAX: u64 = 8
+/// Limits that no table of the game comes near, so that a broken one can't take up all memory or time.
+priv const NUMBER_MAX: f64 = 1000.0
+priv const WEIGHT_TOTAL_MAX: u64 = 100000
+
+priv struct LootParser {
+    version: Version
+    item_names: Vec<str> = Vec.new()
+    tables: Vec<Vec<LootPool>> = Vec.new()
+    /// The names of `tables`.
+    table_names: Vec<str> = Vec.new()
+}
+
+/// The table with the given name for a version: of the sources with that name, the latest that was in use.
+/// The tables that it refers to must be among the sources as well. `None` if the version has no such table.
+pub fn LootTable.parse(name: str, version: Version, sources: [LootSource]) -> Option<LootTable>
+fails { std.json.Bad, UnsupportedLoot } {
+    let .Some(index) = find_source(name, version, sources) else { return .None }
+    let parser = LootParser { version: sources[index].rules }
+    let _ = parser.parse_table(name, version, sources, 0)?
+    .Some(LootTable { version: parser.version, item_names: parser.item_names, tables: parser.tables })
+}
+
+priv fn find_source(name: str, version: Version, sources: [LootSource]) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..sources.len {
+        if sources[i].name == name && sources[i].since <= version {
+            let is_later = if found is .Some(other) { sources[i].since > sources[other].since } else { true }
+            if is_later { found = .Some(i) }
+        }
+    }
+    found
+}
+
+/// Adds a table after those it refers to, and returns its number.
+priv fn LootParser.parse_table(mut parser: LootParser, name: str, version: Version, sources: [LootSource], depth: u64) -> u64
+fails { std.json.Bad, UnsupportedLoot } {
+    for i in 0..parser.table_names.len() {
+        if parser.table_names[i] == name { return i }
+    }
+    // This also catches tables that refer to themselves.
+    if depth >= TABLE_DEPTH_MAX { fail UnsupportedLoot { reason: "tables nested too deeply at $name" } }
+    let .Some(index) = find_source(name, version, sources) else {
+        fail UnsupportedLoot { reason: "missing table $name" }
+    }
+    let pools: Vec<LootPool> = Vec.new()
+    let text = std.bytes.of_str(sources[index].json)
+    for at in items_of(text, Span { from: std.json.Cursor.new(text).field("pools")?.offset(), to: text.len() })? {
+        pools.push(parser.parse_pool(text, at, version, sources, depth)?)
+    }
+    parser.tables.push(pools)
+    parser.table_names.push(name.clone())
+    parser.tables.len() - 1
+}
+
+/// The part of the text that a value takes up. Cursors can't be kept while the one they come from moves on.
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+priv fn value_at(text: [u8], at: Span) -> std.json.Cursor { std.json.Cursor.new(text[at.from..at.to]) }
+
+/// The fields of pools and entries. Several changed their name: conditions, and the functions, which are
+/// now modifiers.
+priv const LOOT_FIELDS: [(str, LootField); 10] = [
+    ("type", LootField.Type), ("name", LootField.Name), ("value", LootField.Value), ("weight", LootField.Weight)
+    ("functions", LootField.Functions), ("modifier", LootField.Functions), ("conditions", LootField.Conditions)
+    ("condition", LootField.Conditions), ("entries", LootField.Entries), ("rolls", LootField.Rolls)
+]
+
+@derive(Copy)
+priv enum LootField { Type, Name, Value, Weight, Functions, Conditions, Entries, Rolls, Other }
+
+priv fn LootField.of(key: [u8]) -> LootField {
+    for (name, field) in LOOT_FIELDS { if std.json.key_eq(key, name) { return field } }
+    .Other
+}
+
+/// Where the values of the fields of a pool or an entry are, found in one pass over it.
+priv struct LootFields {
+    kind: Option<Span> = .None
+    name: Option<Span> = .None
+    value: Option<Span> = .None
+    weight: Option<Span> = .None
+    functions: Option<Span> = .None
+    conditions: Option<Span> = .None
+    entries: Option<Span> = .None
+    rolls: Option<Span> = .None
+}
+
+priv fn LootFields.parse(text: [u8], at: Span) -> LootFields fails { std.json.Bad } {
+    let fields = LootFields {}
+    let object = std.json.Pull.new(text[at.from..at.to])
+    object.enter_object()?
+    while object.next_field_key()? is .Some(key) {
+        let field = LootField.of(key)
+        let from = at.from + object.offset()
+        object.skip_value()?
+        let value = Option.Some(Span { from, to: at.from + object.offset() })
+        match field {
+            .Type => fields.kind = value
+            .Name => fields.name = value
+            .Value => fields.value = value
+            .Weight => fields.weight = value
+            .Functions => fields.functions = value
+            .Conditions => fields.conditions = value
+            .Entries => fields.entries = value
+            .Rolls => fields.rolls = value
+            .Other => {}
+        }
+    }
+    fields
+}
+
+priv fn required(field: Option<Span>, name: str) -> Span fails { UnsupportedLoot } {
+    let .Some(value) = field else { fail UnsupportedLoot { reason: "no $name" } }
+    value
+}
+
+priv fn LootParser.parse_pool(mut parser: LootParser, text: [u8], at: Span, version: Version, sources: [LootSource], depth: u64) -> LootPool
+fails { std.json.Bad, UnsupportedLoot } {
+    let fields = LootFields.parse(text, at)?
+    let pool = LootPool {
+        conditions: parse_conditions(text, fields.conditions)?
+        rolls: IntRange.parse(value_at(text, required(fields.rolls, "rolls")?))?
+        entries: Vec.new()
+        picks: Vec.new()
+        has_conditional_entries: false
+    }
+    for at in items_of(text, required(fields.entries, "entries")?)? {
+        let entry = LootFields.parse(text, at)?
+        let conditions = parse_conditions(text, entry.conditions)?
+        // An entry that never passes doesn't take part in the choice, not even as the second of two.
+        let is_possible = conditions.is_empty() || conditions[0] != LootCondition.Never
+        if is_possible {
+            if !conditions.is_empty() { pool.has_conditional_entries = true }
+            let weight = if entry.weight is .Some(value) { IntRange.parse_number(value_at(text, value).as_f64()?)? } else { 1 }
+            let result = parser.parse_result(text, entry, version, sources, depth)?
+            let functions: Vec<LootFunction> = Vec.new()
+            if result is .Item(item) {
+                let name = parser.item_names[item].clone()
+                parser.parse_functions(text, entry.functions, name, mut functions)?
+                // The functions of the pool change every item after those of its entry.
+                parser.parse_functions(text, fields.functions, name, mut functions)?
+            }
+            for _ in 0..weight { pool.picks.push(pool.entries.len().to_u32()) }
+            pool.entries.push(LootEntry { result, weight, conditions, functions })
+        }
+        if pool.picks.len() > WEIGHT_TOTAL_MAX { fail UnsupportedLoot { reason: "weights that add up to too much" } }
+    }
+    pool
+}
+
+priv fn LootParser.parse_result(mut parser: LootParser, text: [u8], fields: LootFields, version: Version, sources: [LootSource], depth: u64) -> LootResult
+fails { std.json.Bad, UnsupportedLoot } {
+    let kind = value_at(text, required(fields.kind, "type")?).as_str()?
+    match without_namespace(kind) {
+        "empty" => .Nothing
+        "item" => {
+            let name = without_namespace(value_at(text, required(fields.name, "name")?).as_str()?)
+            // Only the default namespace is left out of names.
+            let name = if name.contains(":") { name } else { "minecraft:$name" }
+            if parser.item_names.find_index({ other => other == name }) is .Some(index) { return .Item(index) }
+            parser.item_names.push(name)
+            .Item(parser.item_names.len() - 1)
+        }
+        "loot_table" => {
+            // The field was called `name` before 1.20.5.
+            let name = value_at(text, required(if fields.value.is_some() { fields.value } else { fields.name }, "name")?).as_str()?
+            .Table(parser.parse_table(without_namespace(name), version, sources, depth + 1)?)
+        }
+        _ => fail UnsupportedLoot { reason: "entry type $kind" }
+    }
+}
+
+/// The value of the first of the fields that the object has. Several fields changed their name.
+priv fn first_field(json: std.json.Cursor, first: str, second: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if json.opt_field(first)? is .Some(value) { return .Some(value) }
+    json.opt_field(second)?
+}
+
+/// Where the items of a list are. A value that isn't a list counts as a list of itself: since 26.1 the game
+/// leaves out the brackets around a single item.
+priv fn items_of(text: [u8], at: Span) -> Vec<Span> fails { std.json.Bad } {
+    let list = std.json.Pull.new(text[at.from..at.to])
+    if list.peek_kind()? != std.json.Kind.Array { return [at] }
+    let items: Vec<Span> = Vec.new()
+    list.enter_array()?
+    while list.next_elem_kind()? is .Some(_) {
+        let from = at.from + list.offset()
+        list.skip_value()?
+        items.push(Span { from, to: at.from + list.offset() })
+    }
+    items
+}
+
+priv fn parse_conditions(text: [u8], list: Option<Span>) -> Vec<LootCondition> fails { std.json.Bad, UnsupportedLoot } {
+    let conditions: Vec<LootCondition> = Vec.new()
+    let .Some(list) = list else { return conditions }
+    for at in items_of(text, list)? {
+        let condition = value_at(text, at)
+        let kind = condition_kind(condition)?
+        match kind {
+            "random_chance" => conditions.push(.Chance(condition.field("chance")?.as_f64()?.to_f32()))
+            "location_check" => conditions.push(.Never)
+            "inverted" => {
+                let term = condition_kind(condition.field("term")?)?
+                // The opposite of a condition that never holds is no condition at all.
+                if term != "location_check" { fail UnsupportedLoot { reason: "inverted condition $term" } }
+            }
+            _ => fail UnsupportedLoot { reason: "condition $kind" }
+        }
+    }
+    conditions
+}
+
+priv fn condition_kind(json: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(kind) = first_field(json, "condition", "type")? else { return "" }
+    without_namespace(kind.as_str()?)
+}
+
+/// Adds the functions of an entry or pool for the item with the given name.
+priv fn LootParser.parse_functions(parser: LootParser, text: [u8], list: Option<Span>, item: str, mut functions: Vec<LootFunction>)
+fails { std.json.Bad, UnsupportedLoot } {
+    let .Some(list) = list else { return }
+    for at in items_of(text, list)? {
+        let function = value_at(text, at)
+        let .Some(kind) = first_field(function, "function", "type")? else {
+            fail UnsupportedLoot { reason: "function without a type" }
+        }
+        let name = without_namespace(kind.as_str()?)
+        match name {
+            "set_count" => functions.push(.SetCount(IntRange.parse(function.field("count")?)?))
+            "set_stew_effect" => functions.push(parse_stew_effects(function)?)
+            "set_potion" => {
+                let id = function.field("id")?.as_str()?
+                let .Some(potion) = Potion.parse(id) else { fail UnsupportedLoot { reason: "potion $id" } }
+                let effects = potion.effects()
+                if effects.len() == 1 { functions.push(.SetEffect(effects[0])) }
+            }
+            "set_enchantments" => functions.push(parse_set_enchantments(function)?)
+            "enchant_randomly" => functions.push(parser.parse_enchant_randomly(function, item)?)
+            "enchant_with_levels" => functions.push(parser.parse_enchant_with_levels(function, item)?)
+            "set_damage" => if is_random(function.field("damage")?)? { functions.push(.SkipRandom) }
+            "set_ominous_bottle_amplifier" => if is_random(function.field("amplifier")?)? { functions.push(.SkipRandom) }
+            "set_instrument" => functions.push(.SkipRandom)
+            // These change properties that `ItemStack` doesn't have, and take no random numbers.
+            "exploration_map" | "set_name" | "filtered" => {}
+            _ => fail UnsupportedLoot { reason: "function $name" }
+        }
+    }
+}
+
+/// Whether a number provider is anything else than a constant.
+priv fn is_random(json: std.json.Cursor) -> bool fails { std.json.Bad } { json.kind()? != std.json.Kind.Number }
+
+priv fn parse_stew_effects(json: std.json.Cursor) -> LootFunction fails { std.json.Bad, UnsupportedLoot } {
+    let effects: Vec<(MobEffect, IntRange)> = Vec.new()
+    let list = json.field("effects")?
+    let text = list.raw()?
+    for at in items_of(text, Span { from: 0, to: text.len() })? {
+        let item = value_at(text, at)
+        let id = item.field("type")?.as_str()?
+        let .Some(effect) = MobEffect.parse(id) else { fail UnsupportedLoot { reason: "effect $id" } }
+        effects.push((effect, IntRange.parse(item.field("duration")?)?))
+    }
+    if effects.is_empty() { fail UnsupportedLoot { reason: "stew without effects" } }
+    .ChooseEffect(effects)
+}
+
+priv fn parse_set_enchantments(json: std.json.Cursor) -> LootFunction fails { std.json.Bad, UnsupportedLoot } {
+    let enchantments: Vec<EnchantmentLevel> = Vec.new()
+    let map = json.field("enchantments")?
+    while map.next_field()? is .Some(field) {
+        let enchantment = parse_enchantment(field.key_str()?)?
+        enchantments.push(EnchantmentLevel { enchantment, level: IntRange.parse_number(field.value.as_f64()?)? })
+    }
+    .Enchant(enchantments)
+}
+
+priv fn parse_enchantment(id: str) -> Enchantment fails { UnsupportedLoot } {
+    let .Some(enchantment) = Enchantment.parse(id) else { fail UnsupportedLoot { reason: "enchantment $id" } }
+    enchantment
+}
+
+priv fn LootParser.parse_enchant_randomly(parser: LootParser, json: std.json.Cursor, item: str) -> LootFunction
+fails { std.json.Bad, UnsupportedLoot } {
+    let class = ItemClass.of(item)
+    let enchantments: Vec<Enchantment> = Vec.new()
+    let options = first_field(json, "options", "enchantments")?
+    if options is .Some(list) {
+        let text = list.raw()?
+        for at in items_of(text, Span { from: 0, to: text.len() })? {
+            let option = value_at(text, at)
+            let id = option.as_str()?
+            if id.starts_with("#") {
+                enchantments.append_copy(parser.tagged_enchantments(id, class, true)?)
+            } else {
+                enchantments.push(parse_enchantment(id)?)
+            }
+        }
+    } else {
+        // Without options, the enchantments are those of an enchanting table since 1.21.9.
+        let has_treasure = parser.version < Version.V1_21_9 && json.bool_or("treasure", true)?
+        enchantments = loot_enchantments(parser.version, class, true, has_treasure)
+    }
+    if enchantments.is_empty() { fail UnsupportedLoot { reason: "no enchantment for $item" } }
+    .EnchantRandomly(enchantments)
+}
+
+priv fn LootParser.parse_enchant_with_levels(parser: LootParser, json: std.json.Cursor, item: str) -> LootFunction
+fails { std.json.Bad, UnsupportedLoot } {
+    let class = ItemClass.of(item)
+    let levels = IntRange.parse(json.field("levels")?)?
+    let enchantments: Vec<Enchantment> = match json.opt_str("options")? {
+        .Some(tag) => parser.tagged_enchantments(tag, class, false)?
+        .None => loot_enchantments(parser.version, class, false, json.bool_or("treasure", false)?)
+    }
+    let spread = enchantability(item) / 4 + 1
+    let offers = enchantment_offers(enchantments, LevelledEnchanting.level_min(levels), LevelledEnchanting.level_max(levels, spread), parser.version)
+    .EnchantWithLevels(LevelledEnchanting { levels, spread, offers })
+}
+
+priv fn LootParser.tagged_enchantments(parser: LootParser, tag: str, class: ItemClass, is_forced: bool) -> Vec<Enchantment>
+fails { UnsupportedLoot } {
+    let has_treasure = match tag {
+        "#minecraft:on_random_loot" => true
+        "#minecraft:non_treasure" | "#minecraft:in_enchanting_table" => false
+        _ => fail UnsupportedLoot { reason: "enchantment tag $tag" }
+    }
+    loot_enchantments(parser.version, class, is_forced, has_treasure)
+}
+
+/// A number, or an object with the bounds of a uniform choice.
+priv fn IntRange.parse(json: std.json.Cursor) -> IntRange fails { std.json.Bad, UnsupportedLoot } {
+    if json.kind()? == std.json.Kind.Number {
+        let value = IntRange.parse_number(json.as_f64()?)?
+        return IntRange { min: value, max: value }
+    }
+    let kind = json.str_or("type", "uniform")?
+    if without_namespace(kind) != "uniform" { fail UnsupportedLoot { reason: "number provider $kind" } }
+    IntRange {
+        min: IntRange.parse_number(json.field("min")?.as_f64()?)?
+        max: IntRange.parse_number(json.field("max")?.as_f64()?)?
+    }
+}
+
+priv fn IntRange.parse_number(value: f64) -> i32 fails { UnsupportedLoot } {
+    // The first comparison is also false for NaN.
+    if value >= 0.0 && value <= NUMBER_MAX { return value.to_i32() }
+    fail UnsupportedLoot { reason: "number out of range" }
+}

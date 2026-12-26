@@ -1,0 +1,6 @@
+/// `xoroshiro_jumps`: calculates the matrices in `tables/xoroshiro_jumps.blood`.
+Package {
+    name: "xoroshiro_jumps"
+    entry: "xoroshiro_jumps.main"
+    caps: [.Env, .Fs, .Stdio]
+}

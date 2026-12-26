@@ -1,0 +1,211 @@
+/// The fossils of deserts and swamps, from 1.13 on.
+namespace cubiomes
+
+@derive(Copy, Eq)
+pub enum FossilKind { Diamond, Coal }
+
+pub struct OverworldFossil {
+    pub kind: FossilKind
+    /// The position of the template, or the lowest corner of the chunk if `shape` is `None`.
+    pub pos: Pos3
+    /// Not known up to 1.15, where the shape depends on random numbers that chunks share.
+    pub shape: Option<FossilShape>
+}
+
+@derive(Copy)
+pub struct FossilShape {
+    /// Clockwise quarter turns.
+    pub rotation: i32
+    pub template: i32
+    /// The size in blocks after the rotation.
+    pub size: Pos3
+    /// The blocks of coal or diamond ore among the bones.
+    pub ore_count: i32
+}
+
+@derive(Copy)
+priv struct FossilTemplate { size: Pos3, bone_count: i32, ore_places: i32 }
+
+// The four spines, then the four skulls. The ore overlay of the third spine has seven blocks more
+// than its bones.
+priv const FOSSIL_TEMPLATES: [FossilTemplate; 8] = [
+    FossilTemplate { size: Pos3 { x: 3, y: 3, z: 13 }, bone_count: 37, ore_places: 37 }
+    FossilTemplate { size: Pos3 { x: 5, y: 4, z: 13 }, bone_count: 61, ore_places: 61 }
+    FossilTemplate { size: Pos3 { x: 7, y: 4, z: 13 }, bone_count: 97, ore_places: 104 }
+    FossilTemplate { size: Pos3 { x: 9, y: 5, z: 13 }, bone_count: 121, ore_places: 121 }
+    FossilTemplate { size: Pos3 { x: 6, y: 5, z: 7 }, bone_count: 86, ore_places: 86 }
+    FossilTemplate { size: Pos3 { x: 7, y: 5, z: 5 }, bone_count: 75, ore_places: 75 }
+    FossilTemplate { size: Pos3 { x: 5, y: 4, z: 5 }, bone_count: 58, ore_places: 58 }
+    FossilTemplate { size: Pos3 { x: 4, y: 4, z: 4 }, bone_count: 32, ore_places: 32 }
+]
+
+/// The salt of a fossil, or `None` if the version or the biome does not have it. The biome only
+/// matters in 1.16 and 1.17, where it is the one at cell `(4 * chunk_x + 2, 2, 4 * chunk_z + 2)`.
+pub fn overworld_fossil_salt(kind: FossilKind, version: Version, biome: i32) -> Option<StructureSalt> {
+    if version < Version.V1_13 { return .None }
+    if version >= Version.V1_18 {
+        return .Some(StructureSalt { generation_step: 3, decorator_index: if kind == FossilKind.Coal { 0 } else { 1 } })
+    }
+    if kind == FossilKind.Diamond { return .None }
+    if version <= Version.V1_15 { return .Some(StructureSalt { generation_step: 5, decorator_index: 0 }) }
+    match biome {
+        Biome.DESERT | Biome.SWAMP => .Some(StructureSalt { generation_step: 3, decorator_index: 2 })
+        Biome.SWAMP_HILLS => .Some(StructureSalt { generation_step: 3, decorator_index: 3 })
+        _ => .None
+    }
+}
+
+/// The fossil of a kind that generates in a chunk of the Overworld, if any. Caves and other
+/// features, which can change the heights of the ground, are not considered.
+@overflow(wrap)
+pub fn TerrainNoise.overworld_fossil(noise: TerrainNoise, kind: FossilKind, chunk_x: i32, chunk_z: i32) -> Option<OverworldFossil> {
+    let version = noise.generator.version
+    if noise.generator.dimension != Dimension.Overworld { return .None }
+    let is_legacy = version <= Version.V1_17
+    let biome = if is_legacy { legacy_fossil_biome(noise.generator, chunk_x, chunk_z) } else { Biome.NONE }
+    let salt = overworld_fossil_salt(kind, version, biome)?
+    let random_kind: RandomKind = if is_legacy { .Java } else { .XoroshiroJava }
+    let corner = Pos3 { x: chunk_x * 16, y: 0, z: chunk_z * 16 }
+    let random = RandomSource.new(random_kind, salt.seed(population_seed(version, noise.generator.seed, corner.x, corner.z)))
+    if random.next_float() >= 1.0 / 64.0 { return .None }
+
+    if is_legacy {
+        if !is_fossil_biome(version, biome) { return .None }
+        if version <= Version.V1_15 { return .Some(OverworldFossil { kind, pos: corner, shape: .None }) }
+        return noise.place_fossil(kind, corner, mut random)
+    }
+    let x = corner.x + random.next_int(16)
+    let z = corner.z + random.next_int(16)
+    let y = if kind == FossilKind.Coal { random.next_int(320) } else { random.next_int_between(-64, -8) }
+    if !is_fossil_biome(version, noise.generator.biome_at(1, x, y, z)) { return .None }
+    noise.place_fossil(kind, Pos3 { x, y, z }, mut random)
+}
+
+/// The biome that decides whether a chunk has a fossil, up to 1.17.
+@overflow(wrap)
+priv fn legacy_fossil_biome(generator: Generator, chunk_x: i32, chunk_z: i32) -> i32 {
+    if generator.version <= Version.V1_13 { return generator.biome_at(1, chunk_x * 16 + 16, 0, chunk_z * 16 + 16) }
+    if generator.version <= Version.V1_15 { return generator.biome_at(1, chunk_x * 16 + 8, 8, chunk_z * 16 + 8) }
+    generator.biome_at(4, chunk_x * 4 + 2, 2, chunk_z * 4 + 2)
+}
+
+priv fn is_fossil_biome(version: Version, biome: i32) -> bool {
+    match biome {
+        Biome.DESERT | Biome.SWAMP => true
+        Biome.DESERT_HILLS | Biome.DESERT_LAKES => version <= Version.V1_15
+        Biome.SWAMP_HILLS => version <= Version.V1_17
+        Biome.MANGROVE_SWAMP => version >= Version.V1_19_2
+        _ => false
+    }
+}
+
+/// Buries a fossil below the lowest ground above it. `origin` is the corner of the chunk up to
+/// 1.17. Later it is the position that the game drew, and the fossil is at most as high as that.
+@overflow(wrap)
+priv fn TerrainNoise.place_fossil(noise: TerrainNoise, kind: FossilKind, origin: Pos3, mut random: RandomSource) -> Option<OverworldFossil> {
+    let version = noise.generator.version
+    let is_legacy = version <= Version.V1_17
+    let rotation = random.next_int(4)
+    let index = random.next_int(8)
+    let template = FOSSIL_TEMPLATES[index.to_u64()]
+    let size = if rotation % 2 == 1 { Pos3 { x: template.size.z, y: template.size.y, z: template.size.x } } else { template.size }
+    let x = origin.x + if is_legacy { random.next_int(16 - size.x) } else { -(size.x / 2) }
+    let z = origin.z + if is_legacy { random.next_int(16 - size.z) } else { -(size.z / 2) }
+    let depth = 15 + random.next_int(10)
+    let y_lowest = noise.y_min() + 10
+
+    let terrain = FossilTerrain { cell_x: x >> 2, cell_z: z >> 2, density: Vec.filled(25 * FOSSIL_COLUMN_LEN, 0.0) }
+    let ground = if is_legacy { 256 } else { origin.y }
+    for column_x in x..x + size.x {
+        for column_z in z..z + size.z {
+            if ground <= y_lowest + depth { break }
+            ground = terrain.ground_height(noise, column_x, column_z, y_lowest + depth, ground)
+        }
+    }
+    let y = std.num.max(ground - depth, y_lowest)
+    if version >= Version.V1_17 && terrain.open_corners(noise, Pos3 { x, y, z }, size) > 4 { return .None }
+
+    // The decay of the bones, and the choices of the two palettes.
+    random.skip((template.bone_count + 2).to_u64())
+    let ore_count: i32 = 0
+    for _ in 0..template.ore_places { if random.next_float() <= 0.1 { ore_count += 1 } }
+    let pos = Pos3 {
+        x: if rotation == 1 || rotation == 2 { x + size.x - 1 } else { x }
+        y
+        z: if rotation >= 2 { z + size.z - 1 } else { z }
+    }
+    .Some(OverworldFossil { kind, pos, shape: .Some(FossilShape { rotation, template: index, size, ore_count }) })
+}
+
+priv const FOSSIL_COLUMN_LEN: u64 = 49
+
+/// The terrain density around a fossil, sampled as it is needed. A template is at most 13 blocks
+/// wide, so it touches at most 5 columns of cells along each axis.
+priv struct FossilTerrain {
+    cell_x: i32
+    cell_z: i32
+    /// The heights that each column has, as bits.
+    sampled: [u64; 25] = [0; 25]
+    density: Vec<f64>
+}
+
+/// Makes the heights `first..=last` of a column available, and returns where the column begins.
+priv fn FossilTerrain.load_column(mut terrain: FossilTerrain, noise: TerrainNoise, x: i32, z: i32, first: u64, last: u64) -> u64
+    requires first <= last requires last < FOSSIL_COLUMN_LEN {
+    let column = (x * 5 + z).to_u64()
+    let start = column * FOSSIL_COLUMN_LEN
+    let low = first
+    while low <= last && (terrain.sampled[column] >> low) & 1 == 1 { low += 1 }
+    if low > last { return start }
+    noise.sample_column(mut terrain.density[start + low..start + last + 1], terrain.cell_x + x, terrain.cell_z + z, low.to_i32())
+    for y in low..=last { terrain.sampled[column] = terrain.sampled[column] | 1 << y }
+    start
+}
+
+/// Whether the terrain has a solid block at a block position.
+priv fn FossilTerrain.is_solid(mut terrain: FossilTerrain, noise: TerrainNoise, x: i32, y: i32, z: i32) -> bool {
+    let cell_x = (x >> 2) - terrain.cell_x
+    let cell_z = (z >> 2) - terrain.cell_z
+    let bottom = ((y - noise.y_min()) >> 3).to_u64()
+    let part_x = (x & 3).to_f64() / 4.0
+    let part_y = (y & 7).to_f64() / 8.0
+    let part_z = (z & 3).to_f64() / 4.0
+    // Corners without weight are not sampled.
+    let top = if y & 7 == 0 { bottom } else { bottom + 1 }
+    let next_x = if x & 3 == 0 { cell_x } else { cell_x + 1 }
+    let next_z = if z & 3 == 0 { cell_z } else { cell_z + 1 }
+    let c00 = terrain.load_column(noise, cell_x, cell_z, bottom, top)
+    let c10 = terrain.load_column(noise, next_x, cell_z, bottom, top)
+    let c01 = terrain.load_column(noise, cell_x, next_z, bottom, top)
+    let c11 = terrain.load_column(noise, next_x, next_z, bottom, top)
+    let d = terrain.density
+    // The order of the interpolation matters for the last bits of the result.
+    if noise.generator.version <= Version.V1_17 {
+        return lerp3(part_y, part_x, part_z, d[c00 + bottom], d[c00 + top], d[c10 + bottom], d[c10 + top], d[c01 + bottom], d[c01 + top], d[c11 + bottom], d[c11 + top]) > 0.0
+    }
+    lerp3(part_x, part_y, part_z, d[c00 + bottom], d[c10 + bottom], d[c00 + top], d[c10 + top], d[c01 + bottom], d[c11 + bottom], d[c01 + top], d[c11 + top]) > 0.0
+}
+
+/// The height of the ground in a column of blocks, limited to `y_min..=y_max`.
+priv fn FossilTerrain.ground_height(mut terrain: FossilTerrain, noise: TerrainNoise, x: i32, z: i32, y_min: i32, y_max: i32) -> i32 {
+    if terrain.is_solid(noise, x, y_max - 1, z) { return y_max }
+    let world_top = if noise.generator.version <= Version.V1_17 { 256 } else { 320 }
+    for y in y_max..world_top { if terrain.is_solid(noise, x, y, z) { return y_max } }
+    let y = y_max - 1
+    while y > y_min {
+        y -= 1
+        if terrain.is_solid(noise, x, y, z) { return y + 1 }
+    }
+    y_min
+}
+
+/// The number of corners of a box that are not in solid ground.
+priv fn FossilTerrain.open_corners(mut terrain: FossilTerrain, noise: TerrainNoise, corner: Pos3, size: Pos3) -> i32 {
+    let count: i32 = 0
+    for x in [corner.x, corner.x + size.x - 1] {
+        for y in [corner.y, corner.y + size.y - 1] {
+            for z in [corner.z, corner.z + size.z - 1] { if !terrain.is_solid(noise, x, y, z) { count += 1 } }
+        }
+    }
+    count
+}

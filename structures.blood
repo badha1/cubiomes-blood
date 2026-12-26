@@ -1,0 +1,459 @@
+/// Where structures attempt to generate.
+///
+/// Minecraft divides the world into a grid of regions, usually 32x32 chunks, and makes one
+/// generation attempt for each structure type somewhere in each region. The position depends on the
+/// structure type, the region and the lower 48 bits of the world seed. The dependency on the region
+/// is linear, so the structures of a world move by `(x, z)` regions if its seed changes by
+/// `-x * 341873128712 - z * 132897987541`; see `move_structure`.
+///
+/// Seed 1 at region (0, 0) is the world seed plus a constant for the structure type, its salt. Some
+/// structure types therefore share their quad bases, offset by the difference between the salts.
+namespace cubiomes
+
+/// A horizontal position in blocks, chunks or cells.
+@derive(Copy, Eq)
+pub struct Pos {
+    pub x: i32 = 0
+    pub z: i32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Pos3 {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum StructureKind {
+    /// The shared attempts of temples, huts and igloos before 1.13.
+    Feature
+    DesertPyramid
+    JungleTemple
+    SwampHut
+    Igloo
+    Village
+    OceanRuin
+    Shipwreck
+    Monument
+    Mansion
+    Outpost
+    RuinedPortal
+    RuinedPortalNether
+    AncientCity
+    Treasure
+    Mineshaft
+    DesertWell
+    Geode
+    Fortress
+    Bastion
+    NetherFossil
+    EndCity
+    EndGateway
+    EndIsland
+    TrailRuins
+    TrialChambers
+    AbandonedCamp
+    /// Strongholds are placed in rings; see `StrongholdFinder`.
+    Stronghold
+}
+
+/// The chance that a decorator feature is attempted in a chunk.
+@derive(Copy)
+pub enum Rarity {
+    /// The structure is placed on a grid instead.
+    Grid
+    OneIn(i32)
+    Chance(f32)
+}
+
+/// The placement of a structure type in one version.
+@derive(Copy)
+pub struct StructureConfig {
+    pub salt: i32
+    /// The side of a region in chunks.
+    pub region_size: i32 = 1
+    /// The attempt is made in the first `chunk_range` chunks of the region, on both axes.
+    pub chunk_range: i32 = 1
+    pub dimension: Dimension = Dimension.Overworld
+    pub rarity: Rarity = Rarity.Grid
+}
+
+/// The placement of a structure type, or `None` if the version does not have it or if its
+/// placement cannot be predicted there.
+pub fn StructureConfig.of(kind: StructureKind, version: Version) -> Option<StructureConfig> {
+    if version < structure_added(kind)? { return .None }
+    if kind == StructureKind.Feature && version > Version.V1_12 { return .None }
+    match structure_dimension(kind) {
+        .Overworld => overworld_config(kind, version)
+        .Nether => .Some(nether_config(kind, version))
+        .End => .Some(end_config(kind, version))
+    }
+}
+
+/// The dimension that a structure type generates in.
+pub fn structure_dimension(kind: StructureKind) -> Dimension {
+    match kind {
+        .RuinedPortalNether | .Fortress | .Bastion | .NetherFossil => .Nether
+        .EndCity | .EndGateway | .EndIsland => .End
+        _ => .Overworld
+    }
+}
+
+/// The first version with a supported placement of the structure type.
+///
+/// The game had desert wells from 1.2 and gateways from 1.11, but before 1.13 the random source of
+/// a decorator depends on everything that was generated before it.
+priv fn structure_added(kind: StructureKind) -> Option<Version> {
+    let version: Version = match kind {
+        .Stronghold => { return .None }
+        .Feature => .B1_7
+        .Village | .Mineshaft => .B1_8
+        .Fortress => .V1_0
+        .DesertPyramid | .JungleTemple => .V1_3
+        .SwampHut => .V1_4
+        .Monument => .V1_8
+        .Igloo | .EndCity => .V1_9
+        .Mansion => .V1_11
+        .OceanRuin | .Shipwreck | .Treasure | .DesertWell | .EndGateway | .EndIsland => .V1_13
+        .Outpost => .V1_14
+        .RuinedPortal | .RuinedPortalNether | .Bastion | .NetherFossil => .V1_16_1
+        .Geode => .V1_17
+        .AncientCity => .V1_19_2
+        .TrailRuins => .V1_20
+        .TrialChambers => .V1_21_1
+        .AbandonedCamp => .V26_3
+    }
+    .Some(version)
+}
+
+priv fn overworld_config(kind: StructureKind, version: Version) -> Option<StructureConfig> {
+    // Temples, huts and igloos shared one seed until 1.13 gave each type its own.
+    let separate = version >= Version.V1_13
+    let config = match kind {
+        .Feature | .DesertPyramid => grid_config(14357617, 32, 24)
+        .Igloo => grid_config(if separate { 14357618 } else { 14357617 }, 32, 24)
+        .JungleTemple => grid_config(if separate { 14357619 } else { 14357617 }, 32, 24)
+        .SwampHut => grid_config(if separate { 14357620 } else { 14357617 }, 32, 24)
+        .Outpost => grid_config(165745296, 32, 24)
+        .Village => if version <= Version.V1_17 { grid_config(10387312, 32, 24) } else { grid_config(10387312, 34, 26) }
+        .OceanRuin => if version <= Version.V1_15 { grid_config(14357621, 16, 8) } else { grid_config(14357621, 20, 12) }
+        .Shipwreck => if version <= Version.V1_15 { grid_config(165745295, 16, 8) } else { grid_config(165745295, 24, 20) }
+        .Monument => grid_config(10387313, 32, 27)
+        .Mansion => grid_config(10387319, 80, 60)
+        .RuinedPortal => grid_config(34222645, 40, 25)
+        .AncientCity => grid_config(20083232, 24, 16)
+        .TrailRuins => grid_config(83469867, 34, 26)
+        .TrialChambers => grid_config(94251327, 34, 22)
+        .AbandonedCamp => grid_config(91231127, 37, 29)
+        .Treasure => grid_config(10387320, 1, 1)
+        .Mineshaft => grid_config(0, 1, 1)
+        .DesertWell => {
+            let salt = if version <= Version.V1_15 { 30010 } else if version <= Version.V1_17 { 40013 } else { 40002 }
+            StructureConfig { salt, rarity: Rarity.Chance(1.0 / 1000.0) }
+        }
+        .Geode => StructureConfig { salt: if version <= Version.V1_17 { 20000 } else { 20002 }, rarity: Rarity.Chance(1.0 / 24.0) }
+        _ => { return .None }
+    }
+    .Some(config)
+}
+
+priv fn grid_config(salt: i32, region_size: i32, chunk_range: i32) -> StructureConfig {
+    StructureConfig { salt, region_size, chunk_range }
+}
+
+priv fn nether_config(kind: StructureKind, version: Version) -> StructureConfig {
+    let config = match kind {
+        .RuinedPortalNether => if version <= Version.V1_17 { grid_config(34222645, 25, 15) } else { grid_config(34222645, 40, 25) }
+        .Fortress => if version <= Version.V1_15 { grid_config(0, 16, 8) } else { grid_config(30084232, 27, 23) }
+        .Bastion => grid_config(30084232, 27, 23)
+        _ => grid_config(14357921, 2, 1)
+    }
+    config.dimension = Dimension.Nether
+    config
+}
+
+priv fn end_config(kind: StructureKind, version: Version) -> StructureConfig {
+    let config = match kind {
+        .EndCity => grid_config(10387313, 20, 9)
+        .EndGateway => if version <= Version.V1_16 {
+            StructureConfig { salt: if version <= Version.V1_15 { 30000 } else { 40013 }, rarity: Rarity.OneIn(700) }
+        } else {
+            StructureConfig { salt: if version <= Version.V1_17 { 40013 } else { 40000 }, rarity: Rarity.Chance(1.0 / 700.0) }
+        }
+        _ => StructureConfig { salt: 0, rarity: if version <= Version.V1_16 { Rarity.OneIn(14) } else { Rarity.Chance(1.0 / 14.0) } }
+    }
+    config.dimension = Dimension.End
+    config
+}
+
+// ── Seeds ──────────────────────────────────────────────────────────────────────
+
+/// The part of a region's seed that depends on its position.
+@inline @overflow(wrap)
+priv fn region_offset(region_x: i32, region_z: i32) -> u64 {
+    region_x.to_u64() * 341873128712 + region_z.to_u64() * 132897987541
+}
+
+/// Transposes a base seed so that its structures move by the given number of regions.
+@inline @overflow(wrap)
+pub fn move_structure(base_seed: u64, regions_x: i32, regions_z: i32) -> u64 {
+    (base_seed - region_offset(regions_x, regions_z)) & 0xffffffffffff
+}
+
+/// The generator that outposts, and Fortresses before 1.16, use for their attempt in a chunk.
+@overflow(wrap)
+pub fn attempt_random(seed: u64, chunk_x: i32, chunk_z: i32) -> JavaRandom {
+    let r = JavaRandom.new(seed ^ (chunk_x >> 4).to_u64() ^ ((chunk_z >> 4).to_u64() << 4))
+    let _ = r.next(31)
+    r
+}
+
+/// The generator of a chunk for caves, ravines, mineshafts and nearly all other structures.
+@overflow(wrap)
+pub fn chunk_random(world_seed: u64, chunk_x: i32, chunk_z: i32) -> JavaRandom {
+    let r = JavaRandom.new(world_seed)
+    let x = r.next_long() * chunk_x.to_u64()
+    let z = r.next_long() * chunk_z.to_u64()
+    JavaRandom.new(x ^ z ^ world_seed)
+}
+
+/// The seed that the decorators of a chunk are derived from. `block_x` and `block_z` are the
+/// chunk's origin.
+@overflow(wrap)
+pub fn population_seed(version: Version, world_seed: u64, block_x: i32, block_z: i32) -> u64 {
+    let a: u64 = 0
+    let b: u64 = 0
+    if version >= Version.V1_18 {
+        let xr = Xoroshiro.new(world_seed)
+        a = xr.next_long_java()
+        b = xr.next_long_java()
+    } else {
+        let r = JavaRandom.new(world_seed)
+        a = r.next_long()
+        b = r.next_long()
+    }
+    if version >= Version.V1_13 {
+        a = a | 1
+        b = b | 1
+    } else {
+        a = (a.to_i64() / 2 * 2 + 1).to_u64()
+        b = (b.to_i64() / 2 * 2 + 1).to_u64()
+    }
+    (block_x.to_u64() * a + block_z.to_u64() * b) ^ world_seed
+}
+
+/// The seed that structures use without a call to the terrain's random source.
+@inline @overflow(wrap)
+pub fn shadow_seed(seed: u64) -> u64 { 11066951453180645397 - seed }
+
+@overflow(wrap)
+pub fn is_slime_chunk(seed: u64, chunk_x: i32, chunk_z: i32) -> bool {
+    let mixed = seed
+    mixed += (chunk_x * 0x5ac0db).to_u64()
+    mixed += (chunk_x * chunk_x * 0x4c1906).to_u64()
+    mixed += (chunk_z * 0x5f24f).to_u64()
+    mixed += (chunk_z * chunk_z).to_u64() * 0x4307a7
+    let r = JavaRandom.new(mixed ^ 0x3ad8025f)
+    r.next_int(10) == 0
+}
+
+// ── Attempts on a grid ─────────────────────────────────────────────────────────
+
+/// The chunk of the attempt within its region, for the small structures. Every chunk in the range
+/// is equally likely.
+@inline @overflow(wrap)
+pub fn StructureConfig.feature_chunk(config: StructureConfig, seed: u64, region_x: i32, region_z: i32) -> Pos {
+    let r = JavaRandom.new(seed + region_offset(region_x, region_z) + config.salt.to_u64())
+    Pos { x: feature_chunk_axis(mut r, config.chunk_range), z: feature_chunk_axis(mut r, config.chunk_range) }
+}
+
+/// `JavaRandom.next_int` without its redraw, which none of the chunk ranges can cause in practice.
+@inline @overflow(wrap)
+priv fn feature_chunk_axis(mut r: JavaRandom, range: i32) -> i32 {
+    let bits = r.next(31)
+    if range & (range - 1) == 0 { return ((range.to_u64() * bits.to_u64()) >> 31).to_i32() }
+    bits % range
+}
+
+/// The chunk of the attempt within its region, for monuments, mansions and End cities. The middle
+/// of the range is the most likely.
+@inline @overflow(wrap)
+pub fn StructureConfig.large_chunk(config: StructureConfig, seed: u64, region_x: i32, region_z: i32) -> Pos {
+    let r = JavaRandom.new(seed + region_offset(region_x, region_z) + config.salt.to_u64())
+    let x = r.next(31) % config.chunk_range + r.next(31) % config.chunk_range
+    let z = r.next(31) % config.chunk_range + r.next(31) % config.chunk_range
+    Pos { x: x >> 1, z: z >> 1 }
+}
+
+/// The block position of a chunk in a region.
+@inline @overflow(wrap)
+priv fn StructureConfig.block_in_region(config: StructureConfig, chunk: Pos, region_x: i32, region_z: i32) -> Pos {
+    Pos { x: (region_x * config.region_size + chunk.x) << 4, z: (region_z * config.region_size + chunk.z) << 4 }
+}
+
+@inline
+pub fn StructureConfig.feature_pos(config: StructureConfig, seed: u64, region_x: i32, region_z: i32) -> Pos {
+    config.block_in_region(config.feature_chunk(seed, region_x, region_z), region_x, region_z)
+}
+
+@inline
+pub fn StructureConfig.large_pos(config: StructureConfig, seed: u64, region_x: i32, region_z: i32) -> Pos {
+    config.block_in_region(config.large_chunk(seed, region_x, region_z), region_x, region_z)
+}
+
+/// The block position of the generation attempt in a region, or `None` if there is no attempt there.
+///
+/// Whether the structure generates also depends on the biomes; see `is_viable_structure`. Only the
+/// lower 48 bits of the seed matter, except for decorators from 1.18 on. Decorators, treasures and
+/// mineshafts have regions of one chunk.
+pub fn structure_attempt(kind: StructureKind, version: Version, seed: u64, region_x: i32, region_z: i32) -> Option<Pos> {
+    StructureConfig.of(kind, version)?.attempt(kind, version, seed, region_x, region_z)
+}
+
+/// Like `structure_attempt`, for a configuration that can differ from the game's, for example in
+/// its salt.
+@overflow(wrap)
+pub fn StructureConfig.attempt(config: StructureConfig, kind: StructureKind, version: Version, seed: u64, region_x: i32, region_z: i32) -> Option<Pos> {
+    match kind {
+        // Every region has a fossil attempt in its first chunk.
+        .NetherFossil => .Some(Pos { x: region_x << 5, z: region_z << 5 })
+        .Monument | .Mansion => .Some(config.large_pos(seed, region_x, region_z))
+        .EndCity => {
+            let pos = config.large_pos(seed, region_x, region_z)
+            let x = pos.x.to_i64()
+            let z = pos.z.to_i64()
+            if x * x + z * z >= 1008 * 1008 { .Some(pos) } else { .None }
+        }
+        .Outpost => {
+            let pos = config.feature_pos(seed, region_x, region_z)
+            let r = attempt_random(seed, pos.x >> 4, pos.z >> 4)
+            if r.next_int(5) == 0 { .Some(pos) } else { .None }
+        }
+        .Treasure => {
+            let r = JavaRandom.new(seed + region_offset(region_x, region_z) + config.salt.to_u64())
+            if r.next_float().to_f64() < 0.01 { .Some(Pos { x: region_x * 16 + 9, z: region_z * 16 + 9 }) } else { .None }
+        }
+        .Mineshaft => {
+            if MineshaftFinder.new(version, seed).starts_at(region_x, region_z) { .Some(Pos { x: region_x * 16, z: region_z * 16 }) } else { .None }
+        }
+        .Fortress => config.fortress_attempt(version, seed, region_x, region_z)
+        .Bastion => config.bastion_attempt(version, seed, region_x, region_z)
+        .EndGateway | .EndIsland | .DesertWell | .Geode => config.decorator_attempt(version, seed, region_x, region_z)
+        _ => .Some(config.feature_pos(seed, region_x, region_z))
+    }
+}
+
+@overflow(wrap)
+priv fn StructureConfig.fortress_attempt(config: StructureConfig, version: Version, seed: u64, region_x: i32, region_z: i32) -> Option<Pos> {
+    // From 1.18 on, a Fortress generates where the biomes don't allow a Bastion.
+    if version >= Version.V1_18 { return .Some(config.feature_pos(seed, region_x, region_z)) }
+    if version >= Version.V1_16_1 {
+        let r = JavaRandom.new(seed + region_offset(region_x, region_z) + config.salt.to_u64())
+        let pos = config.next_feature_pos(mut r, region_x, region_z)
+        return if r.next_int(5) < 2 { .Some(pos) } else { .None }
+    }
+    let r = attempt_random(seed, region_x * 16, region_z * 16)
+    if r.next_int(3) != 0 { return .None }
+    let x = (region_x * 16 + r.next_int(8) + 4) * 16
+    let z = (region_z * 16 + r.next_int(8) + 4) * 16
+    .Some(Pos { x, z })
+}
+
+@overflow(wrap)
+priv fn StructureConfig.bastion_attempt(config: StructureConfig, version: Version, seed: u64, region_x: i32, region_z: i32) -> Option<Pos> {
+    let pos = Pos {}
+    let r = JavaRandom {}
+    if version >= Version.V1_18 {
+        pos = config.feature_pos(seed, region_x, region_z)
+        r = chunk_random(seed, pos.x >> 4, pos.z >> 4)
+    } else {
+        r = JavaRandom.new(seed + region_offset(region_x, region_z) + config.salt.to_u64())
+        pos = config.next_feature_pos(mut r, region_x, region_z)
+    }
+    if r.next_int(5) >= 2 { .Some(pos) } else { .None }
+}
+
+/// Draws the position of a small structure from a generator that is used further afterwards.
+priv fn StructureConfig.next_feature_pos(config: StructureConfig, mut r: JavaRandom, region_x: i32, region_z: i32) -> Pos {
+    let chunk = Pos { x: r.next_int(config.chunk_range), z: r.next_int(config.chunk_range) }
+    config.block_in_region(chunk, region_x, region_z)
+}
+
+@overflow(wrap)
+priv fn StructureConfig.decorator_attempt(config: StructureConfig, version: Version, seed: u64, chunk_x: i32, chunk_z: i32) -> Option<Pos> {
+    let x = chunk_x * 16
+    let z = chunk_z * 16
+    let salted = population_seed(version, seed, x, z) + config.salt.to_u64()
+    if version >= Version.V1_18 {
+        let xr = Xoroshiro.new(salted)
+        if !config.rarity.allows_xoroshiro(mut xr) { return .None }
+        return .Some(Pos { x: x + xr.next_int_java(16), z: z + xr.next_int_java(16) })
+    }
+    let r = JavaRandom.new(salted)
+    if !config.rarity.allows_java(mut r) { return .None }
+    .Some(Pos { x: x + r.next_int(16), z: z + r.next_int(16) })
+}
+
+pub fn Rarity.allows_java(rarity: Rarity, mut r: JavaRandom) -> bool {
+    match rarity {
+        .Grid => true
+        .OneIn(count) => r.next_int(count) == 0
+        .Chance(chance) => r.next_float() < chance
+    }
+}
+
+pub fn Rarity.allows_xoroshiro(rarity: Rarity, mut xr: Xoroshiro) -> bool {
+    match rarity {
+        .Grid => true
+        .OneIn(count) => xr.next_int_java(count) == 0
+        .Chance(chance) => xr.next_float() < chance
+    }
+}
+
+// ── Mineshafts ─────────────────────────────────────────────────────────────────
+
+/// Finds the chunks where mineshafts start.
+@derive(Copy)
+pub struct MineshaftFinder {
+    priv version: Version
+    priv seed: u64
+    priv multiplier_x: u64
+    priv multiplier_z: u64
+}
+
+pub fn MineshaftFinder.new(version: Version, seed: u64) -> MineshaftFinder {
+    let r = JavaRandom.new(seed)
+    MineshaftFinder { version, seed, multiplier_x: r.next_long(), multiplier_z: r.next_long() }
+}
+
+@overflow(wrap)
+pub fn MineshaftFinder.starts_at(finder: MineshaftFinder, chunk_x: i32, chunk_z: i32) -> bool {
+    let r = JavaRandom.new((chunk_x.to_u64() * finder.multiplier_x) ^ finder.seed ^ (chunk_z.to_u64() * finder.multiplier_z))
+    let version = finder.version
+    if version >= Version.V1_13 { return r.next_double() < 0.004 }
+
+    let _ = r.next(32)
+    let is_start = if version == Version.B1_8 {
+        r.next_int(80) == 0
+    } else if version < Version.V1_4 {
+        r.next_int(100) == 0
+    } else {
+        r.next_double() < (if version < Version.V1_7 { 0.01 } else { 0.004 })
+    }
+    if !is_start { return false }
+    // Mineshafts used to be rarer near the origin.
+    let distance = std.num.max(std.num.max(chunk_x, -chunk_x), std.num.max(chunk_z, -chunk_z))
+    distance >= 80 || r.next_int(80) < distance
+}
+
+/// Appends the origins of the mineshafts in the chunks from `first` to `last`, both included.
+@overflow(wrap)
+pub fn mineshafts_in(version: Version, seed: u64, first: Pos, last: Pos, mut out: Vec<Pos>) {
+    let finder = MineshaftFinder.new(version, seed)
+    for x in first.x..=last.x {
+        for z in first.z..=last.z {
+            if finder.starts_at(x, z) { out.push(Pos { x: x * 16, z: z * 16 }) }
+        }
+    }
+}

@@ -1,0 +1,7 @@
+/// `biome_tree`: turns a dump of the game's biome search tree into one of `tables/btree*.blood`.
+Package {
+    name: "biome_tree"
+    entry: "biome_tree.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "cubiomes" }]
+}

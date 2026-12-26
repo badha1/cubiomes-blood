@@ -1,0 +1,598 @@
+/// Searches for areas with certain biomes, and for the biomes of an area.
+namespace cubiomes
+
+// ── Does an area have the biomes? ──────────────────────────────────────────────
+
+/// Whether the biomes of an area meet the requirements of a filter. It stops as early as it can.
+///
+/// The version of the filter's biomes and its ocean option have to be those of the generator. From
+/// 1.18 on, and in the Nether and the End, an approximate filter only makes it check a part of the
+/// area. For the layered versions, call `LayerStack.may_have_biomes` before seeding the generator to
+/// save more time.
+pub fn Generator.has_biomes(generator: Generator, range: Range, filter: BiomeFilter) -> bool
+    requires range.size_x > 0 requires range.size_z > 0 requires range.size_y > 0 {
+    let is_overworld = generator.dimension == Dimension.Overworld
+    if is_overworld {
+        // The Overworld has no vertical variation up to 1.17.
+        let plane = range
+        plane.size_y = 1
+        if generator.overworld is .Layered(_) {
+            let ids = generator.buffer(plane)
+            return generator.generate_filtered(mut ids, plane, filter)
+        }
+        if generator.version <= Version.B1_7 {
+            let ids = generator.buffer(plane)
+            generator.generate(mut ids, plane)
+            return filter.matches(BiomeSet.of(ids[0..plane.len()]))
+        }
+    }
+    generator.has_biomes_sampled(range, filter)
+}
+
+/// Generates an area of a layered version if its biomes meet the requirements. Otherwise the
+/// content of `out` is undefined.
+priv fn Generator.generate_filtered(generator: Generator, mut out: [i32], range: Range, filter: BiomeFilter) -> bool {
+    if generator.overworld is .Layered(stack) {
+        if stack.entry(range.scale) is .Some(entry) {
+            let area = range.area()
+            if stack.has_excluded_sample(entry, mut out, area, filter) { return false }
+            if !stack.generate_checked(entry, mut out, area, LayerCheck.Filter(filter)) { return false }
+            return filter.matches(BiomeSet.of(out[0..area.len()]))
+        }
+    }
+    assert false
+    false
+}
+
+/// Whether the center or a corner of the area has an excluded biome. This is only worth it if an
+/// area costs much more than a few single cells.
+@overflow(wrap)
+priv fn LayerStack.has_excluded_sample(stack: LayerStack, entry: u8, mut out: [i32], area: Area, filter: BiomeFilter) -> bool {
+    if filter.excluded.is_empty() || area.len() <= 1 { return false }
+    let cost = stack.buffer_len(entry, area.width, area.height)
+    let cost_sample = stack.buffer_len(entry, 1, 1)
+    if cost_sample * 2 >= cost { return false }
+    let x_last = area.x + area.width - 1
+    let z_last = area.z + area.height - 1
+    let samples = [
+        (area.x + area.width / 2, area.z + area.height / 2), (area.x, area.z), (x_last, z_last), (area.x, z_last), (x_last, area.z),
+    ]
+    for sample in samples[0..if cost_sample * 5 < cost { 5u64 } else { 1u64 }] {
+        stack.generate(entry, mut out, Area { x: sample.0, z: sample.1, width: 1, height: 1 })
+        if filter.excluded.has(out[0]) { return true }
+    }
+    false
+}
+
+/// Checks the biomes in an order that is likely to find rare ones early, until the result is clear.
+@overflow(wrap)
+priv fn Generator.has_biomes_sampled(generator: Generator, range: Range, filter: BiomeFilter) -> bool {
+    let present = BiomeSet {}
+    let plane_len = range.size_x.to_u64() * range.size_z.to_u64()
+    let is_known: Vec<bool> = Vec.with_capacity(plane_len)
+    for _ in 0..plane_len { is_known.push(false) }
+
+    if generator.overworld is .Climate(noise) {
+        if generator.dimension == Dimension.Overworld && range.scale == 4 && plane_len > 64 {
+            // The biomes of extreme climates are the rarest, so look at the extremes first.
+            for climate in [Climate.Temperature, Climate.Humidity, Climate.Erosion] {
+                let extremes = noise.parameter_range(climate, range.area()) { x, z, _ =>
+                    let at = (z - range.z).to_u64() * range.size_x.to_u64() + (x - range.x).to_u64()
+                    if is_known[at] {
+                        false
+                    } else {
+                        is_known[at] = true
+                        present.add(generator.biome_at(4, x, range.y, z))
+                        filter.is_decided(present)
+                    }
+                }
+                if extremes.is_none() { return filter.matches(present) }
+            }
+            if filter.is_approximate { return filter.matches(present) }
+        }
+    }
+
+    let len = range.len()
+    let trials = len
+    // If the biomes were independent of each other, this would be enough to find most of them.
+    if filter.is_approximate { trials = std.num.min(trials, 400 + len.to_f64().sqrt().to_u64()) }
+    let order = Shuffle.new(len.to_i32(), 0)
+    for _ in 0..trials {
+        let at = order.next().to_u64()
+        let in_plane = at % plane_len
+        if at < plane_len && is_known[at] { continue }
+        let x = range.x + (in_plane % range.size_x.to_u64()).to_i32()
+        let z = range.z + (in_plane / range.size_x.to_u64()).to_i32()
+        present.add(generator.biome_at(range.scale, x, range.y + (at / plane_len).to_i32(), z))
+        if filter.is_decided(present) { break }
+    }
+    filter.matches(present)
+}
+
+/// Estimates the minimum and maximum of a climate parameter; see `DoublePerlinNoise.value_range`.
+pub fn BiomeNoise.parameter_range(noise: BiomeNoise, climate: Climate, area: Area, visit: (i32, i32, f64) -> bool) -> Option<(f64, f64)>
+    requires area.width > 0 requires area.height > 0 {
+    match climate {
+        .Temperature => noise.temperature.value_range(area, visit)
+        .Humidity => noise.humidity.value_range(area, visit)
+        .Continentalness => noise.continentalness.value_range(area, visit)
+        .Erosion => noise.erosion.value_range(area, visit)
+        .Shift => noise.shift.value_range(area, visit)
+        .Weirdness => noise.weirdness.value_range(area, visit)
+    }
+}
+
+/// Gives the numbers below a count in a random order, each once.
+priv struct Shuffle {
+    remaining: Vec<i32>
+    r: JavaRandom
+}
+
+priv fn Shuffle.new(count: i32, seed: u64) -> Shuffle requires count >= 0 {
+    let remaining: Vec<i32> = Vec.with_capacity(count.to_u64())
+    for i in 0..count { remaining.push(i) }
+    Shuffle { remaining, r: JavaRandom.new(seed) }
+}
+
+priv fn Shuffle.next(mut shuffle: Shuffle) -> i32 requires shuffle.remaining.len() > 0 {
+    let last = shuffle.remaining.len() - 1
+    let picked = shuffle.r.next_int(last.to_i32() + 1).to_u64()
+    let value = shuffle.remaining[picked]
+    shuffle.remaining[picked] = shuffle.remaining[last]
+    shuffle.remaining.truncate(last)
+    value
+}
+
+/// Whether an area at the scale 1:1024 has the wanted temperature categories, for 1.7 to 1.17.
+///
+/// The categories are oceanic, warm, lush, cold and freezing, then one that is not in use, and then
+/// special warm, special lush and special cold. A positive number requires at least that many cells,
+/// and a negative one allows none.
+@overflow(wrap)
+pub fn LayerStack.has_temperatures(stack: LayerStack, area: Area, wanted: [i32; 9]) -> bool
+    requires stack.version >= Version.V1_7 {
+    let special_count: i32 = 0
+    for i in 6..9u64 { special_count += std.num.max(wanted[i], 0) }
+    if special_count > 0 {
+        if count_first_zeros(stack.layers[LayerId.SPECIAL_1024].start_seed, area, 13) < special_count { return false }
+    }
+
+    let len = stack.buffer_len(LayerId.SPECIAL_1024, area.width, area.height)
+    let cells: Vec<i32> = Vec.with_capacity(len)
+    for _ in 0..len { cells.push(0) }
+    stack.generate(LayerId.SPECIAL_1024, mut cells, area)
+    let counts: [i32; 9] = [0; 9]
+    for cell in cells[0..area.len()] { counts[temperature_bit(cell)] += 1 }
+    for i in 0..9u64 {
+        if counts[i] < wanted[i] || (wanted[i] < 0 && counts[i] > 0) { return false }
+    }
+    true
+}
+
+// ── The proportion of an area ──────────────────────────────────────────────────
+
+/// The result of a test of one position; see `has_coverage`.
+@derive(Copy, Eq)
+pub enum SampleResult {
+    Failure
+    Success
+    /// The position does not count.
+    Skip
+    /// The whole area fails.
+    Abort
+}
+
+/// Whether at least a proportion of an area passes a test, judged from random samples.
+///
+/// `confidence` is that of the statistical test, such as 0.95. `evaluate` gets x, y and z at the
+/// scale of the range.
+@overflow(wrap)
+pub fn has_coverage(range: Range, mut r: JavaRandom, coverage: f64, confidence: f64, evaluate: (i32, i32, i32) -> SampleResult) -> bool
+    requires range.size_x > 0 requires range.size_z > 0 requires range.size_y > 0
+    requires coverage >= 0.0 && coverage <= 1.0 requires confidence > 0.0 && confidence < 1.0 {
+    let len = range.len()
+    let score = 2.0f64.sqrt() * inverse_erf(confidence)
+    // One standard deviation is about the square root of the number of cells, so this many samples
+    // are enough. The interval at that point is how exact the result has to be.
+    let samples_wanted = score * len.to_f64().sqrt()
+    let target = wilson_interval(samples_wanted, coverage, score)
+
+    // Drawing without repetition matters when the samples are a large part of the area.
+    let is_shuffled = len.to_f64() < 4.0 * samples_wanted && len < 2147483647
+    let order = Shuffle.new(if is_shuffled { len.to_i32() } else { 0 }, 0)
+    order.r = r
+    let count: f64 = 0.0
+    let successes: f64 = 0.0
+    let result = true
+    for _ in 0..len {
+        let cell = if is_shuffled {
+            let at = order.next()
+            let in_plane = at % (range.size_x * range.size_z)
+            Pos3 { x: in_plane % range.size_x, y: at / (range.size_x * range.size_z), z: in_plane / range.size_x }
+        } else {
+            let x = order.r.next_int(range.size_x)
+            let y = order.r.next_int(range.size_y)
+            Pos3 { x, y, z: order.r.next_int(range.size_z) }
+        }
+        match evaluate(range.x + cell.x, range.y + cell.y, range.z + cell.z) {
+            .Skip => { continue }
+            .Abort => {
+                result = false
+                break
+            }
+            .Success => { successes += 1.0 }
+            .Failure => { }
+        }
+        count += 1.0
+
+        let share = 1.0 / count
+        let interval = wilson_interval(count, successes * share, score)
+        if interval.0 - share > coverage {
+            result = true
+            break
+        }
+        if interval.1 + share < coverage {
+            result = false
+            break
+        }
+        if interval.1 - interval.0 < target.1 - target.0 {
+            result = successes * share > coverage
+            break
+        }
+    }
+    r = order.r
+    result
+}
+
+/// The inverse of the error function, by Newton's method.
+priv fn inverse_erf(x: f64) -> f64 requires x > 0.0 && x < 1.0 {
+    let root = x
+    // It takes fewer than ten steps, except very close to one.
+    for _ in 0..100i32 {
+        let step = 0.5 * std.f64.PI.sqrt() * (std.f64.erf(root) - x) / std.f64.exp(-root * root)
+        root -= step
+        if step.abs() <= FLOAT_EPSILON { break }
+    }
+    root
+}
+
+/// The Wilson score interval of a proportion among `count` samples.
+priv fn wilson_interval(count: f64, proportion: f64, score: f64) -> (f64, f64) {
+    let s = score * score / count
+    let t = 1.0 / (1.0 + s)
+    let center = t * (proportion + 0.5 * s)
+    let distance = t * score * ((proportion * (1.0 - proportion) + 0.25 * s) / count).sqrt() + FLOAT_EPSILON
+    (center - distance, center + distance)
+}
+
+// ── Patches of a biome ─────────────────────────────────────────────────────────
+
+/// A connected area of one biome.
+@derive(Copy, Eq)
+pub struct BiomePatch {
+    /// The mean position in blocks.
+    pub center: Pos
+    /// The number of cells.
+    pub size: i32
+}
+
+/// Finds the patches of a biome in an area of the Overworld, at most `count_max` of them.
+///
+/// The range usually has the scale 4, and its height must be 1. `size_min` leaves out smaller
+/// patches. Cells that are less than `tolerance` cells apart belong to the same patch; it is at
+/// least 1. From 1.18 on, a larger tolerance or minimum also makes the search coarser.
+pub fn Generator.biome_patches(generator: Generator, range: Range, biome: i32, size_min: i32, tolerance: i32, count_max: u64) -> Vec<BiomePatch>
+    requires generator.dimension == Dimension.Overworld
+    requires range.size_x > 0 requires range.size_z > 0 requires range.size_y == 1 requires tolerance >= 1 {
+    let patches: Vec<BiomePatch> = Vec.new()
+    let search = PatchSearch { range, biome, tolerance }
+    let step = tolerance
+    if generator.overworld is .Climate(noise) {
+        if tolerance == 1 { step = 1 + (std.num.max(size_min, 1).to_f64().sqrt() * 0.5).floor().to_i32() }
+        if ClimateLimits.of(generator.version, biome) is .Some(limits) {
+            search.mark_climate(noise, limits, step)
+        } else {
+            return patches
+        }
+    } else {
+        search.mark_tiles(generator)
+    }
+
+    let j: i32 = 0
+    while j < range.size_z {
+        let i: i32 = 0
+        while i < range.size_x {
+            if search.cells[search.index(i, j)] == PatchCell.Candidate {
+                if search.fill(generator, i, j) is .Some(patch) {
+                    if patch.size >= size_min {
+                        if patches.len() >= count_max { return patches }
+                        patches.push(patch)
+                    }
+                }
+            }
+            i += step
+        }
+        j += step
+    }
+    patches
+}
+
+@derive(Copy, Eq)
+priv enum PatchCell {
+    /// Does not start a patch, but can still be a part of one from 1.18 on.
+    Other
+    Candidate
+    Visited
+}
+
+priv struct PatchSearch {
+    range: Range
+    biome: i32
+    tolerance: i32
+    cells: Vec<PatchCell> = []
+}
+
+@inline
+priv fn PatchSearch.index(search: PatchSearch, i: i32, j: i32) -> u64 { j.to_u64() * search.range.size_x.to_u64() + i.to_u64() }
+
+/// Marks the cells of a coarse grid whose climate allows the biome. The depth is not checked.
+@overflow(wrap)
+priv fn PatchSearch.mark_climate(mut search: PatchSearch, noise: BiomeNoise, limits: ClimateLimits, step: i32) {
+    let range = search.range
+    let len = range.len()
+    search.cells.reserve(len)
+    for _ in 0..len { search.cells.push(PatchCell.Other) }
+    let j: i32 = 0
+    while j < range.size_z {
+        let i: i32 = 0
+        while i < range.size_x {
+            let x = ((range.x + i) * range.scale).to_f64() / 4.0
+            let z = ((range.z + j) * range.scale).to_f64() / 4.0
+            if noise.is_climate_in(limits, x, z) {
+                let at = search.index(i, j)
+                search.cells[at] = PatchCell.Candidate
+            }
+            i += step
+        }
+        j += step
+    }
+}
+
+priv fn BiomeNoise.is_climate_in(noise: BiomeNoise, limits: ClimateLimits, x: f64, z: f64) -> bool {
+    for parameter in [
+        (Climate.Temperature, 0u64), (Climate.Humidity, 1u64), (Climate.Erosion, 3u64), (Climate.Continentalness, 2u64),
+        (Climate.Weirdness, 5u64),
+    ] {
+        let limit = limits.ranges[parameter.1]
+        if limit.0 == MIN && limit.1 == MAX { continue }
+        let value = (CLIMATE_SCALE * noise.sample_parameter(parameter.0, x, z)).to_i32()
+        if value < limit.0 || value > limit.1 { return false }
+    }
+    true
+}
+
+/// Marks the cells with the biome. It generates tiles, so that a filter can skip most of them.
+@overflow(wrap)
+priv fn PatchSearch.mark_tiles(mut search: PatchSearch, generator: Generator) {
+    let range = search.range
+    let len = range.len()
+    search.cells.reserve(len)
+    for _ in 0..len { search.cells.push(PatchCell.Other) }
+    let filter = BiomeFilter.new([search.biome], [], [], generator.options.force_ocean_variants, false)
+    let size: i32 = if range.size_x + range.size_z < 32 { 8 } else { std.num.max(32 / range.scale, 1) }
+    let tile = Range { scale: range.scale, x: 0, z: 0, size_x: size, size_z: size }
+    let ids = generator.buffer(tile)
+    for tile_z in floor_div(range.z, size)..=floor_div(range.z + range.size_z - 1, size) {
+        for tile_x in floor_div(range.x, size)..=floor_div(range.x + range.size_x - 1, size) {
+            tile.x = tile_x * size
+            tile.z = tile_z * size
+            if generator.overworld is .Layered(_) {
+                if !generator.generate_filtered(mut ids, tile, filter) { continue }
+            } else {
+                generator.generate(mut ids, tile)
+            }
+            for at in 0..tile.len() {
+                if ids[at] != search.biome { continue }
+                let i = tile.x - range.x + (at % size.to_u64()).to_i32()
+                let j = tile.z - range.z + (at / size.to_u64()).to_i32()
+                if i < 0 || i >= range.size_x || j < 0 || j >= range.size_z { continue }
+                let cell = search.index(i, j)
+                search.cells[cell] = PatchCell.Candidate
+            }
+        }
+    }
+}
+
+/// Visits the patch around a cell, and measures it. The result is `None` if the biome isn't there.
+@overflow(wrap)
+priv fn PatchSearch.fill(mut search: PatchSearch, generator: Generator, start_i: i32, start_j: i32) -> Option<BiomePatch> {
+    let range = search.range
+    let sum_x: i64 = 0
+    let sum_z: i64 = 0
+    let size: i32 = 0
+    // Every cell is expanded once, so there are at most four entries for each.
+    let pending: Vec<(i32, i32, i32)> = [(start_i, start_j, 0i32)]
+    while pending.len() > 0 {
+        let entry = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        let i = entry.0
+        let j = entry.1
+        let at = search.index(i, j)
+        let cell = search.cells[at]
+        if cell == PatchCell.Visited { continue }
+        search.cells[at] = PatchCell.Visited
+        let x = range.x + i
+        let z = range.z + j
+        let is_match = if generator.version >= Version.V1_18 {
+            generator.biome_at(range.scale, x, range.y, z) == search.biome
+        } else {
+            cell == PatchCell.Candidate
+        }
+        // The distance to the last cell with the biome.
+        let distance: i32 = 0
+        if is_match {
+            sum_x += x.to_i64()
+            sum_z += z.to_i64()
+            size += 1
+        } else {
+            distance = entry.2 + 1
+            if distance >= search.tolerance { continue }
+        }
+        for next in [(i, j - 1), (i, j + 1), (i - 1, j), (i + 1, j)] {
+            if next.0 < 0 || next.0 >= range.size_x || next.1 < 0 || next.1 >= range.size_z { continue }
+            if search.cells[search.index(next.0, next.1)] != PatchCell.Visited { pending.push((next.0, next.1, distance)) }
+        }
+    }
+    if size == 0 { return .None }
+    let scale = range.scale.to_f64()
+    .Some(BiomePatch {
+        center: Pos {
+            x: std.f64.round((sum_x.to_f64() / size.to_f64() + 0.5) * scale).to_i32()
+            z: std.f64.round((sum_z.to_f64() / size.to_f64() + 0.5) * scale).to_i32()
+        }
+        size
+    })
+}
+
+// ── Rectangles ─────────────────────────────────────────────────────────────────
+
+/// A stretch of rows that can still grow into a larger rectangle.
+@derive(Copy)
+priv struct OpenRectangle { row: i32, width: i32 }
+
+priv struct RectangleSearch {
+    best: Option<Area> = .None
+    best_size: i64 = 0
+    open: Vec<OpenRectangle> = Vec.new()
+}
+
+/// The largest rectangle in which all cells equal `match_id`, relative to the grid, or `None` if no
+/// cell does. The cells come row by row.
+pub fn largest_rectangle(cells: [i32], width: i32, height: i32, match_id: i32) -> Option<Area>
+    requires width >= 0 requires height >= 0 requires cells.len() >= width.to_u64() * height.to_u64() {
+    let word_count = (height.to_u64() + 63) / 64
+    let matches = matches_by_column(cells, width.to_u64(), height.to_u64(), match_id)
+    let search = RectangleSearch {}
+    // Where the matching cells that reach the current column end in each row, for the rows that have any.
+    let run_ends: Vec<i32> = Vec.filled(height.to_u64(), 0)
+    for step in 1..=width {
+        let column = width - step
+        let at = column.to_u64() * word_count
+        let is_continued = true
+        for word in 0..word_count {
+            let found = matches[at + word]
+            let left = if step > 1 { found & ~matches[at + word_count + word] } else { found }
+            while left != 0 {
+                run_ends[word * 64 + std.u64.trailing_zeros(left)] = column + 1
+                left &= left - 1
+            }
+            if column == 0 { is_continued = false } else if found & ~matches[at - word_count + word] != 0 { is_continued = false }
+        }
+        // Every rectangle that starts here is part of a larger one.
+        if is_continued { continue }
+        // The row after the last match.
+        let row_next: i32 = 0
+        for word in 0..word_count {
+            let left = matches[at + word]
+            // A match without neighbours can't beat any other. Those at the ends of the word may have some.
+            if search.best_size > 0 {
+                let before = if step > 1 { matches[at + word_count + word] } else { 0 }
+                let after = if column > 0 { matches[at - word_count + word] } else { 0 }
+                left &= left << 1 | left >> 1 | before | after | 0x8000000000000001
+            }
+            while left != 0 {
+                let row = (word * 64 + std.u64.trailing_zeros(left)).to_i32()
+                left &= left - 1
+                if row != row_next { search.close(column, row_next, 0) }
+                row_next = row + 1
+                search.add_row(column, row, run_ends[row.to_u64()] - column)
+            }
+        }
+        search.close(column, row_next, 0)
+    }
+    search.best
+}
+
+@inline
+priv fn RectangleSearch.add_row(mut search: RectangleSearch, column: i32, row: i32, run: i32) {
+    let start = row
+    if search.open.len() > 0 {
+        let width = search.open[search.open.len() - 1].width
+        // The open rectangle takes in the row.
+        if width == run { return }
+        if width > run { start = search.close(column, row, run) }
+    }
+    search.open.push(OpenRectangle { row: start, width: run })
+}
+
+/// Ends the rectangles that are at least as wide as `width` before the given row. Returns the first row of
+/// the last of them, or the given one.
+priv fn RectangleSearch.close(mut search: RectangleSearch, column: i32, row: i32, width: i32) -> i32 {
+    let start = row
+    while search.open.len() > 0 {
+        let top = search.open[search.open.len() - 1]
+        if top.width < width { break }
+        let size = top.width.to_i64() * (row - top.row).to_i64()
+        if size > search.best_size {
+            search.best_size = size
+            search.best = .Some(Area { x: column, z: top.row, width: top.width, height: row - top.row })
+        }
+        start = top.row
+        search.open.truncate(search.open.len() - 1)
+    }
+    start
+}
+
+/// A bit for every cell that equals `match_id`: for each column in turn, the rows in words of 64 bits.
+priv fn matches_by_column(cells: [i32], width: u64, height: u64, match_id: i32) -> Vec<u64> {
+    let word_count = (height + 63) / 64
+    let columns: Vec<u64> = Vec.filled(width * word_count, 0)
+    let wanted = std.simd.i32x4.splat(match_id)
+    for word in 0..word_count {
+        let row_count = std.num.min(height - word * 64, 64)
+        for part in 0..(width + 63) / 64 {
+            let column_first = part * 64
+            let column_count = std.num.min(width - column_first, 64)
+            let block: [u64; 64] = [0; 64]
+            let found: u64 = 0
+            for i in 0..row_count {
+                let from = (word * 64 + i) * width + column_first
+                let row = cells[from..from + column_count]
+                let bits: u64 = 0
+                let x: u64 = 0
+                while x + 4 <= column_count {
+                    bits |= (std.simd.i32x4.load_slice(row, x) == wanted).bitmask().to_u64() << x
+                    x += 4
+                }
+                while x < column_count {
+                    if row[x] == match_id { bits |= 1u64 << x }
+                    x += 1
+                }
+                block[i] = bits
+                found |= bits
+            }
+            if found == 0 { continue }
+            transpose_bits(mut block)
+            for x in 0..column_count { columns[(column_first + x) * word_count + word] = block[x] }
+        }
+    }
+    columns
+}
+
+/// Exchanges bit x of word y with bit y of word x, by exchanging halves of ever smaller squares.
+priv fn transpose_bits(mut block: [u64; 64]) {
+    let size: u64 = 32
+    let mask: u64 = 0x00000000ffffffff
+    while size != 0 {
+        // The next row whose number doesn't have the bit of `size`.
+        let i: u64 = 0
+        while i < 64 {
+            let change = ((block[i] >> size) ^ block[i + size]) & mask
+            block[i] ^= change << size
+            block[i + size] ^= change
+            i = (i + size + 1) & ~size
+        }
+        size >>= 1
+        mask ^= mask << size
+    }
+}

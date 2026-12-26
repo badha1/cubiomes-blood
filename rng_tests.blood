@@ -1,0 +1,48 @@
+namespace cubiomes
+
+test "Java Random follows java.util.Random" {
+    let r = JavaRandom.new(42)
+    assert r.next_int(10) == 0
+    assert r.next_int(10) == 3
+    let long = JavaRandom.new(42)
+    assert long.next_long().to_i64() == -5025562857975149833
+}
+
+test "skipping Java Random equals stepping it" {
+    for count in 0..70u64 {
+        let stepped = JavaRandom.new(1234567)
+        for _ in 0..count { let _ = stepped.next(32) }
+        let skipped = JavaRandom.new(1234567)
+        skipped.skip(count)
+        assert skipped == stepped
+    }
+}
+
+test "Xoroshiro jumps through the matrices equal single steps" {
+    // 4096 has one bit set, so it takes the matrix path; 4095 is stepped or split over several.
+    for count in [0u64, 1, 99, 100, 101, 4095, 4096, 70001] {
+        let stepped = Xoroshiro.new(987654321)
+        for _ in 0..count { let _ = stepped.next_long() }
+        let skipped = Xoroshiro.new(987654321)
+        skipped.skip(count)
+        assert skipped == stepped
+    }
+}
+
+test "floor division and modulo round towards negative infinity" {
+    assert floor_div(-1, 16) == -1 && floor_mod(-1, 16) == 15
+    assert floor_div(-16, 16) == -1 && floor_mod(-16, 16) == 0
+    assert floor_div(15, 16) == 0 && floor_mod(15, 16) == 15
+}
+
+test "the modular inverse exists only for a modulus above one" {
+    assert modular_inverse(3, 7) == 5
+    assert modular_inverse(3, 1) == 0
+}
+
+test "table sine keeps its sign and clamps the largest index" {
+    assert table_sin(0.0) == 0.0
+    assert table_cos(0.0) == 1.0
+    assert table_sin(-1.0) == -table_sin(1.0)
+    assert table_sin(1.0e300) == SINE[65535]
+}

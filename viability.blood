@@ -1,0 +1,490 @@
+/// Whether the biomes and the terrain let a structure attempt succeed.
+namespace cubiomes
+
+// ── Biomes ─────────────────────────────────────────────────────────────────────
+
+/// Whether a structure type can generate in a biome. Types that don't depend on the biome can
+/// generate everywhere in their dimension.
+pub fn is_viable_structure_biome(kind: StructureKind, version: Version, biome: i32) -> bool {
+    match structure_added(kind) {
+        .Some(added) => { if version < added { return false } }
+        .None => { return false }
+    }
+    match kind {
+        .DesertPyramid => biome == Biome.DESERT || biome == Biome.DESERT_HILLS
+        .JungleTemple => biome == Biome.JUNGLE || biome == Biome.JUNGLE_HILLS || biome == Biome.BAMBOO_JUNGLE || biome == Biome.BAMBOO_JUNGLE_HILLS
+        .SwampHut => biome == Biome.SWAMP
+        .Igloo => biome == Biome.SNOWY_TUNDRA || biome == Biome.SNOWY_TAIGA || biome == Biome.SNOWY_SLOPES
+        .OceanRuin => Biome.is_oceanic(biome)
+        .Shipwreck => Biome.is_oceanic(biome) || biome == Biome.BEACH || biome == Biome.SNOWY_BEACH
+        .Treasure => biome == Biome.BEACH || biome == Biome.SNOWY_BEACH
+        .Monument => Biome.is_deep_ocean(biome)
+        .Mansion => biome == Biome.DARK_FOREST || biome == Biome.DARK_FOREST_HILLS || (version >= Version.V1_21_5 && biome == Biome.PALE_GARDEN)
+        .DesertWell => biome == Biome.DESERT
+        .Village => is_village_biome(version, biome)
+        .Outpost => if version >= Version.V1_18 { is_outpost_biome_1_18(biome) } else { is_village_biome(version, biome) }
+        .AncientCity => biome == Biome.DEEP_DARK
+        .TrailRuins => is_trail_ruins_biome(biome)
+        .TrialChambers => biome != Biome.DEEP_DARK && Biome.is_overworld(version, biome)
+        .AbandonedCamp => is_abandoned_camp_biome(biome)
+        .Mineshaft => Biome.is_overworld(version, biome)
+        .RuinedPortal | .RuinedPortalNether | .Geode => true
+        .Fortress => biome == Biome.BASALT_DELTAS || is_bastion_biome(biome)
+        .Bastion => is_bastion_biome(biome)
+        .NetherFossil => biome == Biome.SOUL_SAND_VALLEY
+        .EndCity => biome == Biome.END_MIDLANDS || biome == Biome.END_HIGHLANDS
+        .EndGateway => biome == Biome.END_HIGHLANDS
+        .EndIsland => biome == Biome.SMALL_END_ISLANDS
+        .Feature | .Stronghold => false
+    }
+}
+
+priv fn is_village_biome(version: Version, biome: i32) -> bool {
+    match biome {
+        Biome.PLAINS | Biome.DESERT | Biome.SAVANNA => true
+        Biome.TAIGA => version >= Version.V1_10
+        Biome.SNOWY_TUNDRA => version >= Version.V1_14
+        Biome.MEADOW => version >= Version.V1_18
+        _ => false
+    }
+}
+
+priv fn is_outpost_biome_1_18(biome: i32) -> bool {
+    match biome {
+        Biome.DESERT | Biome.PLAINS | Biome.SAVANNA | Biome.SNOWY_TUNDRA | Biome.TAIGA | Biome.MEADOW | Biome.FROZEN_PEAKS
+            | Biome.JAGGED_PEAKS | Biome.STONY_PEAKS | Biome.SNOWY_SLOPES | Biome.GROVE | Biome.CHERRY_GROVE => true
+        _ => false
+    }
+}
+
+priv fn is_trail_ruins_biome(biome: i32) -> bool {
+    match biome {
+        Biome.TAIGA | Biome.SNOWY_TAIGA | Biome.OLD_GROWTH_PINE_TAIGA | Biome.OLD_GROWTH_SPRUCE_TAIGA
+            | Biome.OLD_GROWTH_BIRCH_FOREST | Biome.JUNGLE => true
+        _ => false
+    }
+}
+
+priv fn is_abandoned_camp_biome(biome: i32) -> bool {
+    for id in ABANDONED_CAMP_BIOMES { if id == biome { return true } }
+    false
+}
+
+priv fn is_bastion_biome(biome: i32) -> bool {
+    biome == Biome.NETHER_WASTES || biome == Biome.SOUL_SAND_VALLEY || biome == Biome.WARPED_FOREST || biome == Biome.CRIMSON_FOREST
+}
+
+/// Whether the cells of an intermediate layer leave a chance for the structure's biomes to appear.
+/// This lets most failing checks stop before the expensive layers.
+priv fn layer_allows_structure(kind: StructureKind, version: Version, layer: u8, cells: [i32]) -> bool {
+    if layer == LayerId.BIOME_256 {
+        for biome in cells { if major_biome_allows_structure(kind, biome) { return true } }
+        return false
+    }
+    if layer == LayerId.SHORE_16 {
+        // The biomes of outposts are not checked here.
+        if kind == StructureKind.Outpost { return true }
+        for biome in cells { if is_viable_structure_biome(kind, version, biome) { return true } }
+        return false
+    }
+    true
+}
+
+priv fn major_biome_allows_structure(kind: StructureKind, biome: i32) -> bool {
+    match kind {
+        // The edge of badlands can be a desert.
+        .DesertPyramid | .DesertWell => biome == Biome.DESERT || Biome.is_badlands(biome)
+        .JungleTemple => biome == Biome.JUNGLE
+        .SwampHut => biome == Biome.SWAMP
+        .Igloo => biome == Biome.SNOWY_TUNDRA || biome == Biome.SNOWY_TAIGA
+        .Treasure | .OceanRuin | .Shipwreck | .Monument => Biome.is_oceanic(biome)
+        .Mansion => biome == Biome.DARK_FOREST
+        _ => true
+    }
+}
+
+// ── Positions ──────────────────────────────────────────────────────────────────
+
+/// Whether the biomes let a structure generate at a block position that `structure_attempt`
+/// returned. The generator must be seeded for the structure's dimension.
+///
+/// This does not cover the terrain; see `Generator.structure_fits_terrain`,
+/// `Generator.end_city_height` and `BlendedNoise.fossil_height`.
+pub fn Generator.is_viable_structure(generator: Generator, kind: StructureKind, x: i32, z: i32) -> bool {
+    generator.structure_biome(kind, x, z, .None).is_some()
+}
+
+/// The biome that lets a structure generate at a block position, or `None` if it can't. The biome
+/// is `Biome.NONE` if the structure doesn't depend on it.
+///
+/// `village` limits villages to the type of one biome: plains, desert, savanna, taiga or snowy
+/// tundra. From 1.18 on it is the type that is returned, which is plains for a meadow.
+pub fn Generator.structure_biome(generator: Generator, kind: StructureKind, x: i32, z: i32, village: Option<i32>) -> Option<i32> {
+    if generator.dimension != structure_dimension(kind) { return .None }
+    if generator.version < structure_added(kind)? { return .None }
+    let chunk = Pos { x: x >> 4, z: z >> 4 }
+    match kind {
+        .Feature | .Stronghold | .EndIsland => .None
+        .Mineshaft | .RuinedPortal | .RuinedPortalNether | .Geode => .Some(Biome.NONE)
+        .Fortress => if generator.is_viable_fortress(x, z) { .Some(Biome.NONE) } else { .None }
+        .Bastion => generator.bastion_biome(x, z)
+        .NetherFossil => viable_biome(kind, generator.version, generator.biome_at(4, chunk.x * 4 + 2, 0, chunk.z * 4 + 2))
+        // The biomes of the End only vary from chunk to chunk.
+        .EndCity | .EndGateway => viable_biome(kind, generator.version, generator.biome_at(16, chunk.x, 0, chunk.z))
+        .Village => if generator.version >= Version.V1_18 {
+            generator.village_biome_1_18(x, z, village)
+        } else {
+            generator.village_biome_layered(chunk, village)
+        }
+        .Outpost => generator.outpost_biome(chunk)
+        .Monument => generator.monument_biome(chunk)
+        .Mansion => generator.mansion_biome(chunk)
+        .AncientCity | .TrialChambers | .AbandonedCamp => generator.jigsaw_biome(kind, x, z)
+        .DesertWell => if generator.version <= Version.V1_15 {
+            generator.viable_cell(kind, LayerId.VORONOI_1, x, z)
+        } else {
+            generator.viable_cell(kind, LayerId.RIVER_MIX_4, x >> 2, z >> 2)
+        }
+        .DesertPyramid | .JungleTemple | .SwampHut | .Igloo | .OceanRuin | .Shipwreck | .Treasure | .TrailRuins => {
+            if generator.version >= Version.V1_16_1 {
+                generator.viable_cell(kind, LayerId.RIVER_MIX_4, chunk.x * 4 + 2, chunk.z * 4 + 2)
+            } else {
+                // The check moved by one block in 1.9.
+                let middle: i32 = if generator.version >= Version.V1_9 { 9 } else { 8 }
+                generator.viable_cell(kind, LayerId.VORONOI_1, chunk.x * 16 + middle, chunk.z * 16 + middle)
+            }
+        }
+    }
+}
+
+priv fn viable_biome(kind: StructureKind, version: Version, biome: i32) -> Option<i32> {
+    if is_viable_structure_biome(kind, version, biome) { .Some(biome) } else { .None }
+}
+
+/// The height, in 1:4 cells, at which 1.18 and later check the biomes of surface structures.
+priv const SURFACE_CELL_Y: i32 = 79
+
+/// The biome of one cell if the structure can generate there. Up to 1.17 the cell is one of the
+/// given layer. After that, it has the scale 1:4.
+priv fn Generator.viable_cell(generator: Generator, kind: StructureKind, layer: u8, x: i32, z: i32) -> Option<i32> {
+    if generator.overworld is .Layered(stack) {
+        let len = stack.buffer_len(layer, 1, 1)
+        let cells: Vec<i32> = Vec.with_capacity(len)
+        for _ in 0..len { cells.push(0) }
+        let area = Area { x, z, width: 1, height: 1 }
+        if !stack.generate_checked(layer, mut cells, area, LayerCheck.Structure(kind)) { return .None }
+        return viable_biome(kind, generator.version, cells[0])
+    }
+    viable_biome(kind, generator.version, generator.biome_at(4, x, SURFACE_CELL_Y, z))
+}
+
+// ── Nether ─────────────────────────────────────────────────────────────────────
+
+/// Up to 1.17 a fortress always generates. After that it generates where no bastion does.
+@overflow(wrap)
+priv fn Generator.is_viable_fortress(generator: Generator, x: i32, z: i32) -> bool {
+    if generator.version <= Version.V1_17 { return true }
+    if StructureConfig.of(StructureKind.Fortress, generator.version) is .Some(config) {
+        let size = config.region_size * 16
+        let bastion = structure_attempt(StructureKind.Bastion, generator.version, generator.seed, floor_div(x, size), floor_div(z, size))
+        if bastion is .Some(pos) { return generator.bastion_biome(pos.x, pos.z).is_none() }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn Generator.bastion_biome(generator: Generator, x: i32, z: i32) -> Option<i32> {
+    let version = generator.version
+    let kind = StructureKind.Bastion
+    if version <= Version.V1_17 {
+        return viable_biome(kind, version, generator.biome_at(4, (x >> 4) * 4 + 2, 0, (z >> 4) * 4 + 2))
+    }
+    let center = StructureVariant.of(kind, version, generator.seed, x, z, Biome.NONE)?.center(x, z)
+    let cell_y: i32 = if version >= Version.V1_19_2 { 8 } else { 0 }
+    viable_biome(kind, version, generator.biome_at(4, center.x >> 2, cell_y, center.z >> 2))
+}
+
+// ── Overworld ──────────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn Generator.village_biome_layered(generator: Generator, chunk: Pos, village: Option<i32>) -> Option<i32> {
+    let kind = StructureKind.Village
+    // Only in 1.15 did villages use the same check as the other structures.
+    let biome = if generator.version == Version.V1_15 {
+        generator.viable_cell(kind, LayerId.VORONOI_1, chunk.x * 16 + 9, chunk.z * 16 + 9)?
+    } else {
+        generator.viable_cell(kind, LayerId.RIVER_MIX_4, chunk.x * 4 + 2, chunk.z * 4 + 2)?
+    }
+    if generator.version <= Version.V1_9 {
+        // Before 1.10 villages did not spread into other biomes, so the first piece could fail. The
+        // biome there is the one that decides the type.
+        biome = generator.viable_cell(kind, LayerId.VORONOI_1, chunk.x * 16 + 2, chunk.z * 16 + 2)?
+    }
+    if village is .Some(wanted) { if biome != wanted { return .None } }
+    .Some(biome)
+}
+
+/// From 1.18 on each type of village makes its own attempt, at the center of its first piece.
+priv fn Generator.village_biome_1_18(generator: Generator, x: i32, z: i32, village: Option<i32>) -> Option<i32> {
+    for style in [Biome.PLAINS, Biome.DESERT, Biome.SAVANNA, Biome.TAIGA, Biome.SNOWY_TUNDRA] {
+        if village is .Some(wanted) { if style != wanted { continue } }
+        let center = StructureVariant.of(StructureKind.Village, generator.version, generator.seed, x, z, style)?.center(x, z)
+        let biome = generator.biome_at(4, center.x >> 2, SURFACE_CELL_Y, center.z >> 2)
+        if biome == style || (biome == Biome.MEADOW && style == Biome.PLAINS) { return .Some(style) }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn Generator.outpost_biome(generator: Generator, chunk: Pos) -> Option<i32> {
+    let version = generator.version
+    let kind = StructureKind.Outpost
+    let attempt = attempt_random(generator.seed, chunk.x, chunk.z)
+    if attempt.next_int(5) != 0 { return .None }
+    if generator.has_village_near(chunk) { return .None }
+    if version >= Version.V1_18 {
+        let r = chunk_random(generator.seed, chunk.x, chunk.z)
+        let step = turned_step(r.next_int(4), 15, 15)
+        return generator.viable_cell(kind, LayerId.RIVER_MIX_4, (chunk.x * 32 + step.x) / 2 >> 2, (chunk.z * 32 + step.z) / 2 >> 2)
+    }
+    if version >= Version.V1_16_1 {
+        return generator.viable_cell(kind, LayerId.RIVER_MIX_4, chunk.x * 4 + 2, chunk.z * 4 + 2)
+    }
+    generator.viable_cell(kind, LayerId.VORONOI_1, chunk.x * 16 + 9, chunk.z * 16 + 9)
+}
+
+/// Outposts keep this many chunks away from villages.
+priv const VILLAGE_DISTANCE: i32 = 10
+
+/// Whether there is a village near an outpost. From 1.16 on, attempts count too.
+@overflow(wrap)
+priv fn Generator.has_village_near(generator: Generator, chunk: Pos) -> bool {
+    let first = Pos { x: chunk.x - VILLAGE_DISTANCE, z: chunk.z - VILLAGE_DISTANCE }
+    let last = Pos { x: chunk.x + VILLAGE_DISTANCE, z: chunk.z + VILLAGE_DISTANCE }
+    if StructureConfig.of(StructureKind.Village, generator.version) is .Some(config) {
+        let size = config.region_size
+        for region_z in floor_div(first.z, size)..=floor_div(last.z, size) {
+            for region_x in floor_div(first.x, size)..=floor_div(last.x, size) {
+                let pos = config.feature_pos(generator.seed, region_x, region_z)
+                let village = Pos { x: pos.x >> 4, z: pos.z >> 4 }
+                if village.x < first.x || village.x > last.x { continue }
+                if village.z < first.z || village.z > last.z { continue }
+                if generator.version >= Version.V1_16_1 { return true }
+                if generator.is_viable_structure(StructureKind.Village, pos.x, pos.z) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv const MONUMENT_CENTER_BIOMES: [i32; 5] = [
+    Biome.DEEP_FROZEN_OCEAN, Biome.DEEP_COLD_OCEAN, Biome.DEEP_OCEAN, Biome.DEEP_LUKEWARM_OCEAN, Biome.DEEP_WARM_OCEAN,
+]
+priv const MONUMENT_BIOMES: [i32; 12] = [
+    Biome.OCEAN, Biome.DEEP_OCEAN, Biome.RIVER, Biome.FROZEN_RIVER, Biome.FROZEN_OCEAN, Biome.DEEP_FROZEN_OCEAN,
+    Biome.COLD_OCEAN, Biome.DEEP_COLD_OCEAN, Biome.LUKEWARM_OCEAN, Biome.DEEP_LUKEWARM_OCEAN, Biome.WARM_OCEAN,
+    Biome.DEEP_WARM_OCEAN,
+]
+
+@overflow(wrap)
+priv fn Generator.monument_biome(generator: Generator, chunk: Pos) -> Option<i32> {
+    let version = generator.version
+    let kind = StructureKind.Monument
+    let x = chunk.x * 16 + 8
+    let z = chunk.z * 16 + 8
+    let biome = if version >= Version.V1_18 {
+        // The check is at the ocean floor, which is near y = 36.
+        viable_biome(kind, version, generator.biome_at(4, x >> 2, 9, z >> 2))?
+    } else if version == Version.V1_8 {
+        // One block of deep ocean was enough in 1.8.
+        generator.viable_cell(kind, LayerId.VORONOI_1, x, z)?
+    } else {
+        // This rules out most positions before the two costly checks.
+        let found = generator.viable_cell(kind, LayerId.SHORE_16, chunk.x, chunk.z)?
+        if !generator.are_biomes_viable(x, 63, z, 16, BiomeSet.of(MONUMENT_CENTER_BIOMES), false) { return .None }
+        found
+    }
+    if generator.are_biomes_viable(x, 63, z, 29, BiomeSet.of(MONUMENT_BIOMES), false) { .Some(biome) } else { .None }
+}
+
+/// From 1.18 on the game checks the biome at the lowest surface height among the corners, which has
+/// to be 60 or more. Here the check is above the surface.
+@overflow(wrap)
+priv fn Generator.mansion_biome(generator: Generator, chunk: Pos) -> Option<i32> {
+    if generator.version >= Version.V1_18 {
+        return generator.viable_cell(StructureKind.Mansion, LayerId.RIVER_MIX_4, (chunk.x * 16 + 7) >> 2, (chunk.z * 16 + 7) >> 2)
+    }
+    let valid = BiomeSet.of([Biome.DARK_FOREST, Biome.DARK_FOREST_HILLS])
+    if generator.are_biomes_viable(chunk.x * 16 + 8, 0, chunk.z * 16 + 8, 32, valid, false) { .Some(Biome.DARK_FOREST) } else { .None }
+}
+
+priv fn Generator.jigsaw_biome(generator: Generator, kind: StructureKind, x: i32, z: i32) -> Option<i32> {
+    let variant = StructureVariant.of(kind, generator.version, generator.seed, x, z, Biome.NONE)?
+    let center = variant.center(x, z)
+    viable_biome(kind, generator.version, generator.biome_at(4, center.x >> 2, variant.offset.y >> 2, center.z >> 2))
+}
+
+// ── Terrain ────────────────────────────────────────────────────────────────────
+
+/// Estimates whether the terrain is high enough for a desert pyramid, a jungle temple or a mansion,
+/// which 1.18 and later require. It is true for all other types and versions.
+@overflow(wrap)
+pub fn Generator.structure_fits_terrain(generator: Generator, kind: StructureKind, x: i32, z: i32) -> bool {
+    if generator.overworld is .Climate(noise) {
+        let corner = Pos { x, z }
+        let size = match kind {
+            .DesertPyramid => Pos { x: 21, z: 21 }
+            .JungleTemple => Pos { x: 12, z: 15 }
+            .Mansion => {
+                corner = Pos { x: (x >> 4) * 16 + 7, z: (z >> 4) * 16 + 7 }
+                // The rotation decides on which side of the corner the mansion is.
+                let r = chunk_random(generator.seed, x >> 4, z >> 4)
+                match r.next_int(4) {
+                    0 => Pos { x: -5, z: 5 }
+                    1 => Pos { x: -5, z: -5 }
+                    2 => Pos { x: 5, z: -5 }
+                    _ => Pos { x: 5, z: 5 }
+                }
+            }
+            _ => { return true }
+        }
+        for step in [(0i32, 0i32), (size.x, size.z), (0i32, size.z), (size.x, 0i32)] {
+            // A depth of 0.5 is about sea level.
+            let depth = noise.sample_depth((corner.x + step.0).to_f64() / 4.0, (corner.z + step.1).to_f64() / 4.0)
+            if depth < 0.48 { return false }
+        }
+    }
+    true
+}
+
+/// The height at which an End city generates, or `None` if the terrain is too low. The generator
+/// must be seeded for the End, and `surface` is `SurfaceNoise.new` for the End and the same seed.
+@overflow(wrap)
+pub fn Generator.end_city_height(generator: Generator, surface: SurfaceNoise, block_x: i32, block_z: i32) -> Option<i32> {
+    let chunk_x = block_x >> 4
+    let chunk_z = block_z >> 4
+    // Up to 1.12 the search for the ground started one block too far, so it read the height one
+    // block lower and further south.
+    let shift: i32 = if generator.version <= Version.V1_12 { 1 } else { 0 }
+    let r = end_city_random(generator.version, generator.seed, chunk_x, chunk_z)
+    let rotation = r.next_int(4)
+    let x = chunk_x * 16 + 7
+    let z = chunk_z * 16 + 7 + shift
+    let x_other = if rotation == 1 || rotation == 2 { x - 5 } else { x + 5 }
+    let z_other = if rotation >= 2 { z - 5 } else { z + 5 }
+
+    let cell_x = std.num.min(x, x_other) >> 3
+    let cell_z = std.num.min(z, z_other) >> 3
+    // The corners lie in one or two cells along each axis, so two or three columns enclose them. They
+    // reach from below y = 60 to the top of the islands.
+    let cell_y_min = 15 - shift
+    let len = (18 - cell_y_min + 1).to_u64()
+    let columns: [[f64; 5]; 9] = [[0.0; 5]; 9]
+    let cell_x_last = (std.num.max(x, x_other) >> 3) + 1
+    let cell_z_last = (std.num.max(z, z_other) >> 3) + 1
+    for i in 0..9u64 {
+        let column_x = cell_x + (i / 3).to_i32()
+        let column_z = cell_z + (i % 3).to_i32()
+        if column_x > cell_x_last || column_z > cell_z_last { continue }
+        generator.end.sample_column(surface, mut columns[i][0..len], column_x, column_z, cell_y_min)
+    }
+
+    let height: i32 = 72
+    for corner in [(x, z), (x, z_other), (x_other, z), (x_other, z_other)] {
+        let near = ((corner.0 >> 3) - cell_x).to_u64() * 3 + ((corner.1 >> 3) - cell_z).to_u64()
+        let found = surface_height(
+            columns[near][0..len], columns[near + 1][0..len], columns[near + 3][0..len], columns[near + 4][0..len],
+            cell_y_min, 4, (corner.0 & 7).to_f64() / 8.0, (corner.1 & 7).to_f64() / 8.0,
+        )
+        height = std.num.min(height, found + shift)
+        if height < 60 { return .None }
+    }
+    .Some(height)
+}
+
+@overflow(wrap)
+priv fn end_city_random(version: Version, seed: u64, chunk_x: i32, chunk_z: i32) -> JavaRandom {
+    // The sum was 32 bits wide at first, and later 64.
+    if version <= Version.V1_12 { return JavaRandom.new((chunk_x + chunk_z * 10387313).to_u64()) }
+    if version <= Version.V1_18 { return JavaRandom.new(chunk_x.to_u64() + chunk_z.to_u64() * 10387313) }
+    chunk_random(seed, chunk_x, chunk_z)
+}
+
+// ── Nether fossils ─────────────────────────────────────────────────────────────
+
+/// The lava sea of the Nether, below which no fossil generates.
+priv const NETHER_SEA_LEVEL: i32 = 32
+
+/// The height at which a Nether fossil comes to rest, or `None` if it falls into the lava. The
+/// noise is `BlendedNoise.new` for the Nether, and the variant is that of the fossil.
+@overflow(wrap)
+pub fn BlendedNoise.fossil_height(noise: BlendedNoise, version: Version, chunk_x: i32, chunk_z: i32, variant: StructureVariant) -> Option<i32> {
+    let x = chunk_x * 16 + variant.offset.x
+    let z = chunk_z * 16 + variant.offset.z
+    // Fossils start at y = 32 to 125, so only the cells from there on matter.
+    let cell_y_min: i32 = NETHER_SEA_LEVEL / 8
+    let columns: [[f64; 13]; 4] = [[0.0; 13]; 4]
+    for i in 0..4u64 {
+        for j in 0..13u64 {
+            columns[i][j] = noise.sample_nether_density(((x >> 2) + (i / 2).to_i32()) * 4, (cell_y_min + j.to_i32()) * 8, ((z >> 2) + (i % 2).to_i32()) * 4)
+        }
+    }
+    let options = ColumnOptions {
+        cell_y_min, cell_height: 8
+        part_x: (x & 3).to_f64() / 4.0, part_z: (z & 3).to_f64() / 4.0
+        order_1_18: version >= Version.V1_18
+    }
+    let blocks: [u8; 96] = [0; 96]
+    let _ = generate_column(mut blocks, columns[0], columns[1], columns[2], columns[3], options)
+
+    let y = variant.offset.y
+    while y > NETHER_SEA_LEVEL {
+        let is_air = blocks[(y - NETHER_SEA_LEVEL).to_u64()] == 0
+        y -= 1
+        if is_air && blocks[(y - NETHER_SEA_LEVEL).to_u64()] != 0 { break }
+    }
+    if y > NETHER_SEA_LEVEL { .Some(y) } else { .None }
+}
+
+/// The columns in which each of the 14 fossils touches the ground, one fossil after the other.
+priv const FOSSIL_BONES: [(i32, i32); 53] = [
+    (0, 0), (0, 2), (0, 4), (3, 0), (3, 2),
+    (0, 4), (1, 2), (1, 4), (2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (3, 4), (4, 4),
+    (0, 0), (0, 1),
+    (0, 0), (2, 0),
+    (0, 0),
+    (0, 2), (0, 4), (2, 0), (4, 0), (6, 2), (6, 4),
+    (0, 2), (0, 4), (1, 0),
+    (2, 0),
+    (0, 0), (0, 2), (0, 4),
+    (2, 0),
+    (0, 0), (0, 3), (0, 6), (4, 0), (4, 3), (4, 6),
+    (0, 0), (0, 2), (3, 0), (3, 2),
+    (0, 0), (1, 3), (2, 5),
+    (0, 0), (0, 3), (1, 5), (5, 5), (6, 0), (6, 3),
+]
+/// Where each fossil starts in `FOSSIL_BONES`, and where the last one ends.
+priv const FOSSIL_STARTS: [u64; 15] = [0, 5, 15, 17, 19, 20, 26, 29, 30, 33, 34, 40, 44, 47, 53]
+
+/// Whether a dried ghast generates with a Nether fossil that rests at the height `y`.
+@overflow(wrap)
+pub fn StructureVariant.has_dried_ghast(fossil: StructureVariant, seed: u64, chunk_x: i32, chunk_z: i32, y: i32) -> bool
+    requires fossil.start >= 0 && fossil.start < 14 {
+    let x = chunk_x * 16 + fossil.offset.x
+    let z = chunk_z * 16 + fossil.offset.z
+    let step = turned_step(fossil.rotation, fossil.extent.x - 1, fossil.extent.z - 1)
+    let world = JavaRandom.new(seed)
+    let r = JavaRandom.at(world.next_long(), (2 * x + step.x) / 2, (2 * y + fossil.extent.y - 1) / 2, (2 * z + step.z) / 2)
+    if r.next_float() >= 0.5 { return false }
+
+    let is_turned = fossil.rotation & 1 == 1
+    let ghast_x = std.num.min(x, x + step.x) + r.next_int(if is_turned { fossil.extent.z } else { fossil.extent.x })
+    let ghast_z = std.num.min(z, z + step.z) + r.next_int(if is_turned { fossil.extent.x } else { fossil.extent.z })
+    let side_x: i32 = if fossil.rotation == 1 || fossil.rotation == 2 { -1 } else { 1 }
+    let side_z: i32 = if fossil.rotation >= 2 { -1 } else { 1 }
+    let start = fossil.start.to_u64()
+    for bone in FOSSIL_BONES[FOSSIL_STARTS[start]..FOSSIL_STARTS[start + 1]] {
+        if ghast_x == x + side_x * bone.0 && ghast_z == z + side_z * bone.1 { return false }
+    }
+    true
+}

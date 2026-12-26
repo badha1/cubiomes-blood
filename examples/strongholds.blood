@@ -1,0 +1,24 @@
+/// Prints the spawn point and the first strongholds of a seed.
+namespace examples.strongholds
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let version = cubiomes.Version.V1_18
+        let seed: u64 = 3055141959546
+        // The first position is known to within 112 blocks without looking at biomes.
+        let finder = cubiomes.StrongholdFinder.new(version, seed)
+        let estimate = finder.approximate
+
+        let generator = cubiomes.Generator.new(version, cubiomes.GeneratorOptions {})
+        generator.set_seed(cubiomes.Dimension.Overworld, seed)
+        let spawn = generator.spawn()
+
+        std.sys.Stdio.write_out(std.bytes.of_str("Seed: $seed\n"))?
+        std.sys.Stdio.write_out(std.bytes.of_str("Estimated position of the first stronghold: (${estimate.x}, ${estimate.z})\n"))?
+        std.sys.Stdio.write_out(std.bytes.of_str("Spawn: (${spawn.x}, ${spawn.z})\n"))?
+        for i in 1..=12u64 {
+            let pos = finder.next(generator)
+            std.sys.Stdio.write_out(std.bytes.of_str("Stronghold #$i: (${pos.x}, ${pos.z})\n"))?
+        }
+    }
+}

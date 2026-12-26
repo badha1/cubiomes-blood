@@ -1,0 +1,214 @@
+/// The pieces of Nether fortresses.
+namespace cubiomes
+
+/// How often a piece is chosen, and how many there may be. 0 is no limit.
+@derive(Copy)
+priv struct FortressPiece { kind: PieceKind, offset: Pos3, size: Pos3, is_repeatable: bool = false, weight: i32 = 0, count_max: i32 = 0 }
+
+/// Bridges are the numbers 1 to 6 and corridors 7 to 13.
+priv const FORTRESS_PIECES: [FortressPiece; 15] = [
+    FortressPiece { kind: PieceKind.FortressStart, offset: Pos3 {}, size: Pos3 { x: 19, y: 10, z: 19 } },
+    FortressPiece { kind: PieceKind.BridgeStraight, offset: Pos3 { x: -1, y: -3 }, size: Pos3 { x: 5, y: 10, z: 19 }, is_repeatable: true, weight: 30 },
+    FortressPiece { kind: PieceKind.BridgeCrossing, offset: Pos3 { x: -8, y: -3 }, size: Pos3 { x: 19, y: 10, z: 19 }, weight: 10, count_max: 4 },
+    FortressPiece { kind: PieceKind.BridgeFortifiedCrossing, offset: Pos3 { x: -2 }, size: Pos3 { x: 7, y: 9, z: 7 }, weight: 10, count_max: 4 },
+    FortressPiece { kind: PieceKind.BridgeStairs, offset: Pos3 { x: -2 }, size: Pos3 { x: 7, y: 11, z: 7 }, weight: 10, count_max: 3 },
+    FortressPiece { kind: PieceKind.BridgeSpawner, offset: Pos3 { x: -2 }, size: Pos3 { x: 7, y: 8, z: 9 }, weight: 5, count_max: 2 },
+    FortressPiece { kind: PieceKind.BridgeCorridorEntrance, offset: Pos3 { x: -5, y: -3 }, size: Pos3 { x: 13, y: 14, z: 13 }, weight: 5, count_max: 1 },
+    FortressPiece { kind: PieceKind.CorridorStraight, offset: Pos3 { x: -1 }, size: Pos3 { x: 5, y: 7, z: 5 }, is_repeatable: true, weight: 25 },
+    FortressPiece { kind: PieceKind.CorridorCrossing, offset: Pos3 { x: -1 }, size: Pos3 { x: 5, y: 7, z: 5 }, weight: 15, count_max: 5 },
+    FortressPiece { kind: PieceKind.CorridorTurnRight, offset: Pos3 { x: -1 }, size: Pos3 { x: 5, y: 7, z: 5 }, weight: 5, count_max: 10 },
+    FortressPiece { kind: PieceKind.CorridorTurnLeft, offset: Pos3 { x: -1 }, size: Pos3 { x: 5, y: 7, z: 5 }, weight: 5, count_max: 10 },
+    FortressPiece { kind: PieceKind.CorridorStairs, offset: Pos3 { x: -1, y: -7 }, size: Pos3 { x: 5, y: 14, z: 10 }, is_repeatable: true, weight: 10, count_max: 3 },
+    FortressPiece { kind: PieceKind.CorridorTCrossing, offset: Pos3 { x: -3 }, size: Pos3 { x: 9, y: 7, z: 9 }, weight: 7, count_max: 2 },
+    FortressPiece { kind: PieceKind.CorridorNetherWart, offset: Pos3 { x: -5, y: -3 }, size: Pos3 { x: 13, y: 14, z: 13 }, weight: 5, count_max: 2 },
+    FortressPiece { kind: PieceKind.FortressEnd, offset: Pos3 { x: -1, y: -3 }, size: Pos3 { x: 5, y: 10, z: 8 } },
+]
+/// The boxes of the pieces in each direction, and at last one around all of them but the start.
+priv const FORTRESS_BOXES: [[Bounds; 4]; 16] = fortress_boxes()
+priv fn fortress_boxes() -> [[Bounds; 4]; 16] {
+    let boxes = [door_boxes(FORTRESS_REACH_OFFSET, FORTRESS_REACH); 16]
+    for number in 0..FORTRESS_PIECES.len() { boxes[number] = door_boxes(FORTRESS_PIECES[number].offset, FORTRESS_PIECES[number].size) }
+    boxes
+}
+priv const FORTRESS_END: u64 = 14
+priv const FORTRESS_DEPTH_MAX: i32 = 30
+/// The box around all of `FORTRESS_PIECES` but the start.
+priv const FORTRESS_REACH_OFFSET: Pos3 = Pos3 { x: -8, y: -7 }
+priv const FORTRESS_REACH: Pos3 = Pos3 { x: 19, y: 18, z: 19 }
+
+priv struct Fortress {
+    pieces: Vec<Piece> = Vec.with_capacity(PIECES_EXPECTED)
+    boxes: PieceBoxes = PieceBoxes.new(PIECES_EXPECTED, 19)
+    /// The pieces that have not been extended yet.
+    pending: Vec<u64> = Vec.new()
+    random: JavaRandom
+    counts: [i32; 15] = [0; 15]
+    /// The bridges and the corridors.
+    choices: [FortressChoice; 2] = [FortressChoice { first: 1, end: 7 }, FortressChoice { first: 7, end: FORTRESS_END }]
+    /// The number of the last piece that was added, without the ends.
+    last: u64 = 0
+}
+
+/// The pieces of a fortress, starting at height 64. The chests are not listed, but `details` tells
+/// which pieces have one. The distance to the start limits how many pieces fit.
+pub fn fortress_pieces(version: Version, seed: u64, chunk_x: i32, chunk_z: i32) -> Vec<Piece> {
+    let fortress = Fortress { random: fortress_random(version, seed, chunk_x, chunk_z) }
+    let pos = Pos3 { x: chunk_x * 16 + 2, y: 64, z: chunk_z * 16 + 2 }
+    let rotation = start_rotation(version, mut fortress.random)
+    let info = FORTRESS_PIECES[0]
+    let bounds = Bounds.facing(pos, info.offset, info.size, SOUTH)
+    fortress.boxes.push(bounds)
+    fortress.pieces.push(Piece { name: info.kind.name(), kind: info.kind, pos, bounds, rotation })
+    for i in 0..2u64 { fortress.choices[i].update(fortress.counts) }
+    fortress.extend_piece(0)
+    while fortress.pending.len() > 0 {
+        let index = fortress.random.next_int(fortress.pending.len().to_i32()).to_u64()
+        if fortress.pending.try_remove(index) is .Some(next) { fortress.extend_piece(next) }
+    }
+    fortress.pieces
+}
+
+fn fortress_pieces_with_chests(loot: ChestSeeds, chunk_x: i32, chunk_z: i32) -> Vec<Piece> {
+    let pieces = fortress_pieces(loot.version, loot.seed, chunk_x, chunk_z)
+    for piece in mut pieces {
+        if piece.details == 0 { continue }
+        // It is assumed that no two pieces have a chest in the same chunk.
+        let origin = Pos3 { x: piece.pos.x - 1, y: 0, z: piece.pos.z - 1 }
+        let pos = turned_from(origin, piece.rotation, if piece.kind == PieceKind.CorridorTurnLeft { 3 } else { 1 }, 3)
+        piece.add_chests(loot, [(pos, "chests/nether_bridge")], ChestDraws {})
+    }
+    pieces
+}
+
+/// Up to 1.15 the fortress goes on with the numbers that decided on its position.
+priv fn fortress_random(version: Version, seed: u64, chunk_x: i32, chunk_z: i32) -> JavaRandom {
+    if version >= Version.V1_16_1 { return chunk_random(seed, chunk_x, chunk_z) }
+    let r = attempt_random(seed, chunk_x, chunk_z)
+    let _ = r.next_int(3)
+    let _ = r.next_int(8)
+    let _ = r.next_int(8)
+    r
+}
+
+/// The direction of the first piece. Before 1.8 the directions were numbered from the south.
+fn start_rotation(version: Version, mut r: JavaRandom) -> i32 {
+    let rotation = r.next_int(4)
+    if version < Version.V1_8 { rotation ^ 2 } else { rotation }
+}
+
+/// Adds the pieces that follow a piece. Offsets are along the side, and up from the bottom.
+priv fn Fortress.extend_piece(mut fortress: Fortress, index: u64) {
+    let facing = fortress.pieces[index].rotation
+    let left = left_side(facing)
+    let right = right_side(facing)
+    match fortress.pieces[index].kind {
+        .BridgeStraight => fortress.extend(index, facing, 1, 3, false)
+        .BridgeCrossing | .FortressStart => for side in [facing, left, right] { fortress.extend(index, side, 8, 3, false) }
+        .BridgeFortifiedCrossing => for side in [facing, left, right] { fortress.extend(index, side, 2, 0, false) }
+        .BridgeStairs => fortress.extend(index, right, 2, 6, false)
+        .BridgeCorridorEntrance => fortress.extend(index, facing, 5, 3, true)
+        .CorridorStraight | .CorridorStairs => fortress.extend(index, facing, 1, 0, true)
+        .CorridorCrossing => for side in [facing, left, right] { fortress.extend(index, side, 1, 0, true) }
+        .CorridorTurnRight => fortress.extend(index, right, 1, 0, true)
+        .CorridorTurnLeft => fortress.extend(index, left, 1, 0, true)
+        .CorridorTCrossing => for side in [left, right] {
+            let across = if facing == NORTH || facing == WEST { 5 } else { 1 }
+            let is_corridor = fortress.random.next_int(8) != 0
+            fortress.extend(index, side, across, 0, is_corridor)
+        }
+        .CorridorNetherWart => for up in [3i32, 11] { fortress.extend(index, facing, 5, up, true) }
+        _ => {}
+    }
+}
+
+/// Adds a random piece at a side of another one, or an end if nothing else fits.
+priv fn Fortress.extend(mut fortress: Fortress, index: u64, side: i32, across: i32, up: i32, is_corridor: bool) {
+    let bounds = fortress.pieces[index].bounds
+    let depth = fortress.pieces[index].depth + 1
+    let outside = bounds.outside(side, across)
+    let pos = Pos3 { x: outside.x, y: bounds.min.y + up, z: outside.z }
+    fortress.boxes.look_near(FORTRESS_BOXES[15][side.to_u64()].moved(pos))
+    if !is_near_start(fortress.pieces, outside, PIECE_DISTANCE_MAX) {
+        // The game drops the end out here, but still draws the seed of its blocks if it fits.
+        if !fortress.boxes.collides(FORTRESS_BOXES[FORTRESS_END][side.to_u64()].moved(pos)) { fortress.random.skip(1) }
+        return
+    }
+    if depth <= FORTRESS_DEPTH_MAX && fortress.add_random(pos, side, depth, is_corridor) { return }
+    let _ = fortress.add(FORTRESS_END, pos, side, depth)
+}
+
+priv fn Fortress.is_available(fortress: Fortress, number: u64) -> bool {
+    let count_max = FORTRESS_PIECES[number].count_max
+    count_max == 0 || fortress.counts[number] < count_max
+}
+
+/// Which piece each draw chooses. It changes only when there are as many of a piece as there may be.
+priv struct FortressChoice {
+    first: u64
+    end: u64
+    /// The weights add up to at most 72.
+    numbers: [u8; 72] = [0; 72]
+    weight_total: i32 = 0
+    /// Nothing is added once only the pieces without a limit are left.
+    has_limited: bool = false
+}
+
+priv fn FortressChoice.update(mut choice: FortressChoice, counts: [i32; 15]) {
+    choice.weight_total = 0
+    choice.has_limited = false
+    for number in choice.first..choice.end {
+        let piece = FORTRESS_PIECES[number]
+        if piece.count_max > 0 {
+            if counts[number] >= piece.count_max { continue }
+            choice.has_limited = true
+        }
+        for _ in 0..piece.weight {
+            choice.numbers[choice.weight_total.to_u64()] = number.to_u8()
+            choice.weight_total += 1
+        }
+    }
+}
+
+/// Makes five attempts to add a bridge or a corridor. Returns whether one succeeded.
+priv fn Fortress.add_random(mut fortress: Fortress, pos: Pos3, facing: i32, depth: i32, is_corridor: bool) -> bool {
+    let kind = if is_corridor { 1u64 } else { 0 }
+    if !fortress.choices[kind].has_limited { return false }
+    let weight_total = fortress.choices[kind].weight_total
+    let end = fortress.choices[kind].end
+    for _ in 0..5 {
+        let draw = fortress.random.next_int(weight_total)
+        let number = fortress.choices[kind].numbers[draw.to_u64()].to_u64()
+        // A piece that does not fit gives way to the ones after it.
+        while number < end {
+            if fortress.last == number && !FORTRESS_PIECES[number].is_repeatable { break }
+            if fortress.add(number, pos, facing, depth) {
+                if fortress.counts[number] == FORTRESS_PIECES[number].count_max { fortress.choices[kind].update(fortress.counts) }
+                return true
+            }
+            number += 1
+            while number < end && !fortress.is_available(number) { number += 1 }
+        }
+    }
+    false
+}
+
+priv fn Fortress.add(mut fortress: Fortress, number: u64, pos: Pos3, facing: i32, depth: i32) -> bool {
+    let bounds = FORTRESS_BOXES[number][facing.to_u64()].moved(pos)
+    if fortress.boxes.collides(bounds) { return false }
+    let kind = FORTRESS_PIECES[number].kind
+    let details: i32 = 0
+    if kind == PieceKind.CorridorTurnLeft || kind == PieceKind.CorridorTurnRight {
+        if fortress.random.next_int(3) == 0 { details = 1 }
+    }
+    if number == FORTRESS_END {
+        // The seed of the broken edge.
+        fortress.random.skip(1)
+    } else {
+        fortress.last = number
+    }
+    fortress.counts[number] += 1
+    fortress.pending.push(fortress.pieces.len())
+    fortress.boxes.push(bounds)
+    fortress.pieces.push(Piece { name: kind.name(), kind, pos, bounds, rotation: facing, depth, details })
+    true
+}

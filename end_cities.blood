@@ -1,0 +1,233 @@
+/// The pieces of End cities.
+namespace cubiomes
+
+/// The parts that an End city grows. Each may add several pieces, or fail and add none.
+@derive(Copy)
+priv enum EndCityPart {
+    Tower
+    Bridge
+    /// A house at the end of a bridge, this far above the bridge's last piece.
+    House(i32)
+    FatTower
+}
+
+priv const END_CITY_DEPTH_MAX: i32 = 8
+
+priv struct EndCity {
+    pieces: Vec<Piece> = Vec.new()
+    random: JavaRandom
+    /// There is at most one ship. One that is dropped with the part it belongs to counts too.
+    has_ship: bool = false
+}
+
+/// The pieces of an End city, starting at height 0. The chests are not listed.
+pub fn end_city_pieces(seed: u64, chunk_x: i32, chunk_z: i32) -> Vec<Piece> {
+    let city = EndCity { random: chunk_random(seed, chunk_x, chunk_z) }
+    let rotation = city.random.next_int(4)
+    city.pieces.push(end_city_piece(PieceKind.BaseFloor, Pos3 { x: chunk_x * 16 + 8, y: 0, z: chunk_z * 16 + 8 }, rotation))
+    let top = city.add(PieceKind.SecondFloor1, 0, rotation, Pos3 { x: -1, y: 0, z: -1 })
+    top = city.add(PieceKind.ThirdFloor1, top, rotation, Pos3 { x: -1, y: 4, z: -1 })
+    top = city.add(PieceKind.ThirdRoof, top, rotation, Pos3 { x: -1, y: 8, z: -1 })
+    let _ = city.grow(EndCityPart.Tower, top, 0, 1)
+    city.pieces
+}
+
+fn end_city_pieces_with_chests(loot: ChestSeeds, chunk_x: i32, chunk_z: i32) -> Vec<Piece> {
+    let pieces = end_city_pieces(loot.seed, chunk_x, chunk_z)
+    let table = "chests/end_city_treasure"
+    let draws = ChestDraws { has_template: true }
+    // It is assumed that no two pieces have a chest in the same chunk.
+    for piece in mut pieces {
+        let origin = Pos3 { x: piece.pos.x - 1, y: 0, z: piece.pos.z - 1 }
+        let turns = piece.rotation
+        match piece.kind {
+            .FatTowerTop => piece.add_chests(loot, [(turned_from(origin, turns, 3, 11), table.clone()), (turned_from(origin, turns, 5, 13), table.clone())], draws)
+            .EndShip => piece.add_chests(loot, [(turned_from(origin, turns, 5, 7), table.clone()), (turned_from(origin, turns, 7, 7), table.clone())], draws)
+            .ThirdFloor2 => piece.add_chests(loot, [(turned_from(origin, turns, 6, 2), table.clone())], draws)
+            _ => {}
+        }
+    }
+    pieces
+}
+
+priv fn end_city_piece_size(kind: PieceKind) -> Pos3 {
+    match kind {
+        .BaseFloor => Pos3 { x: 9, y: 3, z: 9 }
+        .BaseRoof => Pos3 { x: 11, y: 1, z: 11 }
+        .BridgeEnd => Pos3 { x: 4, y: 5, z: 1 }
+        .BridgeGentleStairs => Pos3 { x: 4, y: 6, z: 7 }
+        .BridgePiece => Pos3 { x: 4, y: 5, z: 3 }
+        .BridgeSteepStairs => Pos3 { x: 4, y: 6, z: 3 }
+        .FatTowerBase => Pos3 { x: 12, y: 3, z: 12 }
+        .FatTowerMiddle => Pos3 { x: 12, y: 7, z: 12 }
+        .FatTowerTop => Pos3 { x: 16, y: 5, z: 16 }
+        .SecondFloor1 | .SecondFloor2 => Pos3 { x: 11, y: 7, z: 11 }
+        .SecondRoof => Pos3 { x: 13, y: 1, z: 13 }
+        .EndShip => Pos3 { x: 12, y: 23, z: 28 }
+        .ThirdFloor1 | .ThirdFloor2 => Pos3 { x: 13, y: 7, z: 13 }
+        .ThirdRoof => Pos3 { x: 15, y: 1, z: 15 }
+        .TowerBase => Pos3 { x: 6, y: 6, z: 6 }
+        .TowerPiece => Pos3 { x: 6, y: 3, z: 6 }
+        .TowerTop => Pos3 { x: 8, y: 4, z: 8 }
+        _ => Pos3 {}
+    }
+}
+
+priv fn end_city_piece(kind: PieceKind, pos: Pos3, rotation: i32) -> Piece {
+    Piece { name: kind.name(), kind, pos, bounds: Bounds.turned(pos, end_city_piece_size(kind), rotation), rotation }
+}
+
+/// Adds a piece at an offset from an earlier one, which turns with that one. Returns its index.
+@overflow(wrap)
+priv fn EndCity.add(mut city: EndCity, kind: PieceKind, previous: u64, rotation: i32, offset: Pos3) -> u64 {
+    let base = city.pieces[previous].pos
+    let step = turned_step(city.pieces[previous].rotation, offset.x, offset.z)
+    city.pieces.push(end_city_piece(kind, Pos3 { x: base.x + step.x, y: base.y + offset.y, z: base.z + step.z }, rotation))
+    city.pieces.len() - 1
+}
+
+/// Grows a part from the piece `from`. The part is dropped if it fails or runs into the pieces from
+/// `start` on, which are those that the caller has added itself. The recursion is limited by
+/// `END_CITY_DEPTH_MAX`.
+priv fn EndCity.grow(mut city: EndCity, part: EndCityPart, from: u64, start: u64, depth: i32) -> bool {
+    if depth > END_CITY_DEPTH_MAX { return false }
+    let first = city.pieces.len()
+    let is_complete = match part {
+        .Tower => city.add_tower(from, depth)
+        .Bridge => city.add_bridge(from, depth)
+        .House(rise) => city.add_house(from, rise, depth)
+        .FatTower => city.add_fat_tower(from, depth)
+    }
+    if !is_complete || !city.fits(from, start, first) {
+        city.pieces.truncate(first)
+        return false
+    }
+    true
+}
+
+/// Marks the new pieces, from `first` on, as one part. They may only touch the part that they grow
+/// from, which is recognized by its mark.
+priv fn EndCity.fits(mut city: EndCity, from: u64, start: u64, first: u64) -> bool {
+    let mark = city.random.next(32)
+    for i in first..city.pieces.len() {
+        city.pieces[i].depth = mark
+        let bounds = city.pieces[i].bounds
+        for j in start..first {
+            if !city.pieces[j].bounds.intersects(bounds) { continue }
+            if city.pieces[j].depth != city.pieces[from].depth { return false }
+            break
+        }
+    }
+    true
+}
+
+/// Where bridges leave a tower: the turns relative to it, and the offset.
+priv const TOWER_BRIDGES: [(i32, Pos3); 4] = [
+    (0, Pos3 { x: 1, y: -1, z: 0 }), (1, Pos3 { x: 6, y: -1, z: 1 }), (3, Pos3 { x: 0, y: -1, z: 5 }), (2, Pos3 { x: 5, y: -1, z: 6 }),
+]
+priv const FAT_TOWER_BRIDGES: [(i32, Pos3); 4] = [
+    (0, Pos3 { x: 4, y: -1, z: 0 }), (1, Pos3 { x: 12, y: -1, z: 4 }), (3, Pos3 { x: 0, y: -1, z: 8 }), (2, Pos3 { x: 8, y: -1, z: 12 }),
+]
+
+/// Each of the four bridges is there half of the time. `start` is the first piece of the tower.
+priv fn EndCity.add_bridges(mut city: EndCity, bridges: [(i32, Pos3)], from: u64, start: u64, depth: i32) {
+    let rotation = city.pieces[from].rotation
+    for bridge in bridges {
+        if city.random.next(1) == 0 { continue }
+        let end = city.add(PieceKind.BridgeEnd, from, (rotation + bridge.0) & 3, bridge.1)
+        let _ = city.grow(EndCityPart.Bridge, end, start, depth + 1)
+    }
+}
+
+priv fn EndCity.add_tower(mut city: EndCity, from: u64, depth: i32) -> bool {
+    let start = city.pieces.len()
+    let rotation = city.pieces[from].rotation
+    let x = 3 + city.random.next_int(2)
+    let z = 3 + city.random.next_int(2)
+    let top = city.add(PieceKind.TowerBase, from, rotation, Pos3 { x, y: -3, z })
+    top = city.add(PieceKind.TowerPiece, top, rotation, Pos3 { y: 7 })
+    let has_bridges = city.random.next_int(3) == 0
+    // The game takes the bridges' height from the last floor, whichever floor was chosen.
+    let floors = 1 + city.random.next_int(3)
+    for i in 0..floors {
+        top = city.add(PieceKind.TowerPiece, top, rotation, Pos3 { y: 4 })
+        if i < floors - 1 { if city.random.next(1) != 0 { has_bridges = true } }
+    }
+    if has_bridges {
+        city.add_bridges(TOWER_BRIDGES, top, start, depth)
+    } else if depth != 7 {
+        return city.grow(EndCityPart.FatTower, top, start, depth + 1)
+    }
+    let _ = city.add(PieceKind.TowerTop, top, rotation, Pos3 { x: -1, y: 4, z: -1 })
+    true
+}
+
+/// A bridge that ends at a ship or at another house.
+priv fn EndCity.add_bridge(mut city: EndCity, from: u64, depth: i32) -> bool {
+    let start = city.pieces.len()
+    let rotation = city.pieces[from].rotation
+    let length = 1 + city.random.next_int(4)
+    let end = city.add(PieceKind.BridgePiece, from, rotation, Pos3 { z: -4 })
+    city.pieces[end].depth = -1
+    let rise: i32 = 0
+    for _ in 0..length {
+        if city.random.next(1) != 0 {
+            end = city.add(PieceKind.BridgePiece, end, rotation, Pos3 { y: rise, z: -4 })
+            rise = 0
+            continue
+        }
+        end = if city.random.next(1) != 0 {
+            city.add(PieceKind.BridgeSteepStairs, end, rotation, Pos3 { y: rise, z: -4 })
+        } else {
+            city.add(PieceKind.BridgeGentleStairs, end, rotation, Pos3 { y: rise, z: -8 })
+        }
+        rise = 4
+    }
+    let is_ship = if city.has_ship { false } else { city.random.next_int(10 - depth) == 0 }
+    if is_ship {
+        let x = -8 + city.random.next_int(8)
+        let z = -70 + city.random.next_int(10)
+        end = city.add(PieceKind.EndShip, end, rotation, Pos3 { x, y: rise, z })
+        city.has_ship = true
+    } else if !city.grow(EndCityPart.House(rise + 1), end, start, depth + 1) {
+        return false
+    }
+    end = city.add(PieceKind.BridgeEnd, end, (rotation + 2) & 3, Pos3 { x: 4, y: rise })
+    city.pieces[end].depth = -1
+    true
+}
+
+/// A house of one to three floors. A tower may grow from the higher ones.
+priv fn EndCity.add_house(mut city: EndCity, from: u64, rise: i32, depth: i32) -> bool {
+    let start = city.pieces.len()
+    let rotation = city.pieces[from].rotation
+    let top = city.add(PieceKind.BaseFloor, from, rotation, Pos3 { x: -3, y: rise, z: -11 })
+    let floors = 1 + city.random.next_int(3)
+    if floors == 1 {
+        let _ = city.add(PieceKind.BaseRoof, top, rotation, Pos3 { x: -1, y: 4, z: -1 })
+        return true
+    }
+    top = city.add(PieceKind.SecondFloor2, top, rotation, Pos3 { x: -1, y: 0, z: -1 })
+    if floors == 2 {
+        top = city.add(PieceKind.SecondRoof, top, rotation, Pos3 { x: -1, y: 8, z: -1 })
+    } else {
+        top = city.add(PieceKind.ThirdFloor2, top, rotation, Pos3 { x: -1, y: 4, z: -1 })
+        top = city.add(PieceKind.ThirdRoof, top, rotation, Pos3 { x: -1, y: 8, z: -1 })
+    }
+    let _ = city.grow(EndCityPart.Tower, top, start, depth + 1)
+    true
+}
+
+priv fn EndCity.add_fat_tower(mut city: EndCity, from: u64, depth: i32) -> bool {
+    let start = city.pieces.len()
+    let rotation = city.pieces[from].rotation
+    let top = city.add(PieceKind.FatTowerBase, from, rotation, Pos3 { x: -3, y: 4, z: -3 })
+    top = city.add(PieceKind.FatTowerMiddle, top, rotation, Pos3 { y: 4 })
+    for _ in 0..2 {
+        if city.random.next_int(3) == 0 { break }
+        top = city.add(PieceKind.FatTowerMiddle, top, rotation, Pos3 { y: 8 })
+        city.add_bridges(FAT_TOWER_BRIDGES, top, start, depth)
+    }
+    let _ = city.add(PieceKind.FatTowerTop, top, rotation, Pos3 { x: -2, y: 8, z: -2 })
+    true
+}

@@ -1,0 +1,426 @@
+/// The pieces that structures are built from, with the chests in them.
+///
+/// Heights are those that the pieces have before the game moves the structure to the terrain.
+namespace cubiomes
+
+/// A chest, barrel or dispenser, with the seed that the game gives to its loot table.
+pub struct Chest {
+    pub pos: Pos
+    /// The name of the loot table without its namespace, such as "chests/igloo_chest".
+    pub table: str
+    pub seed: u64
+}
+
+/// What a piece is. Pieces that are placed from a template are told apart by their name only.
+@derive(Copy, Eq)
+pub enum PieceKind {
+    Template
+    // End cities.
+    BaseFloor, BaseRoof, BridgeEnd, BridgeGentleStairs, BridgePiece, BridgeSteepStairs, FatTowerBase, FatTowerMiddle, FatTowerTop
+    SecondFloor1, SecondFloor2, SecondRoof, EndShip, ThirdFloor1, ThirdFloor2, ThirdRoof, TowerBase, TowerPiece, TowerTop
+    // Nether fortresses.
+    FortressStart, BridgeStraight, BridgeCrossing, BridgeFortifiedCrossing, BridgeStairs, BridgeSpawner, BridgeCorridorEntrance
+    CorridorStraight, CorridorCrossing, CorridorTurnRight, CorridorTurnLeft, CorridorStairs, CorridorTCrossing, CorridorNetherWart
+    FortressEnd
+    // Strongholds.
+    Straight, PrisonHall, LeftTurn, RightTurn, RoomCrossing, StraightStairsDown, StairsDown, FiveCrossing, ChestCorridor, Library
+    PortalRoom, FillerCorridor
+    // Mineshafts.
+    MineCorridor, MineCrossing, MineRoom, MineStairs
+    // Villages before 1.14.
+    Well, Road, SmallHouse, Church, House, WoodHut, Hall, LargeField, SmallField, Blacksmith, LargeHouse, Torch
+}
+
+/// A box of blocks. Both corners belong to it.
+@derive(Copy, Eq)
+pub struct Bounds {
+    pub min: Pos3 = Pos3 {}
+    pub max: Pos3 = Pos3 {}
+}
+
+pub struct Piece {
+    /// The game's name for the piece or its template.
+    pub name: str
+    pub kind: PieceKind = PieceKind.Template
+    pub pos: Pos3
+    /// All zero for the pieces whose size does not matter here: those of structures that
+    /// `structure_pieces` does not simulate in full.
+    pub bounds: Bounds = Bounds {}
+    /// Clockwise quarter turns. 0 faces north for pieces that are placed by their direction.
+    pub rotation: i32 = 0
+    pub depth: i32 = 0
+    /// Fortress corridors that turn: 1 if there is a chest.
+    ///
+    /// Strongholds: bit n is the n-th optional door of a straight piece or a five-way crossing, or
+    /// the n-th portal frame with an eye, and bit 12 is a lit portal. 1 is a crossing with a chest.
+    ///
+    /// Mineshaft corridors: bit 0 is rails, bit 1 cobwebs with a spider spawner, and bit 2 is set
+    /// once that spawner has been placed.
+    pub details: i32 = 0
+    pub chests: Vec<Chest> = Vec.new()
+}
+
+/// The pieces of a structure whose position is known, or `None` if they are not known for this
+/// type and version.
+///
+/// `biome` is the biome at the structure, which selects the variant. For outposts and bastions only
+/// the pieces that always have a chest are listed. Villages need a generator: see
+/// `Generator.village_pieces`.
+pub fn structure_pieces(kind: StructureKind, version: Version, seed: u64, x: i32, z: i32, biome: i32) -> Option<Vec<Piece>> {
+    let chunk_x = x >> 4
+    let chunk_z = z >> 4
+    let origin = Pos3 { x: chunk_x * 16, y: 64, z: chunk_z * 16 }
+    if kind == StructureKind.SwampHut { return .Some([Piece { name: "TeSH", pos: origin }]) }
+    if kind == StructureKind.Treasure || kind == StructureKind.Fortress || kind == StructureKind.Stronghold || kind == StructureKind.Mineshaft {
+        // These have no variants.
+        let loot = ChestSeeds { version, seed, salt: structure_salt(kind, version, biome)? }
+        return .Some(match kind {
+            .Treasure => [treasure_piece(loot, origin)]
+            .Fortress => fortress_pieces_with_chests(loot, chunk_x, chunk_z)
+            .Stronghold => stronghold_pieces_with_chests(loot, chunk_x, chunk_z)
+            _ => mineshaft_pieces_with_chests(loot, chunk_x, chunk_z)
+        })
+    }
+    if kind == StructureKind.EndCity {
+        return .Some(end_city_pieces_with_chests(ChestSeeds { version, seed, salt: structure_salt(kind, version, biome)? }, chunk_x, chunk_z))
+    }
+    let variant = StructureVariant.of(kind, version, seed, x, z, biome)?
+    let loot = ChestSeeds { version, seed, salt: structure_salt(kind, version, variant.biome)? }
+    match kind {
+        .DesertPyramid => .Some([desert_pyramid_piece(loot, origin)])
+        .JungleTemple => .Some([jungle_temple_piece(loot, origin)])
+        .Igloo => .Some(igloo_pieces(loot, variant, origin))
+        .Outpost => .Some([outpost_piece(loot, variant, origin)])
+        .Bastion => .Some([bastion_piece(loot, variant, origin)])
+        .Shipwreck => .Some([shipwreck_piece(loot, variant, origin)])
+        .RuinedPortal | .RuinedPortalNether => .Some([ruined_portal_piece(loot, variant, x, z)])
+        .OceanRuin => .Some(ocean_ruin_pieces(loot, variant, chunk_x, chunk_z))
+        .AbandonedCamp => abandoned_camp_pieces(loot, variant, chunk_x, chunk_z)
+        _ => .None
+    }
+}
+
+// ── Boxes ──────────────────────────────────────────────────────────────────────
+
+/// Directions, as clockwise quarter turns from north.
+pub const NORTH: i32 = 0
+pub const EAST: i32 = 1
+pub const SOUTH: i32 = 2
+pub const WEST: i32 = 3
+
+pub fn Bounds.intersects(a: Bounds, b: Bounds) -> bool {
+    a.max.x >= b.min.x && a.min.x <= b.max.x && a.max.z >= b.min.z && a.min.z <= b.max.z && a.max.y >= b.min.y && a.min.y <= b.max.y
+}
+
+pub fn Bounds.intersects_chunk(bounds: Bounds, block_x: i32, block_z: i32) -> bool {
+    bounds.max.x >= block_x && bounds.min.x <= block_x + 15 && bounds.max.z >= block_z && bounds.min.z <= block_z + 15
+}
+
+/// The box of a piece that one enters at `pos` while going in the direction `facing`. `offset` is
+/// the position of its near left corner, or its near right one towards the south and west.
+@overflow(wrap)
+fn Bounds.facing(pos: Pos3, offset: Pos3, size: Pos3, facing: i32) -> Bounds {
+    let near = offset.z
+    let far = offset.z + size.z - 1
+    let low = offset.x
+    let high = offset.x + size.x - 1
+    let y = pos.y + offset.y
+    let top = y + size.y - 1
+    match facing {
+        0 => Bounds { min: Pos3 { x: pos.x + low, y, z: pos.z - far }, max: Pos3 { x: pos.x + high, y: top, z: pos.z - near } }
+        1 => Bounds { min: Pos3 { x: pos.x + near, y, z: pos.z + low }, max: Pos3 { x: pos.x + far, y: top, z: pos.z + high } }
+        2 => Bounds { min: Pos3 { x: pos.x + low, y, z: pos.z + near }, max: Pos3 { x: pos.x + high, y: top, z: pos.z + far } }
+        _ => Bounds { min: Pos3 { x: pos.x - far, y, z: pos.z + low }, max: Pos3 { x: pos.x - near, y: top, z: pos.z + high } }
+    }
+}
+
+/// The box between a corner and the corner that is `size` away from it before the rotation.
+@overflow(wrap)
+fn Bounds.turned(corner: Pos3, size: Pos3, rotation: i32) -> Bounds {
+    let far = turned_step(rotation, size.x, size.z)
+    Bounds {
+        min: Pos3 { x: corner.x + std.num.min(far.x, 0), y: corner.y, z: corner.z + std.num.min(far.z, 0) }
+        max: Pos3 { x: corner.x + std.num.max(far.x, 0), y: corner.y + size.y, z: corner.z + std.num.max(far.z, 0) }
+    }
+}
+
+/// The block just outside a side of the box, `across` blocks from that side's low corner.
+@overflow(wrap)
+fn Bounds.outside(bounds: Bounds, side: i32, across: i32) -> Pos {
+    match side {
+        0 => Pos { x: bounds.min.x + across, z: bounds.min.z - 1 }
+        1 => Pos { x: bounds.max.x + 1, z: bounds.min.z + across }
+        2 => Pos { x: bounds.min.x + across, z: bounds.max.z + 1 }
+        _ => Pos { x: bounds.min.x - 1, z: bounds.min.z + across }
+    }
+}
+
+/// The world position of a block inside a piece, as the game computes it for pieces that are placed
+/// by their direction.
+@overflow(wrap)
+fn Bounds.block(bounds: Bounds, rotation: i32, x: i32, z: i32) -> Pos {
+    match rotation {
+        0 => Pos { x: bounds.min.x + x, z: bounds.max.z - z }
+        1 => Pos { x: bounds.min.x + z, z: bounds.min.z + x }
+        2 => Pos { x: bounds.min.x + x, z: bounds.min.z + z }
+        _ => Pos { x: bounds.max.x - z, z: bounds.min.z + x }
+    }
+}
+
+/// The side that such pieces call their left. It is the west or the north side, whichever way they
+/// face, so that it is not always on the left.
+fn left_side(facing: i32) -> i32 { if facing & 1 == 0 { WEST } else { NORTH } }
+fn right_side(facing: i32) -> i32 { if facing & 1 == 0 { EAST } else { SOUTH } }
+
+fn Pos.is_in_chunk(pos: Pos, block_x: i32, block_z: i32) -> bool { pos.x >> 4 == block_x >> 4 && pos.z >> 4 == block_z >> 4 }
+
+/// The boxes of the pieces so far, in order, for finding out what a new piece would run into.
+///
+/// All that may be placed at one door lies within a small box around it, and few pieces reach into
+/// that. So they are looked up once for each door, and the candidates are only compared with those.
+/// Which boxes are hit is hard to predict, so that the tests avoid branches.
+struct PieceBoxes {
+    all: Vec<PackedBounds>
+    groups: Vec<BoxGroup>
+    near: Vec<PackedBounds>
+    /// How many strips a box within which `look_near` searches can reach into.
+    strip_count: i32
+}
+
+/// For 64 boxes, which of them reach into each strip of eight blocks along x and along z. The strips
+/// repeat every 256 blocks, so that a set bit is only a hint.
+@derive(Copy)
+priv struct BoxGroup { x: [u64; 32] = [0; 32], z: [u64; 32] = [0; 32] }
+
+@derive(Copy)
+struct PackedBounds { min: simd<i32, 4>, max: simd<i32, 4> }
+
+@inline
+fn Bounds.packed(bounds: Bounds) -> PackedBounds {
+    PackedBounds {
+        min: std.simd.i32x4.from_array([bounds.min.x, bounds.min.y, bounds.min.z, 0])
+        max: std.simd.i32x4.from_array([bounds.max.x, bounds.max.y, bounds.max.z, 0])
+    }
+}
+
+@inline
+fn PackedBounds.intersects(a: PackedBounds, b: PackedBounds) -> bool {
+    std.simd.boolx4.bitmask((a.min <= b.max) & (b.min <= a.max)) == 15
+}
+
+/// `reach_max` is the longest side of the boxes that `look_near` gets.
+fn PieceBoxes.new(count: u64, reach_max: i32) -> PieceBoxes {
+    PieceBoxes {
+        all: Vec.with_capacity(count), groups: Vec.with_capacity(count / 64 + 1), near: Vec.with_capacity(16)
+        strip_count: (reach_max + 6) / 8 + 1
+    }
+}
+
+@overflow(wrap)
+fn PieceBoxes.push(mut boxes: PieceBoxes, bounds: Bounds) {
+    let index = boxes.all.len()
+    if index % 64 == 0 { boxes.groups.push(BoxGroup {}) }
+    let group = index / 64
+    let bit = 1u64 << (index % 64)
+    for strip in bounds.min.x >> 3..=bounds.max.x >> 3 { boxes.groups[group].x[(strip & 31).to_u64()] |= bit }
+    for strip in bounds.min.z >> 3..=bounds.max.z >> 3 { boxes.groups[group].z[(strip & 31).to_u64()] |= bit }
+    boxes.all.push(bounds.packed())
+}
+
+/// Selects the boxes that `collides` looks at from now on: those that reach into `reach`.
+@overflow(wrap)
+fn PieceBoxes.look_near(mut boxes: PieceBoxes, reach: Bounds) {
+    boxes.near.clear()
+    let packed = reach.packed()
+    let x = reach.min.x >> 3
+    let z = reach.min.z >> 3
+    for group in 0..boxes.groups.len() {
+        let along_x: u64 = 0
+        let along_z: u64 = 0
+        for strip in 0..boxes.strip_count {
+            along_x |= boxes.groups[group].x[((x + strip) & 31).to_u64()]
+            along_z |= boxes.groups[group].z[((z + strip) & 31).to_u64()]
+        }
+        let hints = along_x & along_z
+        while hints != 0 {
+            let bounds = boxes.all[group * 64 + std.u64.trailing_zeros(hints)]
+            hints &= hints - 1
+            if bounds.intersects(packed) { boxes.near.push(bounds) }
+        }
+    }
+}
+
+/// Whether a box within the last `look_near` runs into a piece.
+@inline
+fn PieceBoxes.collides(boxes: PieceBoxes, bounds: Bounds) -> bool {
+    let packed = bounds.packed()
+    let hits: i32 = 0
+    for i in 0..boxes.near.len() { hits += if boxes.near[i].intersects(packed) { 1 } else { 0 } }
+    hits > 0
+}
+
+/// The first piece that a box within the last `look_near` runs into.
+fn PieceBoxes.first_hit(boxes: PieceBoxes, bounds: Bounds) -> Option<Bounds> {
+    let packed = bounds.packed()
+    for i in 0..boxes.near.len() {
+        if !boxes.near[i].intersects(packed) { continue }
+        let min = std.simd.i32x4.to_array(boxes.near[i].min)
+        let max = std.simd.i32x4.to_array(boxes.near[i].max)
+        return .Some(Bounds { min: Pos3 { x: min[0], y: min[1], z: min[2] }, max: Pos3 { x: max[0], y: max[1], z: max[2] } })
+    }
+    .None
+}
+
+/// The boxes of a piece for each direction, relative to the position where one enters it.
+fn door_boxes(offset: Pos3, size: Pos3) -> [Bounds; 4] {
+    [
+        Bounds.facing(Pos3 {}, offset, size, NORTH), Bounds.facing(Pos3 {}, offset, size, EAST)
+        Bounds.facing(Pos3 {}, offset, size, SOUTH), Bounds.facing(Pos3 {}, offset, size, WEST)
+    ]
+}
+
+@inline @overflow(wrap)
+fn Bounds.moved(bounds: Bounds, by: Pos3) -> Bounds {
+    Bounds {
+        min: Pos3 { x: bounds.min.x + by.x, y: bounds.min.y + by.y, z: bounds.min.z + by.z }
+        max: Pos3 { x: bounds.max.x + by.x, y: bounds.max.y + by.y, z: bounds.max.z + by.z }
+    }
+}
+
+/// Room for the pieces of most large structures. It is not a limit.
+const PIECES_EXPECTED: u64 = 160
+
+/// Pieces are no longer added this far from the start of a fortress, stronghold or village.
+const PIECE_DISTANCE_MAX: i32 = 112
+
+fn is_near_start(pieces: [Piece], pos: Pos, distance_max: i32) -> bool requires pieces.len() > 0 {
+    let start = pieces[0].bounds.min
+    (pos.x - start.x).abs() <= distance_max && (pos.z - start.z).abs() <= distance_max
+}
+
+/// The boxes of all pieces together. The heights are included.
+fn pieces_bounds(pieces: [Piece]) -> Bounds requires pieces.len() > 0 {
+    let all = pieces[0].bounds
+    for i in 1..pieces.len() {
+        let bounds = pieces[i].bounds
+        all.min = Pos3 { x: std.num.min(all.min.x, bounds.min.x), y: std.num.min(all.min.y, bounds.min.y), z: std.num.min(all.min.z, bounds.min.z) }
+        all.max = Pos3 { x: std.num.max(all.max.x, bounds.max.x), y: std.num.max(all.max.y, bounds.max.y), z: std.num.max(all.max.z, bounds.max.z) }
+    }
+    all
+}
+
+// ── Chests ─────────────────────────────────────────────────────────────────────
+
+/// What the loot of a structure's chests is seeded from.
+@derive(Copy)
+struct ChestSeeds { version: Version, seed: u64, salt: StructureSalt }
+
+/// The random numbers that a structure uses in the chunk of a block.
+fn ChestSeeds.random(loot: ChestSeeds, pos: Pos) -> RandomSource {
+    let kind = if loot.version <= Version.V1_17 { RandomKind.Java } else { RandomKind.XoroshiroJava }
+    RandomSource.new(kind, loot.salt.seed(population_seed(loot.version, loot.seed, pos.x & -16, pos.z & -16)))
+}
+
+/// What a structure draws in each chunk before the seeds of its chests.
+@derive(Copy)
+struct ChestDraws {
+    /// It looks for the ground first.
+    has_ground: bool = false
+    /// It is placed from a template, which draws a seed for each chest that is then not used.
+    has_template: bool = false
+}
+
+/// Adds the chests of a piece that is alone in its chunks. In each chunk, the chests draw their
+/// seeds in the order in which they are listed.
+fn Piece.add_chests(mut piece: Piece, loot: ChestSeeds, chests: [(Pos, str)], draws: ChestDraws) {
+    for i in 0..chests.len() {
+        let pos = chests[i].0
+        let before = 0u64
+        let total = 0u64
+        for j in 0..chests.len() {
+            if !chests[j].0.is_in_chunk(pos.x, pos.z) { continue }
+            total += 1
+            if j < i { before += 1 }
+        }
+        let r = loot.random(pos)
+        if draws.has_ground { let _ = r.next_int(3) }
+        for _ in 0..before + (if draws.has_template { total } else { 0 }) { let _ = r.next_long() }
+        piece.chests.push(Chest { pos, table: chests[i].1.clone(), seed: r.next_long() })
+    }
+}
+
+/// A position relative to `origin` that turns with the structure.
+@overflow(wrap)
+fn turned_from(origin: Pos3, rotation: i32, x: i32, z: i32) -> Pos {
+    let step = turned_step(rotation, x, z)
+    Pos { x: origin.x + step.x, z: origin.z + step.z }
+}
+
+/// The game's name for a piece that is not known by its template alone.
+pub fn PieceKind.name(kind: PieceKind) -> str {
+    match kind {
+        .Template => ""
+        .BaseFloor => "base_floor"
+        .BaseRoof => "base_roof"
+        .BridgeEnd => "bridge_end"
+        .BridgeGentleStairs => "bridge_gentle_stairs"
+        .BridgePiece => "bridge_piece"
+        .BridgeSteepStairs => "bridge_steep_stairs"
+        .FatTowerBase => "fat_tower_base"
+        .FatTowerMiddle => "fat_tower_middle"
+        .FatTowerTop => "fat_tower_top"
+        .SecondFloor1 => "second_floor_1"
+        .SecondFloor2 => "second_floor_2"
+        .SecondRoof => "second_roof"
+        .EndShip => "ship"
+        .ThirdFloor1 => "third_floor_1"
+        .ThirdFloor2 => "third_floor_2"
+        .ThirdRoof => "third_roof"
+        .TowerBase => "tower_base"
+        .TowerPiece => "tower_piece"
+        .TowerTop => "tower_top"
+        .FortressStart => "NeStart"
+        .BridgeStraight => "NeBS"
+        .BridgeCrossing => "NeBCr"
+        .BridgeFortifiedCrossing => "NeRC"
+        .BridgeStairs => "NeSR"
+        .BridgeSpawner => "NeMT"
+        .BridgeCorridorEntrance => "NeCE"
+        .CorridorStraight => "NeSC"
+        .CorridorCrossing => "NeSCSC"
+        .CorridorTurnRight => "NeSCRT"
+        .CorridorTurnLeft => "NeSCLT"
+        .CorridorStairs => "NeCCS"
+        .CorridorTCrossing => "NeCTB"
+        .CorridorNetherWart => "NeCSR"
+        .FortressEnd => "NeBEF"
+        .Straight => "SHS"
+        .PrisonHall => "SHPH"
+        .LeftTurn => "SHLT"
+        .RightTurn => "SHRT"
+        .RoomCrossing => "SHRC"
+        .StraightStairsDown => "SHSSD"
+        .StairsDown => "SHSD"
+        .FiveCrossing => "SH5C"
+        .ChestCorridor => "SHCC"
+        .Library => "SHLi"
+        .PortalRoom => "SHPR"
+        .FillerCorridor => "SHFC"
+        .MineCorridor => "MSCorridor"
+        .MineCrossing => "MSCrossing"
+        .MineRoom => "MSRoom"
+        .MineStairs => "MSStairs"
+        .Well => "ViStart"
+        .Road => "ViSR"
+        .SmallHouse => "ViSH"
+        .Church => "ViST"
+        .House => "ViBH"
+        .WoodHut => "ViSmH"
+        .Hall => "ViPH"
+        .LargeField => "ViDF"
+        .SmallField => "ViF"
+        .Blacksmith => "ViS"
+        .LargeHouse => "ViTRH"
+        .Torch => "ViL"
+    }
+}

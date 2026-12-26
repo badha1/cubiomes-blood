@@ -1,0 +1,160 @@
+/// The pieces of abandoned camps: a tent and a campsite.
+namespace cubiomes
+
+/// The chests of a template are strings of letters: "b" is a barrel, "c" a common chest and "s" a
+/// secret chest.
+priv struct CampBiome {
+    biome: i32
+    name: str
+    tents: [str; 10]
+    camps: [str; 4]
+}
+
+/// `None` if the biome has no camps.
+///
+/// All chests of a template are given the position of its middle. It is assumed that they are in the
+/// chunk there, and that the campsite is next to the tent.
+fn abandoned_camp_pieces(loot: ChestSeeds, variant: StructureVariant, chunk_x: i32, chunk_z: i32) -> Option<Vec<Piece>>
+    requires variant.start >= 1 && variant.start <= 10 {
+    let index = camp_biome_index(variant.biome)?
+    let number = variant.start
+    let rotation = variant.rotation
+    let origin = Pos3 { x: chunk_x * 16, y: 0, z: chunk_z * 16 }
+    let name = CAMP_BIOMES[index].name
+    // One of the tents lost two barrels before 26.4.
+    let has_one_barrel = variant.biome == Biome.WINDSWEPT_FOREST && number == 6 && loot.version < Version.V26_4
+    let tent = Piece { name: "abandoned_camp/tent/$name/tent_${name}_$number", pos: origin, rotation }
+    tent.add_camp_chests(loot, turned_from(origin, rotation, 8, 8), if has_one_barrel { "b" } else { CAMP_BIOMES[index].tents[(number - 1).to_u64()] })
+
+    let campsite = pick_campsite(loot.seed, chunk_x, chunk_z)
+    let middle = turned_from(origin, rotation, -8, 8)
+    let camp = Piece { name: campsite_name(name, campsite), pos: origin, rotation }
+    camp.add_camp_chests(loot, middle, if campsite < 45 { DEFAULT_CAMPS[campsite] } else { CAMP_BIOMES[index].camps[campsite - 45] })
+    .Some([move tent, move camp])
+}
+
+priv fn camp_biome_index(biome: i32) -> Option<u64> {
+    for i in 0..CAMP_BIOMES.len() { if CAMP_BIOMES[i].biome == biome { return .Some(i) } }
+    .None
+}
+
+/// The number of the campsite, from 0. The game shuffles all 49 and takes the first.
+priv fn pick_campsite(seed: u64, chunk_x: i32, chunk_z: i32) -> u64 {
+    let r = chunk_random(seed, chunk_x, chunk_z)
+    // The rotation and the tent.
+    r.skip(2)
+    let numbers: [u64; 49] = [0; 49]
+    for i in 0..49u64 { numbers[i] = i }
+    for i in 0..48u64 {
+        let last = 48 - i
+        let other = r.next_int(last.to_i32() + 1).to_u64()
+        let number = numbers[other]
+        numbers[other] = numbers[last]
+        numbers[last] = number
+    }
+    numbers[0]
+}
+
+priv fn campsite_name(biome: str, campsite: u64) -> str {
+    let number = campsite % 15 + 1
+    match campsite / 15 {
+        0 => "abandoned_camp/camp/default/campsite_default_chest_$number"
+        1 => "abandoned_camp/camp/default/campsite_default_barrel_$number"
+        2 => "abandoned_camp/camp/default/campsite_default_special_$number"
+        _ => "abandoned_camp/camp/$biome/campsite_${biome}_$number"
+    }
+}
+
+priv fn Piece.add_camp_chests(mut piece: Piece, loot: ChestSeeds, pos: Pos, letters: str) {
+    let r = loot.random(pos)
+    for i in 0..letters.len {
+        let table = match std.text.byte(letters, i) {
+            'b' => "barrels/abandoned_camp_barrel"
+            'c' => "chests/abandoned_camp_common_chest"
+            _ => "chests/abandoned_camp_secret_chest"
+        }
+        piece.chests.push(Chest { pos, table, seed: r.next_long() })
+    }
+}
+
+/// 15 campsites with a chest, 15 with a barrel and 15 special ones, which every biome can have.
+priv const DEFAULT_CAMPS: [str; 45] = [
+    "c", "c", "c", "c", "c", "sc", "sc", "sc", "sc", "sc", "c", "c", "c", "c", "c",
+    "b", "b", "b", "b", "b", "b", "b", "b", "b", "b", "sb", "sb", "sb", "sb", "sb",
+    "sc", "c", "c", "sb", "b", "sb", "b", "sb", "c", "cc", "c", "b", "sc", "b", "bc",
+]
+
+priv const CAMP_BIOMES: [CampBiome; 18] = [
+    CampBiome {
+        biome: Biome.BAMBOO_JUNGLE, name: "bamboo_jungle",
+        tents: ["b", "bbb", "b", "bb", "c", "cc", "cb", "c", "c", "bb"], camps: ["c", "b", "sc", "b"],
+    },
+    CampBiome {
+        biome: Biome.BIRCH_FOREST, name: "birch_forest",
+        tents: ["c", "c", "b", "c", "c", "b", "b", "b", "c", "bb"], camps: ["c", "c", "cbb", "c"],
+    },
+    CampBiome {
+        biome: Biome.CHERRY_GROVE, name: "cherry_grove",
+        tents: ["c", "c", "b", "c", "c", "ccc", "c", "c", "cc", "bb"], camps: ["c", "b", "sc", "sbbb"],
+    },
+    CampBiome {
+        biome: Biome.DAPPLED_FOREST, name: "dappled_forest",
+        tents: ["b", "bbb", "b", "bb", "c", "bc", "c", "c", "c", "bb"], camps: ["c", "b", "sb", "sc"],
+    },
+    CampBiome {
+        biome: Biome.FLOWER_FOREST, name: "flower_forest",
+        tents: ["b", "c", "c", "c", "c", "c", "bb", "c", "c", "bb"], camps: ["c", "sc", "bc", "sb"],
+    },
+    CampBiome {
+        biome: Biome.FOREST, name: "forest",
+        tents: ["b", "b", "b", "bbb", "c", "c", "bb", "c", "c", "b"], camps: ["b", "c", "sc", "sc"],
+    },
+    CampBiome {
+        biome: Biome.MEADOW, name: "meadow",
+        tents: ["c", "bbbb", "c", "bb", "b", "b", "c", "b", "b", "c"], camps: ["c", "c", "sb", "sb"],
+    },
+    CampBiome {
+        biome: Biome.OLD_GROWTH_BIRCH_FOREST, name: "old_growth_birch_forest",
+        tents: ["c", "c", "c", "c", "c", "b", "b", "b", "b", "b"], camps: ["c", "sbb", "c", "sc"],
+    },
+    CampBiome {
+        biome: Biome.OLD_GROWTH_PINE_TAIGA, name: "old_growth_pine_taiga",
+        tents: ["b", "bb", "b", "bb", "c", "c", "cb", "c", "c", "c"], camps: ["b", "sc", "c", "sc"],
+    },
+    CampBiome {
+        biome: Biome.OLD_GROWTH_SPRUCE_TAIGA, name: "old_growth_spruce_taiga",
+        tents: ["b", "b", "b", "bb", "c", "c", "cb", "c", "b", "bb"], camps: ["b", "b", "c", "sb"],
+    },
+    CampBiome {
+        biome: Biome.PALE_GARDEN, name: "pale_garden",
+        tents: ["c", "b", "b", "bb", "c", "c", "b", "c", "c", "bb"], camps: ["b", "sc", "c", "sc"],
+    },
+    CampBiome {
+        biome: Biome.SAVANNA, name: "savanna",
+        tents: ["c", "c", "c", "c", "c", "b", "b", "b", "b", "b"], camps: ["b", "sb", "c", "sb"],
+    },
+    CampBiome {
+        biome: Biome.SNOWY_TAIGA, name: "snowy_taiga",
+        tents: ["c", "bbb", "b", "c", "b", "b", "b", "b", "b", "c"], camps: ["sc", "c", "b", "b"],
+    },
+    CampBiome {
+        biome: Biome.SPARSE_JUNGLE, name: "sparse_jungle",
+        tents: ["b", "bb", "b", "bb", "c", "ccc", "cb", "c", "cc", "bb"], camps: ["c", "sbb", "c", "sbbb"],
+    },
+    CampBiome {
+        biome: Biome.SWAMP, name: "swamp",
+        tents: ["b", "b", "b", "b", "b", "c", "cb", "c", "c", "c"], camps: ["c", "sb", "cb", "sb"],
+    },
+    CampBiome {
+        biome: Biome.TAIGA, name: "taiga",
+        tents: ["c", "b", "c", "b", "c", "c", "c", "b", "b", "bb"], camps: ["c", "b", "b", "sc"],
+    },
+    CampBiome {
+        biome: Biome.WINDSWEPT_FOREST, name: "windswept_forest",
+        tents: ["b", "bb", "c", "b", "c", "bbb", "b", "c", "b", "bb"], camps: ["b", "c", "sb", "sc"],
+    },
+    CampBiome {
+        biome: Biome.WOODED_BADLANDS, name: "wooded_badlands",
+        tents: ["bbbb", "b", "b", "bb", "b", "c", "c", "c", "cc", "bb"], camps: ["bb", "c", "sb", "sb"],
+    },
+]

@@ -1,0 +1,547 @@
+/// The positions of ores in the chunks of the Overworld and the Nether, from 1.13 on.
+namespace cubiomes
+
+/// The ores, named after the features of the game. An ore can place several veins per chunk, and
+/// some blocks have several ores with their own heights and sizes.
+@derive(Copy, Eq, Ord)
+pub enum Ore {
+    Andesite, Blackstone, BuriedDiamond, BuriedLapis, Clay, Coal, Copper, Deepslate, DeltasGold, DeltasQuartz, Diamond
+    Diorite, Dirt, Emerald, ExtraGold, Gold, Granite, Gravel, Infested, Iron, Lapis, LargeCopper, LargeDebris, LargeDiamond
+    LowerAndesite, LowerCoal, LowerDiorite, LowerGold, LowerGranite, LowerRedstone, Magma, MediumDiamond, MiddleIron
+    NetherGold, NetherGravel, NetherQuartz, Redstone, SmallDebris, SmallIron, SoulSand, Tuff, UpperAndesite, UpperCoal
+    UpperDiorite, UpperGranite, UpperIron
+}
+
+/// How an ore draws the height of a vein.
+@derive(Copy)
+pub enum OreHeights {
+    /// `(bottom, top, height)`: `bottom` plus a number below `height - top`.
+    Range(i32, i32, i32)
+    /// `(middle, spread)`: most often near `middle`, and less than `spread` away from it.
+    DepthAverage(i32, i32)
+    /// The heights of emeralds up to 1.16.
+    Emerald
+    /// The heights of magma up to 1.16, around the lava sea.
+    Magma
+    /// `(min, max)`: every height is as likely, or always `min` if that is not below `max`.
+    Uniform(i32, i32)
+    /// `(min, max)`: most often in the middle.
+    Triangle(i32, i32)
+}
+
+/// The blocks that an ore can replace.
+@derive(Copy, Eq)
+pub enum OreHost { OverworldStone, IceCaves, NetherStone, Stone, Netherrack }
+
+/// The settings of an ore in a version.
+@derive(Copy)
+pub struct OreConfig {
+    pub ore: Ore
+    /// The place of the ore among the features of its step, which seeds its random numbers.
+    pub index: i32
+    pub step: i32
+    pub size: i32
+    /// The number of veins per chunk, or the chunks per vein of rare ores.
+    pub count: i32
+    pub heights: OreHeights
+    pub block: Block
+    pub replaces: OreHost
+    /// The chance that a block of the vein is left out if it touches air.
+    pub discard_chance: f32
+}
+
+/// The settings of an ore in a biome, or `None` if the version does not have the ore.
+pub fn OreConfig.of(ore: Ore, version: Version, biome: i32) -> Option<OreConfig> {
+    let general: Option<OreConfig> = .None
+    for row in ORE_ROWS {
+        if row.config.ore != ore || version < row.since || version > row.until { continue }
+        if row.biome == biome { return .Some(row.config) }
+        if row.biome == Biome.NONE { general = .Some(row.config) }
+    }
+    general
+}
+
+pub fn OreConfig.dimension(config: OreConfig) -> Dimension {
+    match config.replaces {
+        .OverworldStone | .IceCaves | .Stone => .Overworld
+        .NetherStone | .Netherrack => .Nether
+    }
+}
+
+/// Whether an ore can replace a block.
+pub fn OreHost.has(host: OreHost, block: Block) -> bool {
+    match host {
+        .Stone => block == Block.Stone
+        .Netherrack => block == Block.Netherrack
+        .NetherStone => block == Block.Netherrack || block == Block.Basalt || block == Block.Blackstone
+        .OverworldStone => is_overworld_stone(block)
+        .IceCaves => is_overworld_stone(block) || block == Block.Calcite || block == Block.PackedIce
+    }
+}
+
+priv fn is_overworld_stone(block: Block) -> bool {
+    match block {
+        .Stone | .Granite | .Diorite | .Andesite | .Deepslate | .Tuff => true
+        _ => false
+    }
+}
+
+/// Whether an ore generates in a biome.
+pub fn is_viable_ore_biome(ore: Ore, version: Version, biome: i32) -> bool {
+    match ore {
+        .Dirt | .LowerGranite | .UpperGranite => biome != Biome.ICE_CAVES && Biome.is_overworld(version, biome)
+        .Emerald | .Infested => is_mountain_ore_biome(biome)
+        .ExtraGold => Biome.is_badlands(biome)
+        // Up to 1.19.2 the deep dark has the large copper veins of dripstone caves (MC-255133).
+        .LargeCopper => biome == Biome.DRIPSTONE_CAVES || (biome == Biome.DEEP_DARK && version <= Version.V1_19_2)
+        .Clay => biome == Biome.LUSH_CAVES
+        .LargeDebris | .Magma | .SmallDebris => Biome.dimension(biome) == Dimension.Nether
+        .Blackstone | .NetherGold | .NetherQuartz | .NetherGravel => match biome {
+            Biome.NETHER_WASTES | Biome.SOUL_SAND_VALLEY | Biome.CRIMSON_FOREST | Biome.WARPED_FOREST => true
+            _ => false
+        }
+        .DeltasGold | .DeltasQuartz => biome == Biome.BASALT_DELTAS
+        .SoulSand => biome == Biome.SOUL_SAND_VALLEY
+        _ => Biome.is_overworld(version, biome)
+    }
+}
+
+priv fn is_mountain_ore_biome(biome: i32) -> bool {
+    match biome {
+        Biome.MOUNTAINS | Biome.MOUNTAIN_EDGE | Biome.WOODED_MOUNTAINS | Biome.GRAVELLY_MOUNTAINS => true
+        Biome.MODIFIED_GRAVELLY_MOUNTAINS | Biome.MEADOW | Biome.GROVE | Biome.SNOWY_SLOPES => true
+        Biome.JAGGED_PEAKS | Biome.FROZEN_PEAKS | Biome.STONY_PEAKS | Biome.CHERRY_GROVE => true
+        _ => false
+    }
+}
+
+/// The biome that decides which ores a chunk has. From 1.18 on it depends on the height `y`.
+@overflow(wrap)
+pub fn Generator.ore_biome(generator: Generator, chunk_x: i32, chunk_z: i32, y: i32) -> i32 {
+    if generator.version <= Version.V1_15 { return generator.biome_at(1, chunk_x * 16 + 8, 0, chunk_z * 16 + 8) }
+    let cell_y = if generator.version <= Version.V1_17 { 0 } else { y >> 2 }
+    generator.biome_at(4, chunk_x * 4 + 2, cell_y, chunk_z * 4 + 2)
+}
+
+/// Every position where an ore of a chunk can place a block, in the order of the game.
+///
+/// The blocks that are there are not known, so the caller must check that `config.replaces` has
+/// them, and that blocks of an ore with a discard chance do not touch air. A block that the game
+/// does not place can change the random numbers of the ones after it. `surface` is needed where
+/// `Generator.approximate_heights` needs it. Without it, no ores generate there.
+pub fn Generator.ores(generator: Generator, surface: Option<SurfaceNoise>, config: OreConfig, chunk_x: i32, chunk_z: i32) -> Vec<Pos3>
+    requires config.size <= VEIN_SIZE_MAX {
+    let presence = generator.ore_presence(config.ore)
+    if presence == OrePresence.Nowhere { return Vec.new() }
+    let version = generator.version
+    let population = population_seed(version, generator.seed, chunk_x * 16, chunk_z * 16)
+    let salt = StructureSalt { generation_step: config.step, decorator_index: config.index }
+    let kind: RandomKind = if version <= Version.V1_17 { .Java } else { .XoroshiroJava }
+    let random = RandomSource.new(kind, salt.seed(population))
+    let positions: Vec<Pos3> = Vec.new()
+    let ground = GroundHeights.new(config, chunk_x, chunk_z)
+    for _ in 0..ore_count(config, mut random) {
+        let origin = ore_origin(config, version, chunk_x, chunk_z, mut random)
+        if presence == OrePresence.SomeBiomes {
+            let biome = generator.biome_at(1, origin.x, origin.y, origin.z)
+            if !is_viable_ore_biome(config.ore, version, biome) { continue }
+            if version >= Version.V26_4 && !is_same_feature(config, OreConfig.of(config.ore, version, biome)) { continue }
+        }
+        generator.place_ore(surface, config, origin, mut ground, mut random, mut positions)
+    }
+    positions
+}
+
+/// The largest size of a vein that the game allows.
+priv const VEIN_SIZE_MAX: i32 = 64
+
+/// What the dimension of a generator says about an ore.
+@derive(Copy, Eq)
+priv enum OrePresence { Everywhere, Nowhere, SomeBiomes }
+
+/// Finds the ores for which looking up the biome of each vein is needless.
+priv fn Generator.ore_presence(generator: Generator, ore: Ore) -> OrePresence {
+    // Older versions had no such ores, and other biomes.
+    if generator.version < Version.V1_13 { return .SomeBiomes }
+    let is_nether_ore = match ore {
+        .LargeDebris | .Magma | .SmallDebris | .SoulSand | .DeltasGold | .DeltasQuartz => true
+        .Blackstone | .NetherGold | .NetherQuartz | .NetherGravel => true
+        _ => false
+    }
+    if generator.dimension != (if is_nether_ore { Dimension.Nether } else { Dimension.Overworld }) { return .Nowhere }
+    // From 26.4 on, the ice caves have their own ores.
+    if generator.version >= Version.V26_4 { return .SomeBiomes }
+    match ore {
+        .Emerald | .Infested | .ExtraGold | .LargeCopper | .Clay => .SomeBiomes
+        .Blackstone | .NetherGold | .NetherQuartz | .NetherGravel | .DeltasGold | .DeltasQuartz | .SoulSand => .SomeBiomes
+        _ => .Everywhere
+    }
+}
+
+priv fn is_same_feature(config: OreConfig, other: Option<OreConfig>) -> bool {
+    if other is .Some(found) { return found.index == config.index && found.step == config.step }
+    false
+}
+
+/// Draws the number of veins in a chunk.
+priv fn ore_count(config: OreConfig, mut random: RandomSource) -> i32 {
+    match config.ore {
+        .LargeDiamond | .UpperAndesite | .UpperDiorite | .UpperGranite => if random.next_float() < 1.0 / config.count.to_f32() { 1 } else { 0 }
+        .LowerGold => random.next_int_between(0, 1)
+        _ => config.count
+    }
+}
+
+/// Draws a height.
+pub fn OreHeights.draw(heights: OreHeights, mut random: RandomSource) -> i32 {
+    match heights {
+        .Range(bottom, top, height) => random.next_int(height - top) + bottom
+        .DepthAverage(middle, spread) => {
+            let first = random.next_int(spread)
+            first + random.next_int(spread) - spread + middle
+        }
+        .Emerald => random.next_int(28) + 4
+        .Magma => random.next_int(10) + 27
+        .Uniform(min, max) => if min > max { min } else { random.next_int_between(min, max) }
+        .Triangle(min, max) => {
+            let half = (max - min) / 2
+            let first = random.next_int_between(0, max - min - half)
+            min + first + random.next_int_between(0, half)
+        }
+    }
+}
+
+/// Draws a position in the chunk that begins at a block position.
+priv fn position_in_chunk(config: OreConfig, version: Version, block_x: i32, block_z: i32, mut random: RandomSource) -> Pos3 {
+    let x = block_x + random.next_int(16)
+    if version <= Version.V1_14 {
+        let y = config.heights.draw(mut random)
+        return Pos3 { x, y, z: block_z + random.next_int(16) }
+    }
+    let z = block_z + random.next_int(16)
+    Pos3 { x, y: config.heights.draw(mut random), z }
+}
+
+/// Emeralds were single blocks up to 1.17, all of them placed from the corner of the chunk.
+priv fn is_single_emerald(config: OreConfig, version: Version) -> bool { config.ore == Ore.Emerald && version <= Version.V1_17 }
+
+priv fn ore_origin(config: OreConfig, version: Version, chunk_x: i32, chunk_z: i32, mut random: RandomSource) -> Pos3 {
+    if is_single_emerald(config, version) { return Pos3 { x: chunk_x * 16, y: 0, z: chunk_z * 16 } }
+    position_in_chunk(config, version, chunk_x * 16, chunk_z * 16, mut random)
+}
+
+priv fn Generator.place_ore(generator: Generator, surface: Option<SurfaceNoise>, config: OreConfig, origin: Pos3, mut ground: GroundHeights, mut random: RandomSource, mut positions: Vec<Pos3>) {
+    let version = generator.version
+    if version >= Version.V26_4 { skip_hosted_ore(config, version, mut random) }
+    if is_single_emerald(config, version) {
+        let count = if version <= Version.V1_16 { 3 + random.next_int(6) } else { random.next_int_between(3, 8) }
+        for _ in 0..count { positions.push(position_in_chunk(config, version, origin.x, origin.z, mut random)) }
+        return
+    }
+    if config.ore == Ore.LargeDebris || config.ore == Ore.SmallDebris {
+        scatter_ore(config, origin, mut random, mut positions)
+        return
+    }
+    let vein = Vein.new(config, origin, mut random)
+    if !generator.reaches_surface(surface, vein, mut ground) { return }
+    let spheres = vein_spheres(config.size, vein, mut random)
+    if version >= Version.V26_4 {
+        drop_covered_spheres_by_index(mut spheres, vein)
+        fill_columns(config, vein, spheres, mut random, mut positions)
+    } else {
+        drop_covered_spheres(mut spheres)
+        fill_spheres(config, version, vein, spheres, mut random, mut positions)
+    }
+}
+
+/// From 26.4 on, ores of biomes with their own stone first try to place another ore. This takes
+/// the random numbers of that try, assuming that it succeeds.
+priv fn skip_hosted_ore(config: OreConfig, version: Version, mut random: RandomSource) {
+    if config.dimension() != Dimension.Overworld { return }
+    match config.block {
+        .Gravel | .Andesite | .Diorite => { return }
+        _ => {}
+    }
+    if OreConfig.of(config.ore, version, Biome.PLAINS) is .Some(normal) {
+        if config.index == normal.index { return }
+        let _ = random.next_float()
+        let _ = random.next_int(3)
+        let _ = random.next_int(3)
+        random.skip(40)
+    }
+}
+
+/// Places the single blocks of ancient debris, each further from the origin than the last.
+priv fn scatter_ore(config: OreConfig, origin: Pos3, mut random: RandomSource, mut positions: Vec<Pos3>) {
+    for i in 0..random.next_int(config.size + 1) {
+        let reach = std.num.min(i, 7).to_f32()
+        let x = scatter_offset(reach, mut random)
+        let y = scatter_offset(reach, mut random)
+        let z = scatter_offset(reach, mut random)
+        positions.push(Pos3 { x: origin.x + x, y: origin.y + y, z: origin.z + z })
+    }
+}
+
+priv fn scatter_offset(reach: f32, mut random: RandomSource) -> i32 {
+    let first = random.next_float()
+    ((first - random.next_float()) * reach).round().to_i32()
+}
+
+/// The line through a vein, and the box around it.
+@derive(Copy)
+priv struct Vein {
+    x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64
+    start: Pos3
+    /// The width of the box along x and z, and its height.
+    width: i32
+    height: i32
+}
+
+@derive(Copy)
+priv struct VeinSphere { x: f64, y: f64, z: f64, radius: f64 }
+
+/// The radius of the thickest vein of an ore, in blocks.
+priv fn vein_margin(config: OreConfig) -> i32 { ((config.size.to_f32() / 16.0 * 2.0 + 1.0) / 2.0).ceil().to_i32() }
+
+/// How far a vein can be from its origin along x and z, in blocks.
+priv fn vein_reach(config: OreConfig) -> i32 { (config.size.to_f32() / 8.0).ceil().to_i32() + vein_margin(config) }
+
+priv fn Vein.new(config: OreConfig, origin: Pos3, mut random: RandomSource) -> Vein {
+    let angle = (random.next_float() * std.f64.PI.to_f32()).to_f64()
+    let length = config.size.to_f32() / 8.0
+    let margin = vein_margin(config)
+    let reach = vein_reach(config)
+    let offset_x = angle.sin() * length.to_f64()
+    let offset_z = angle.cos() * length.to_f64()
+    let y0 = (origin.y + random.next_int(3) - 2).to_f64()
+    let y1 = (origin.y + random.next_int(3) - 2).to_f64()
+    Vein {
+        x0: origin.x.to_f64() + offset_x
+        x1: origin.x.to_f64() - offset_x
+        y0, y1
+        z0: origin.z.to_f64() + offset_z
+        z1: origin.z.to_f64() - offset_z
+        start: Pos3 { x: origin.x - reach, y: origin.y - 2 - margin, z: origin.z - reach }
+        width: 2 * reach
+        height: 2 * (2 + margin)
+    }
+}
+
+/// The ground heights around a chunk at scale 1:4, as far as the veins of the chunk needed them.
+priv struct GroundHeights {
+    /// The first cell, and the number of cells along x and z.
+    x: i32
+    z: i32
+    side: i32
+    /// Not a number where the height is still unknown.
+    heights: Vec<f32>
+}
+
+@overflow(wrap)
+priv fn GroundHeights.new(config: OreConfig, chunk_x: i32, chunk_z: i32) -> GroundHeights {
+    let reach = vein_reach(config)
+    let side = ((16 + 2 * reach) >> 2) + 2
+    GroundHeights { x: (chunk_x * 16 - reach) >> 2, z: (chunk_z * 16 - reach) >> 2, side, heights: Vec.filled((side * side).to_u64(), std.f32.NAN) }
+}
+
+/// Whether some ground under the box of a vein is at least as high as the bottom of the box.
+/// Outside the Overworld the ground counts as 128 blocks high.
+@overflow(wrap)
+priv fn Generator.reaches_surface(generator: Generator, surface: Option<SurfaceNoise>, vein: Vein, mut ground: GroundHeights) -> bool {
+    if generator.dimension != Dimension.Overworld { return vein.start.y <= 128 }
+    let end = if generator.version >= Version.V26_4 { vein.width - 1 } else { vein.width }
+    let x_first = (vein.start.x >> 2) - ground.x
+    let x_last = ((vein.start.x + end) >> 2) - ground.x
+    let z_first = (vein.start.z >> 2) - ground.z
+    let z_last = ((vein.start.z + end) >> 2) - ground.z
+    // One high column is enough, so the heights that are already known come first.
+    for x in x_first..=x_last {
+        for z in z_first..=z_last {
+            let height = ground.heights[(x * ground.side + z).to_u64()]
+            if !height.is_nan() && vein.start.y <= height.floor().to_i32() { return true }
+        }
+    }
+    let heights: [f32; 1] = [0.0]
+    let ids: [i32; 0] = []
+    for x in x_first..=x_last {
+        for z in z_first..=z_last {
+            let at = (x * ground.side + z).to_u64()
+            if !ground.heights[at].is_nan() { continue }
+            if !generator.approximate_heights(surface, mut heights, mut ids, Area { x: ground.x + x, z: ground.z + z, width: 1, height: 1 }) { return false }
+            ground.heights[at] = heights[0]
+            if vein.start.y <= heights[0].floor().to_i32() { return true }
+        }
+    }
+    false
+}
+
+priv fn vein_spheres(count: i32, vein: Vein, mut random: RandomSource) -> Vec<VeinSphere> {
+    let spheres: Vec<VeinSphere> = Vec.new()
+    for i in 0..count {
+        let part = i.to_f32() / count.to_f32()
+        let size = random.next_double() * count.to_f64() / 16.0
+        let swell = (table_sin((std.f64.PI.to_f32() * part).to_f64()) + 1.0).to_f64()
+        spheres.push(VeinSphere {
+            x: lerp(part.to_f64(), vein.x0, vein.x1)
+            y: lerp(part.to_f64(), vein.y0, vein.y1)
+            z: lerp(part.to_f64(), vein.z0, vein.z1)
+            radius: (swell * size + 1.0) / 2.0
+        })
+    }
+    spheres
+}
+
+/// Gives spheres inside another sphere a negative radius.
+priv fn drop_covered_spheres(mut spheres: Vec<VeinSphere>) {
+    for i in 0..spheres.len() {
+        let sphere = spheres[i]
+        if sphere.radius <= 0.0 { continue }
+        for j in i + 1..spheres.len() {
+            let other = spheres[j]
+            if other.radius <= 0.0 { continue }
+            let x = sphere.x - other.x
+            let y = sphere.y - other.y
+            let z = sphere.z - other.z
+            let difference = sphere.radius - other.radius
+            if difference * difference <= x * x + y * y + z * z { continue }
+            if difference > 0.0 {
+                spheres[j].radius = -1.0
+            } else {
+                spheres[i].radius = -1.0
+                break
+            }
+        }
+    }
+}
+
+/// Does what `drop_covered_spheres` does with the distances that 26.4 estimates.
+priv fn drop_covered_spheres_by_index(mut spheres: Vec<VeinSphere>, vein: Vein) {
+    let x = vein.x1 - vein.x0
+    let y = vein.y1 - vein.y0
+    let z = vein.z1 - vein.z0
+    let step = (x * x + y * y + z * z).sqrt() / spheres.len().to_f64()
+    let radius_max = 0.0
+    for sphere in spheres { radius_max = std.num.max(radius_max, sphere.radius) }
+    for i in 0..spheres.len() {
+        let radius = spheres[i].radius
+        if radius <= 0.0 { continue }
+        for j in i + 1..spheres.len() {
+            if spheres[j].radius <= 0.0 { continue }
+            let distance = (j - i).to_f64() * step
+            let difference = radius - spheres[j].radius
+            if difference * difference > distance * distance {
+                if difference <= 0.0 {
+                    spheres[i].radius = -1.0
+                    break
+                }
+                spheres[j].radius = -1.0
+            }
+            if distance > radius_max { break }
+        }
+    }
+}
+
+/// Blocks of ores with a discard chance draw a number to decide whether air matters to them.
+priv fn append_ore(config: OreConfig, position: Pos3, mut random: RandomSource, mut positions: Vec<Pos3>) {
+    if config.discard_chance > 0.0 && config.discard_chance < 1.0 { let _ = random.next_float() }
+    positions.push(position)
+}
+
+/// The first and last block along an axis that a sphere can reach.
+priv fn sphere_span(center: f64, radius: f64, start: i32) -> (i32, i32) {
+    let first = std.num.max((center - radius).floor().to_i32(), start)
+    (first, std.num.max((center + radius).floor().to_i32(), first))
+}
+
+priv fn fill_spheres(config: OreConfig, version: Version, vein: Vein, spheres: Vec<VeinSphere>, mut random: RandomSource, mut positions: Vec<Pos3>) {
+    let y_min = if version <= Version.V1_17 { 0 } else { -64 }
+    let y_max = if version <= Version.V1_17 { 255 } else { 319 }
+    // The blocks along z that are already placed, as one bit each. A vein is at most 26 blocks wide.
+    assert vein.width <= 64
+    let rows: Vec<u64> = Vec.filled((vein.width * vein.height).to_u64(), 0u64)
+    for sphere in spheres {
+        if sphere.radius < 0.0 { continue }
+        let (x_first, x_last) = sphere_span(sphere.x, sphere.radius, vein.start.x)
+        let (y_first, y_last) = sphere_span(sphere.y, sphere.radius, vein.start.y)
+        let (z_first, z_last) = sphere_span(sphere.z, sphere.radius, vein.start.z)
+        for x in x_first..=x_last {
+            let part_x = (x.to_f64() + 0.5 - sphere.x) / sphere.radius
+            if part_x * part_x >= 1.0 { continue }
+            for y in std.num.max(y_first, y_min)..=std.num.min(y_last, y_max) {
+                let part_y = (y.to_f64() + 0.5 - sphere.y) / sphere.radius
+                if part_x * part_x + part_y * part_y >= 1.0 { continue }
+                let (first, last) = sphere_row(sphere, part_x * part_x + part_y * part_y, z_first, z_last)
+                if first > last { continue }
+                let row = (x - vein.start.x + (y - vein.start.y) * vein.width).to_u64()
+                let covered = (std.u64.MAX >> (63 - (last - first)).to_u64()) << (first - vein.start.z).to_u64()
+                let added = covered & ~rows[row]
+                rows[row] = rows[row] | covered
+                while added != 0 {
+                    let z = vein.start.z + std.u64.trailing_zeros(added).to_i32()
+                    added = added & (added - 1)
+                    append_ore(config, Pos3 { x, y, z }, mut random, mut positions)
+                }
+            }
+        }
+    }
+}
+
+/// Whether a block is inside a sphere. `across` is its squared distance along the other axes, in radii.
+@inline(always)
+priv fn is_in_sphere(sphere: VeinSphere, across: f64, z: i32) -> bool {
+    let part_z = (z.to_f64() + 0.5 - sphere.z) / sphere.radius
+    across + part_z * part_z < 1.0
+}
+
+/// The first and last block inside a sphere in a row along z. The first is after the last if there is none.
+@inline
+priv fn sphere_row(sphere: VeinSphere, across: f64, z_first: i32, z_last: i32) -> (i32, i32) {
+    // The root can round to a neighboring block, so the test of the game decides at both ends.
+    let half = (1.0 - across).sqrt() * sphere.radius
+    let first = std.num.max((sphere.z - 0.5 - half).ceil().to_i32(), z_first)
+    let last = std.num.min((sphere.z - 0.5 + half).floor().to_i32(), z_last)
+    while first > z_first && is_in_sphere(sphere, across, first - 1) { first -= 1 }
+    while last < z_last && is_in_sphere(sphere, across, last + 1) { last += 1 }
+    while first <= last && !is_in_sphere(sphere, across, first) { first += 1 }
+    while first <= last && !is_in_sphere(sphere, across, last) { last -= 1 }
+    (first, last)
+}
+
+/// From 26.4 on, a vein fills every column from the lowest to the highest block of its spheres.
+priv fn fill_columns(config: OreConfig, vein: Vein, spheres: Vec<VeinSphere>, mut random: RandomSource, mut positions: Vec<Pos3>) {
+    let columns: Vec<(i32, i32)> = Vec.filled((vein.width * vein.width).to_u64(), (std.i32.MAX, std.i32.MIN))
+    for sphere in spheres {
+        if sphere.radius >= 0.0 { widen_columns(config, vein, sphere, mut columns) }
+    }
+    for x in 0..vein.width {
+        for z in 0..vein.width {
+            let (first, last) = columns[(x * vein.width + z).to_u64()]
+            if first > last { continue }
+            for y in first..=last { append_ore(config, Pos3 { x: vein.start.x + x, y, z: vein.start.z + z }, mut random, mut positions) }
+        }
+    }
+}
+
+priv fn widen_columns(config: OreConfig, vein: Vein, sphere: VeinSphere, mut columns: [(i32, i32)]) {
+    let is_overworld = config.dimension() == Dimension.Overworld
+    let y_min = if is_overworld { -64 } else { 0 }
+    let y_max = if is_overworld { 319 } else { 255 }
+    let (x_first, x_last) = sphere_span(sphere.x, sphere.radius, vein.start.x)
+    let (z_first, z_last) = sphere_span(sphere.z, sphere.radius, vein.start.z)
+    for x in x_first..=std.num.min(x_last, vein.start.x + vein.width - 1) {
+        let offset_x = x.to_f64() + 0.5 - sphere.x
+        let rest_x = sphere.radius * sphere.radius - offset_x * offset_x
+        if rest_x <= 0.0 { continue }
+        for z in z_first..=std.num.min(z_last, vein.start.z + vein.width - 1) {
+            let offset_z = z.to_f64() + 0.5 - sphere.z
+            let rest = rest_x - offset_z * offset_z
+            if rest <= 0.0 { continue }
+            let half = rest.sqrt()
+            let first = std.num.max((sphere.y - 0.5 - half).floor().to_i32() + 1, y_min)
+            let last = std.num.min((sphere.y - 0.5 + half).ceil().to_i32() - 1, y_max)
+            if first > last { continue }
+            let cell = ((x - vein.start.x) * vein.width + z - vein.start.z).to_u64()
+            columns[cell] = (std.num.min(columns[cell].0, first), std.num.max(columns[cell].1, last))
+        }
+    }
+}

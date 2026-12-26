@@ -1,0 +1,64 @@
+/// Areas and volumes for biome generation.
+namespace cubiomes
+
+/// A volume in cells of `scale` blocks.
+///
+/// The horizontal scale is 1, 4, 16, 64 or 256. The vertical scale is 1:1 at scale 1 and 1:4 at
+/// every other scale. A volume is stored as `out[iy * size_x * size_z + iz * size_x + ix]`.
+///
+/// The area at sea level in blocks is `Range { scale: 1, x, z, size_x, size_z, y: 63 }`, and the
+/// one in biome cells is `Range { scale: 4, x, z, size_x, size_z, y: 15 }`.
+@derive(Copy, Eq)
+pub struct Range {
+    pub scale: i32
+    pub x: i32
+    pub z: i32
+    pub size_x: i32
+    pub size_z: i32
+    pub y: i32 = 0
+    pub size_y: i32 = 1
+}
+
+/// The number of cells in the volume.
+@inline @overflow(wrap)
+pub fn Range.len(range: Range) -> u64 { range.plane_len() * range.size_y.to_u64() }
+
+/// The number of cells in one horizontal plane.
+@inline @overflow(wrap)
+pub fn Range.plane_len(range: Range) -> u64 { range.size_x.to_u64() * range.size_z.to_u64() }
+
+/// The cell at an index of the volume, as x, y and z.
+@inline @overflow(wrap)
+pub fn Range.position(range: Range, index: u64) -> (i32, i32, i32) {
+    let in_plane = index % range.plane_len()
+    let row = in_plane / range.size_x.to_u64()
+    (range.x + (in_plane % range.size_x.to_u64()).to_i32(), range.y + (index / range.plane_len()).to_i32(), range.z + row.to_i32())
+}
+
+@inline
+pub fn Range.area(range: Range) -> Area {
+    Area { x: range.x, z: range.z, width: range.size_x, height: range.size_z }
+}
+
+/// The 1:4 cells that the Voronoi zoom may read for a range of blocks.
+@overflow(wrap)
+pub fn Range.voronoi_source(range: Range) -> Range requires range.scale == 1 {
+    let x = range.x - 2
+    let y = range.y - 2
+    let z = range.z - 2
+    Range {
+        scale: 4
+        x: x >> 2
+        z: z >> 2
+        size_x: ((x + range.size_x) >> 2) - (x >> 2) + 2
+        size_z: ((z + range.size_z) >> 2) - (z >> 2) + 2
+        y: y >> 2
+        size_y: ((y + range.size_y) >> 2) - (y >> 2) + 2
+    }
+}
+
+/// Copies the lowest plane of a volume to the planes above it.
+priv fn repeat_plane(mut out: [i32], range: Range) {
+    let len = range.plane_len()
+    for i in len..range.len() { out[i] = out[i - len] }
+}

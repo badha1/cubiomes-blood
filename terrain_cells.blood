@@ -1,0 +1,155 @@
+/// Terrain cells that sample the density at their corners only as far as it decides about blocks.
+///
+/// A cell whose corners all have the same sign is all air or all solid, and a few octaves are
+/// usually enough to tell the sign. Only the other cells need exact densities.
+namespace cubiomes
+
+/// What is known about the density at a corner.
+@derive(Copy, Eq)
+priv enum Corner {
+    New
+    /// Certainly not positive.
+    Air
+    /// Certainly positive.
+    Solid
+    /// Too close to 0 to tell without the exact density.
+    Unknown
+}
+
+/// Columns of corners. The corner at `level` of a column has the index `column * len + level`.
+priv struct CornerGrid {
+    /// The number of corners in a column.
+    len: u64
+    corners: Vec<Corner>
+    /// The exact densities, or NaN where they have not been sampled.
+    densities: Vec<f64>
+}
+
+/// The four columns of corners around a column of cells.
+@derive(Copy)
+priv struct CellColumns {
+    start: u64
+    stride_x: u64
+    /// This may be negative, and then wraps.
+    stride_z: u64
+}
+
+priv enum CellDensity {
+    Air
+    Solid
+    /// The exact densities at the corners, with the index `x * 4 + z * 2 + y`.
+    Mixed([f64; 8])
+}
+
+priv fn new_corner_grid(columns: u64, len: u64) -> CornerGrid {
+    let count = columns * len
+    let grid = CornerGrid { len, corners: Vec.with_capacity(count), densities: Vec.with_capacity(count) }
+    for _ in 0..count {
+        grid.corners.push(.New)
+        grid.densities.push(std.f64.NAN)
+    }
+    grid
+}
+
+/// Forgets `count` columns from `column` on.
+priv fn clear_corners(mut grid: CornerGrid, column: u64, count: u64) {
+    for i in column * grid.len..(column + count) * grid.len {
+        grid.corners[i] = .New
+        grid.densities[i] = std.f64.NAN
+    }
+}
+
+/// Determines the density of the cell above `level`. Both functions take the index of a corner:
+/// `side` compares its density with 0, and `density` samples it.
+@overflow(wrap)
+priv fn cell_density(mut grid: CornerGrid, columns: CellColumns, level: u64, side: |u64| -> Side, density: |u64| -> f64) -> CellDensity {
+    let near = columns.start * grid.len + level
+    let near_z = near + columns.stride_z * grid.len
+    let step_x = columns.stride_x * grid.len
+    let indices: [u64; 8] = [near, near + 1, near_z, near_z + 1, near + step_x, near + step_x + 1, near_z + step_x, near_z + step_x + 1]
+    let air: u64 = 0
+    let solid: u64 = 0
+    for i in 0..8u64 {
+        let at = indices[i]
+        if grid.corners[at] == Corner.New {
+            grid.corners[at] = match side(at) { .Below => .Air, .Above => .Solid, .Unknown => .Unknown }
+        }
+        match grid.corners[at] {
+            .Air => { air += 1 }
+            .Solid => { solid += 1 }
+            _ => {}
+        }
+        // The other corners cannot make the cell uniform any more.
+        if air != i + 1 && solid != i + 1 { break }
+    }
+    if air == 8 { return .Air }
+    if solid == 8 { return .Solid }
+
+    let densities: [f64; 8] = [0.0; 8]
+    for i in 0..8u64 {
+        let at = indices[i]
+        if grid.densities[at].is_nan() {
+            let value = density(at)
+            grid.densities[at] = value
+            // The margin leaves room for the rounding of the interpolation.
+            if value > DENSITY_MARGIN { grid.corners[at] = .Solid }
+            if value < -DENSITY_MARGIN { grid.corners[at] = .Air }
+        }
+        densities[i] = grid.densities[at]
+    }
+    .Mixed(densities)
+}
+
+priv const DENSITY_MARGIN: f64 = 0.000000001
+
+/// How the blocks of a cell lie between its corners.
+@derive(Copy)
+priv struct CellShape {
+    /// The number of block columns along each side, at most 8.
+    width: i32
+    /// The height in blocks, at most 8.
+    height: i32
+    /// The offset of the positions along the sides, as a part of the width.
+    middle: f64 = 0.0
+    /// 1.18 changed the order of the interpolation, and with it the rounding.
+    order_1_18: bool
+}
+
+/// Interpolates the density in a cell. `solid[x * width + z]` gets a bit for each solid block in a
+/// column, with the lowest block in the lowest bit.
+@overflow(wrap)
+priv fn cell_blocks(mut solid: [u8; 64], corners: [f64; 8], shape: CellShape) {
+    let width = shape.width.to_u64()
+    // Four blocks above each other are interpolated at once.
+    for low in 0..shape.height.to_u64() / 4 {
+        let bottom = (low * 4).to_f64()
+        let height = shape.height.to_f64()
+        let part_y = std.simd.f64x4.from_array([bottom / height, (bottom + 1.0) / height, (bottom + 2.0) / height, (bottom + 3.0) / height])
+        for x in 0..width {
+            let part_x = std.simd.f64x4.splat(x.to_f64() / width.to_f64() + shape.middle)
+            let near = lerp_cell_side(corners, 0, part_x, part_y, shape.order_1_18)
+            let far = lerp_cell_side(corners, 2, part_x, part_y, shape.order_1_18)
+            for z in 0..width {
+                let density = lerp_four(std.simd.f64x4.splat(z.to_f64() / width.to_f64() + shape.middle), near, far)
+                solid[x * width + z] |= std.simd.boolx4.bitmask(density > std.simd.f64x4.splat(0.0)).to_u8() << (low * 4).to_u8()
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn lerp_four(part: simd<f64, 4>, from: simd<f64, 4>, to: simd<f64, 4>) -> simd<f64, 4> { from + part * (to - from) }
+
+/// Interpolates between the corners on one side of the z axis.
+@inline(always)
+priv fn lerp_cell_side(corners: [f64; 8], side: u64, part_x: simd<f64, 4>, part_y: simd<f64, 4>, order_1_18: bool) -> simd<f64, 4> {
+    let near = std.simd.f64x4.splat(corners[side])
+    let near_y = std.simd.f64x4.splat(corners[side + 1])
+    let near_x = std.simd.f64x4.splat(corners[side + 4])
+    let far = std.simd.f64x4.splat(corners[side + 5])
+    if order_1_18 {
+        lerp_four(part_y, lerp_four(part_x, near, near_x), lerp_four(part_x, near_y, far))
+    } else {
+        lerp_four(part_x, lerp_four(part_y, near, near_y), lerp_four(part_y, near_x, far))
+    }
+}

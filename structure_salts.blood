@@ -1,0 +1,241 @@
+/// The order in which structures draw their random numbers for a chunk.
+namespace cubiomes
+
+/// The place of a structure in the decoration of a chunk, which seeds its loot.
+@derive(Copy, Eq)
+pub struct StructureSalt {
+    pub generation_step: i32
+    pub decorator_index: i32
+}
+
+@inline @overflow(wrap)
+pub fn StructureSalt.seed(salt: StructureSalt, population_seed: u64) -> u64 {
+    population_seed + (salt.decorator_index + 10000 * salt.generation_step).to_u64()
+}
+
+/// The salt that a structure has from a version on.
+@derive(Copy)
+priv struct SaltEra { since: Version, step: i32, index: i32 }
+
+/// Finds the last era that began by a version. The eras are in ascending order.
+priv fn salt_at(eras: [SaltEra], version: Version) -> Option<StructureSalt> {
+    let found: Option<StructureSalt> = .None
+    for era in eras {
+        if version < era.since { break }
+        found = .Some(StructureSalt { generation_step: era.step, decorator_index: era.index })
+    }
+    found
+}
+
+/// The salt of a structure, or `None` if the version is older than 1.13, does not have the
+/// structure, or if the salt of the structure is not known.
+///
+/// `biome` is the variant from `StructureVariant.biome`, or the biome at the structure before 1.18.
+/// It matters for camps, ocean ruins, shipwrecks, portals, mineshafts and End cities.
+pub fn structure_salt(kind: StructureKind, version: Version, biome: i32) -> Option<StructureSalt> {
+    match kind {
+        .AbandonedCamp => abandoned_camp_salt(version, biome)
+        .Treasure => salt_at(SALTS_TREASURE, version)
+        .Bastion => salt_at(SALTS_BASTION, version)
+        .DesertPyramid => salt_at(SALTS_DESERT_PYRAMID, version)
+        .Igloo => salt_at(SALTS_IGLOO, version)
+        .OceanRuin => if is_warm_ruin_biome(version, biome) { salt_at(SALTS_OCEAN_RUIN_WARM, version) } else { salt_at(SALTS_OCEAN_RUIN_COLD, version) }
+        .JungleTemple => salt_at(SALTS_JUNGLE_TEMPLE, version)
+        .Outpost => salt_at(SALTS_OUTPOST, version)
+        .Shipwreck => if Biome.is_oceanic(biome) { salt_at(SALTS_SHIPWRECK, version) } else { salt_at(SALTS_SHIPWRECK_BEACHED, version) }
+        .RuinedPortal => ruined_portal_salt(version, biome)
+        .RuinedPortalNether => salt_at(SALTS_PORTAL_NETHER, version)
+        .Stronghold => salt_at(SALTS_STRONGHOLD, version)
+        .Mineshaft => if Biome.category(version, biome) == Biome.BADLANDS { salt_at(SALTS_MINESHAFT_BADLANDS, version) } else { salt_at(SALTS_MINESHAFT, version) }
+        .Fortress => salt_at(SALTS_FORTRESS, version)
+        .NetherFossil => salt_at(SALTS_NETHER_FOSSIL, version)
+        .EndCity => end_city_salt(version, biome)
+        _ => .None
+    }
+}
+
+priv fn abandoned_camp_salt(version: Version, biome: i32) -> Option<StructureSalt> {
+    if version < Version.V26_3 { return .None }
+    for i in 0..ABANDONED_CAMP_BIOMES.len() {
+        if ABANDONED_CAMP_BIOMES[i] == biome { return .Some(StructureSalt { generation_step: 4, decorator_index: i.to_i32() }) }
+    }
+    .None
+}
+
+/// The biomes with a camp variant of their own, in the order of their decorators.
+pub const ABANDONED_CAMP_BIOMES: [i32; 18] = [
+    Biome.BAMBOO_JUNGLE, Biome.BIRCH_FOREST, Biome.CHERRY_GROVE, Biome.DAPPLED_FOREST, Biome.FLOWER_FOREST, Biome.FOREST,
+    Biome.MEADOW, Biome.OLD_GROWTH_BIRCH_FOREST, Biome.OLD_GROWTH_PINE_TAIGA, Biome.OLD_GROWTH_SPRUCE_TAIGA, Biome.PALE_GARDEN,
+    Biome.SAVANNA, Biome.SNOWY_TAIGA, Biome.SPARSE_JUNGLE, Biome.SWAMP, Biome.TAIGA, Biome.WINDSWEPT_FOREST, Biome.WOODED_BADLANDS,
+]
+
+/// Warm and cold ruins share a decorator until 1.18, which also removed the deep warm ocean.
+priv fn is_warm_ruin_biome(version: Version, biome: i32) -> bool {
+    match biome {
+        Biome.WARM_OCEAN | Biome.LUKEWARM_OCEAN | Biome.DEEP_LUKEWARM_OCEAN => true
+        Biome.DEEP_WARM_OCEAN => version < Version.V1_19_2
+        _ => false
+    }
+}
+
+priv fn ruined_portal_salt(version: Version, biome: i32) -> Option<StructureSalt> {
+    // Before 1.18, all portals share one decorator.
+    if version < Version.V1_18 { return salt_at(SALTS_PORTAL, version) }
+    match biome {
+        Biome.DESERT => salt_at(SALTS_PORTAL_DESERT, version)
+        Biome.JUNGLE => salt_at(SALTS_PORTAL_JUNGLE, version)
+        Biome.SWAMP => salt_at(SALTS_PORTAL_SWAMP, version)
+        Biome.MOUNTAINS => salt_at(SALTS_PORTAL_MOUNTAIN, version)
+        Biome.OCEAN => salt_at(SALTS_PORTAL_OCEAN, version)
+        _ => salt_at(SALTS_PORTAL, version)
+    }
+}
+
+priv fn end_city_salt(version: Version, biome: i32) -> Option<StructureSalt> {
+    let salt = salt_at(SALTS_END_CITY, version)?
+    if version < Version.V1_16_1 && biome == Biome.END_HIGHLANDS { salt.decorator_index = 1 }
+    .Some(salt)
+}
+
+priv const SALTS_TREASURE: [SaltEra; 4] = [
+    SaltEra { since: .V1_13, step: 2, index: 2 }
+    SaltEra { since: .V1_16_1, step: 3, index: 1 }
+    SaltEra { since: .V1_18, step: 3, index: 2 }
+    SaltEra { since: .V1_19, step: 3, index: 0 }
+]
+priv const SALTS_BASTION: [SaltEra; 4] = [
+    SaltEra { since: .V1_16, step: 4, index: 12 }
+    SaltEra { since: .V1_19_2, step: 4, index: 13 }
+    SaltEra { since: .V1_19, step: 4, index: 0 }
+    SaltEra { since: .V26_3, step: 4, index: 18 }
+]
+priv const SALTS_DESERT_PYRAMID: [SaltEra; 4] = [
+    SaltEra { since: .V1_13, step: 3, index: 2 }
+    SaltEra { since: .V1_16_1, step: 4, index: 3 }
+    SaltEra { since: .V1_19_2, step: 4, index: 1 }
+    SaltEra { since: .V26_3, step: 4, index: 19 }
+]
+priv const SALTS_IGLOO: [SaltEra; 4] = [
+    SaltEra { since: .V1_13, step: 3, index: 4 }
+    SaltEra { since: .V1_16_1, step: 4, index: 4 }
+    SaltEra { since: .V1_19_2, step: 4, index: 3 }
+    SaltEra { since: .V26_3, step: 4, index: 21 }
+]
+priv const SALTS_OCEAN_RUIN_COLD: [SaltEra; 5] = [
+    SaltEra { since: .V1_13, step: 3, index: 8 }
+    SaltEra { since: .V1_16_1, step: 4, index: 9 }
+    SaltEra { since: .V1_19_2, step: 4, index: 10 }
+    SaltEra { since: .V1_19, step: 4, index: 7 }
+    SaltEra { since: .V26_3, step: 4, index: 25 }
+]
+priv const SALTS_OCEAN_RUIN_WARM: [SaltEra; 6] = [
+    SaltEra { since: .V1_13, step: 3, index: 8 }
+    SaltEra { since: .V1_16_1, step: 4, index: 9 }
+    SaltEra { since: .V1_18, step: 4, index: 10 }
+    SaltEra { since: .V1_19_2, step: 4, index: 11 }
+    SaltEra { since: .V1_19, step: 4, index: 8 }
+    SaltEra { since: .V26_3, step: 4, index: 26 }
+]
+priv const SALTS_JUNGLE_TEMPLE: [SaltEra; 4] = [
+    SaltEra { since: .V1_13, step: 3, index: 3 }
+    SaltEra { since: .V1_16_1, step: 4, index: 2 }
+    SaltEra { since: .V1_19, step: 4, index: 4 }
+    SaltEra { since: .V26_3, step: 4, index: 22 }
+]
+priv const SALTS_OUTPOST: [SaltEra; 4] = [
+    SaltEra { since: .V1_14, step: 3, index: 0 }
+    SaltEra { since: .V1_16_1, step: 4, index: 0 }
+    SaltEra { since: .V1_19, step: 4, index: 9 }
+    SaltEra { since: .V26_3, step: 4, index: 27 }
+]
+priv const SALTS_SHIPWRECK: [SaltEra; 5] = [
+    SaltEra { since: .V1_13, step: 3, index: 5 }
+    SaltEra { since: .V1_16_1, step: 4, index: 6 }
+    SaltEra { since: .V1_18, step: 4, index: 5 }
+    SaltEra { since: .V1_19, step: 4, index: 17 }
+    SaltEra { since: .V26_3, step: 4, index: 35 }
+]
+priv const SALTS_SHIPWRECK_BEACHED: [SaltEra; 4] = [
+    SaltEra { since: .V1_13, step: 3, index: 5 }
+    SaltEra { since: .V1_16_1, step: 4, index: 6 }
+    SaltEra { since: .V1_19, step: 4, index: 18 }
+    SaltEra { since: .V26_3, step: 4, index: 36 }
+]
+priv const SALTS_PORTAL: [SaltEra; 5] = [
+    SaltEra { since: .V1_16_1, step: 4, index: 5 }
+    SaltEra { since: .V1_18, step: 4, index: 18 }
+    SaltEra { since: .V1_19_2, step: 4, index: 19 }
+    SaltEra { since: .V1_19, step: 4, index: 10 }
+    SaltEra { since: .V26_3, step: 4, index: 28 }
+]
+priv const SALTS_PORTAL_DESERT: [SaltEra; 4] = [
+    SaltEra { since: .V1_18, step: 4, index: 19 }
+    SaltEra { since: .V1_19_2, step: 4, index: 20 }
+    SaltEra { since: .V1_19, step: 4, index: 11 }
+    SaltEra { since: .V26_3, step: 4, index: 29 }
+]
+priv const SALTS_PORTAL_JUNGLE: [SaltEra; 4] = [
+    SaltEra { since: .V1_18, step: 4, index: 20 }
+    SaltEra { since: .V1_19_2, step: 4, index: 21 }
+    SaltEra { since: .V1_19, step: 4, index: 12 }
+    SaltEra { since: .V26_3, step: 4, index: 30 }
+]
+priv const SALTS_PORTAL_SWAMP: [SaltEra; 4] = [
+    SaltEra { since: .V1_18, step: 4, index: 21 }
+    SaltEra { since: .V1_19_2, step: 4, index: 22 }
+    SaltEra { since: .V1_19, step: 4, index: 16 }
+    SaltEra { since: .V26_3, step: 4, index: 34 }
+]
+priv const SALTS_PORTAL_MOUNTAIN: [SaltEra; 4] = [
+    SaltEra { since: .V1_18, step: 4, index: 22 }
+    SaltEra { since: .V1_19_2, step: 4, index: 23 }
+    SaltEra { since: .V1_19, step: 4, index: 13 }
+    SaltEra { since: .V26_3, step: 4, index: 31 }
+]
+priv const SALTS_PORTAL_OCEAN: [SaltEra; 4] = [
+    SaltEra { since: .V1_18, step: 4, index: 23 }
+    SaltEra { since: .V1_19_2, step: 4, index: 24 }
+    SaltEra { since: .V1_19, step: 4, index: 15 }
+    SaltEra { since: .V26_3, step: 4, index: 33 }
+]
+priv const SALTS_PORTAL_NETHER: [SaltEra; 4] = [
+    SaltEra { since: .V1_18, step: 4, index: 24 }
+    SaltEra { since: .V1_19_2, step: 4, index: 25 }
+    SaltEra { since: .V1_19, step: 4, index: 14 }
+    SaltEra { since: .V26_3, step: 4, index: 32 }
+]
+priv const SALTS_STRONGHOLD: [SaltEra; 5] = [
+    SaltEra { since: .V1_13, step: 2, index: 1 }
+    SaltEra { since: .V1_16_1, step: 5, index: 0 }
+    SaltEra { since: .V1_19_2, step: 4, index: 8 }
+    SaltEra { since: .V1_19, step: 4, index: 19 }
+    SaltEra { since: .V26_3, step: 4, index: 37 }
+]
+priv const SALTS_MINESHAFT: [SaltEra; 3] = [
+    SaltEra { since: .V1_13, step: 2, index: 0 }
+    SaltEra { since: .V1_16_1, step: 3, index: 0 }
+    SaltEra { since: .V1_19, step: 3, index: 1 }
+]
+priv const SALTS_MINESHAFT_BADLANDS: [SaltEra; 4] = [
+    SaltEra { since: .V1_13, step: 2, index: 0 }
+    SaltEra { since: .V1_16_1, step: 3, index: 0 }
+    SaltEra { since: .V1_18, step: 3, index: 1 }
+    SaltEra { since: .V1_19, step: 3, index: 2 }
+]
+priv const SALTS_FORTRESS: [SaltEra; 3] = [
+    SaltEra { since: .V1_13, step: 5, index: 0 }
+    SaltEra { since: .V1_16_1, step: 7, index: 0 }
+    SaltEra { since: .V1_19, step: 7, index: 1 }
+]
+priv const SALTS_NETHER_FOSSIL: [SaltEra; 2] = [
+    SaltEra { since: .V1_16_1, step: 7, index: 1 }
+    SaltEra { since: .V1_19, step: 7, index: 2 }
+]
+priv const SALTS_END_CITY: [SaltEra; 6] = [
+    SaltEra { since: .V1_13, step: 3, index: 0 }
+    SaltEra { since: .V1_16_1, step: 4, index: 10 }
+    SaltEra { since: .V1_18, step: 4, index: 11 }
+    SaltEra { since: .V1_19_2, step: 4, index: 12 }
+    SaltEra { since: .V1_19, step: 4, index: 2 }
+    SaltEra { since: .V26_3, step: 4, index: 20 }
+]

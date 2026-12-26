@@ -1,0 +1,173 @@
+namespace cubiomes
+
+/// Biomes that were read from the game: scale, x, y, z and the biome.
+priv struct KnownBiome { scale: i32, x: i32, y: i32, z: i32, biome: i32 }
+
+priv fn check_biomes(generator: Generator, known: [KnownBiome]) {
+    for place in known {
+        assert generator.biome_at(place.scale, place.x, place.y, place.z) == place.biome
+    }
+}
+
+test "the biomes of 1.16.5 are those of the game" {
+    let generator = Generator.new(Version.V1_16, GeneratorOptions {})
+    generator.set_seed(Dimension.Overworld, 1437905338718953247)
+    check_biomes(generator, [
+        KnownBiome { scale: 4, x: 3603, y: 0, z: -141, biome: Biome.WOODED_BADLANDS_PLATEAU }
+        KnownBiome { scale: 4, x: -14, y: 0, z: -6, biome: Biome.COLD_OCEAN }
+        KnownBiome { scale: 4, x: 17, y: 0, z: 11, biome: Biome.MUSHROOM_FIELDS }
+        KnownBiome { scale: 4, x: 46, y: 0, z: 62, biome: Biome.FROZEN_OCEAN }
+        KnownBiome { scale: 4, x: 814078, y: 0, z: -816351, biome: Biome.FOREST }
+        KnownBiome { scale: 1, x: -47, y: 0, z: -64, biome: Biome.MUSHROOM_FIELD_SHORE }
+    ])
+    generator.set_seed(Dimension.Nether, 1551515151585454)
+    check_biomes(generator, [
+        KnownBiome { scale: 4, x: 45, y: 0, z: 52, biome: Biome.CRIMSON_FOREST }
+        KnownBiome { scale: 4, x: 101, y: 0, z: 104, biome: Biome.SOUL_SAND_VALLEY }
+        KnownBiome { scale: 4, x: 77, y: 0, z: 8, biome: Biome.BASALT_DELTAS }
+    ])
+    generator.set_seed(Dimension.End, 1551515151585454)
+    check_biomes(generator, [
+        KnownBiome { scale: 1, x: 10000, y: 0, z: 10000, biome: Biome.END_BARRENS }
+        KnownBiome { scale: 1, x: 10000, y: 0, z: 10009, biome: Biome.SMALL_END_ISLANDS }
+        KnownBiome { scale: 1, x: 10000, y: 2, z: 10009, biome: Biome.END_BARRENS }
+        KnownBiome { scale: 1, x: 10000, y: 64, z: 10009, biome: Biome.SMALL_END_ISLANDS }
+    ])
+}
+
+test "the origin of the Nether is a waste in 1.18.2" {
+    let generator = Generator.new(Version.V1_18, GeneratorOptions {})
+    generator.set_seed(Dimension.Nether, 12345)
+    assert generator.biome_at(1, 0, 0, 0) == Biome.NETHER_WASTES
+}
+
+test "26.4 fixes the rounding of climates, MC-262252" {
+    let generator = Generator.new(Version.V26_3, GeneratorOptions {})
+    generator.set_seed(Dimension.Overworld, (-3829811542736183482i64).to_u64())
+    assert generator.biome_at(1, 68148, 77, 80990) == Biome.DAPPLED_FOREST
+    generator.set_seed(Dimension.Overworld, 0)
+    assert generator.biome_at(4, -448, 16, -308) == Biome.DARK_FOREST
+    let fixed = Generator.new(Version.V26_4, GeneratorOptions {})
+    fixed.set_seed(Dimension.Overworld, 0)
+    assert fixed.biome_at(4, -448, 16, -308) == Biome.LUSH_CAVES
+}
+
+test "26.3 fills the empty rings of the End, MC-159283" {
+    let seed: u64 = 856461443495910397
+    let x: i32 = -371136
+    let z: i32 = -64
+    for (version, biome, height) in [
+        (Version.V26_2, Biome.END_BARRENS, 0i32)
+        (Version.V26_3, Biome.END_HIGHLANDS, 57i32)
+    ] {
+        let generator = Generator.new(version, GeneratorOptions {})
+        generator.set_seed(Dimension.End, seed)
+        assert generator.biome_at(16, x >> 4, 0, z >> 4) == biome
+        assert generator.biome_at(64, x >> 6, 0, z >> 6) == biome
+        assert end_surface_height(version, seed, x, z) == height
+    }
+}
+
+test "a generator can switch between dimensions" {
+    let generator = Generator.new(Version.V1_9, GeneratorOptions {})
+    generator.set_seed(Dimension.End, 12345)
+    assert generator.biome_at(1, 133413, 0, -105937) == Biome.SMALL_END_ISLANDS
+    generator.set_seed(Dimension.Overworld, 12345)
+    assert generator.biome_at(1, 133413, 0, -105937) == Biome.FOREST
+}
+
+test "1.17 changes the rounding of the End terrain" {
+    assert end_surface_height(Version.V1_16, 0, -108, 16) == 48
+    assert end_surface_height(Version.V1_17, 0, -108, 16) == 50
+}
+
+/// Every inner node has to point to a later node, and the pointers have to be in ascending order. Two
+/// nodes of the 26.2 tree pointed past its end in the C version.
+priv fn check_biome_tree(nodes: [u64], range_count: u64) {
+    let previous: u64 = 0
+    for i in 0..nodes.len {
+        let child = nodes[i] >> 48
+        if child >= 0xff00 { continue }
+        assert child > i
+        assert child < nodes.len
+        assert child > previous
+        previous = child
+    }
+    assert range_count <= 256
+}
+
+test "the biome search trees only point to their own nodes" {
+    check_biome_tree(BTREE_18_NODES, BTREE_18_RANGES.len())
+    check_biome_tree(BTREE_192_NODES, BTREE_192_RANGES.len())
+    check_biome_tree(BTREE_19_NODES, BTREE_19_RANGES.len())
+    check_biome_tree(BTREE_20_NODES, BTREE_20_RANGES.len())
+    check_biome_tree(BTREE_21WD_NODES, BTREE_21WD_RANGES.len())
+    check_biome_tree(BTREE_215_NODES, BTREE_215_RANGES.len())
+    check_biome_tree(BTREE_262_NODES, BTREE_262_RANGES.len())
+    check_biome_tree(BTREE_263_NODES, BTREE_263_RANGES.len())
+    check_biome_tree(BTREE_264_NODES, BTREE_264_RANGES.len())
+}
+
+@overflow(wrap)
+priv fn hash_u32(value: u32) -> u32 {
+    let x = value ^ (value >> 15)
+    x = x * 0xd168aaad
+    x = x ^ (x >> 15)
+    x = x * 0xaf723597
+    x ^ (x >> 15)
+}
+
+/// Combines the biomes of 4096 seeds, each at its own place.
+@overflow(wrap)
+priv fn overworld_hash(version: Version) -> u32 {
+    let generator = Generator.new(version, GeneratorOptions {})
+    let hash: u32 = 0
+    for x in -32..32i32 {
+        for z in -32..32i32 {
+            let seed = (z << 6) ^ x
+            generator.set_seed(Dimension.Overworld, seed.to_i64().to_u64())
+            let y = ((hash_u32(seed.to_u32()) & 0x7fffffff) % 384).to_i32() - 64
+            let biome = generator.biome_at(4, x, y >> 2, z)
+            hash = hash ^ hash_u32((seed ^ (biome << 12)).to_u32())
+        }
+    }
+    hash
+}
+
+// The hashes come from the C version of this library. The versions are split up because an unoptimized
+// build takes several seconds for each, and tests run at the same time.
+priv fn assert_overworld_hashes(known: [(Version, u32)]) {
+    for (version, hash) in known { assert overworld_hash(version) == hash }
+}
+
+test "the biomes of the versions up to 1.12 stay the same" {
+    assert_overworld_hashes([
+        (Version.B1_8, 0x1a36e663), (Version.V1_0, 0xbd794adb), (Version.V1_1, 0x5cbf4709)
+        (Version.V1_2, 0x2d7e0fed), (Version.V1_6, 0x15b47206), (Version.V1_7, 0xbc75e996)
+        (Version.V1_9, 0xe27a45a2), (Version.V1_12, 0xbc75e996)
+    ])
+}
+
+test "the biomes of the versions from 1.13 to 1.17 stay the same" {
+    assert_overworld_hashes([
+        (Version.V1_13, 0x96c97323), (Version.V1_15, 0x3a568a6d), (Version.V1_16, 0xde9a6574)
+    ])
+}
+
+test "the biomes of the versions from 1.18 to 1.19 stay the same" {
+    assert_overworld_hashes([
+        (Version.V1_18, 0xade7f891), (Version.V1_19_2, 0xea3e8c1c), (Version.V1_19, 0x391c36ec)
+    ])
+}
+
+test "the biomes of the versions from 1.20 to 1.21 stay the same" {
+    assert_overworld_hashes([
+        (Version.V1_20, 0x0f8888ab), (Version.V1_21_4, 0xf0ad2439), (Version.V1_21_11, 0x2b8ce80d)
+    ])
+}
+
+test "the biomes of the versions since 26.1 stay the same" {
+    assert_overworld_hashes([
+        (Version.V26_2, 0x043cc9a7), (Version.V26_3, 0xa8fe92e3), (Version.V26_4, 0x198f024f)
+    ])
+}

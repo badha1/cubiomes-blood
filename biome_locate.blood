@@ -1,0 +1,144 @@
+/// Sets of biomes, and searches for them around a position.
+namespace cubiomes
+
+/// A set of the biomes with ids from 0 to 63 and from 128 to 191. Other ids are never members.
+@derive(Copy, Eq)
+pub struct BiomeSet {
+    /// One bit for each id from 0 to 63.
+    pub low: u64 = 0
+    /// One bit for each id from 128 to 191.
+    pub high: u64 = 0
+}
+
+pub fn BiomeSet.of(ids: [i32]) -> BiomeSet {
+    let set = BiomeSet {}
+    for id in ids { set.add(id) }
+    set
+}
+
+@inline
+pub fn BiomeSet.add(mut set: BiomeSet, id: i32) {
+    if id >= 0 && id < 64 { set.low = set.low | (1 << id.to_u64()) }
+    if id >= 128 && id < 192 { set.high = set.high | (1 << (id - 128).to_u64()) }
+}
+
+@inline
+pub fn BiomeSet.has(set: BiomeSet, id: i32) -> bool {
+    if id >= 0 && id < 64 { return (set.low >> id.to_u64()) & 1 != 0 }
+    if id >= 128 && id < 192 { return (set.high >> (id - 128).to_u64()) & 1 != 0 }
+    false
+}
+
+@inline
+pub fn BiomeSet.is_empty(set: BiomeSet) -> bool { set.low == 0 && set.high == 0 }
+
+@inline
+pub fn BiomeSet.union(a: BiomeSet, b: BiomeSet) -> BiomeSet { BiomeSet { low: a.low | b.low, high: a.high | b.high } }
+
+/// The members of `a` that are not in `b`.
+@inline
+pub fn BiomeSet.minus(a: BiomeSet, b: BiomeSet) -> BiomeSet { BiomeSet { low: a.low & ~b.low, high: a.high & ~b.high } }
+
+@inline
+pub fn BiomeSet.intersection(a: BiomeSet, b: BiomeSet) -> BiomeSet { BiomeSet { low: a.low & b.low, high: a.high & b.high } }
+
+@inline
+pub fn BiomeSet.has_any_of(a: BiomeSet, b: BiomeSet) -> bool { a.low & b.low != 0 || a.high & b.high != 0 }
+
+// ── Locating a biome ───────────────────────────────────────────────────────────
+
+/// The result of `Generator.locate_biome`, in blocks.
+@derive(Copy, Eq)
+pub struct LocatedBiome {
+    pub pos: Pos
+    /// How often the search counted a match. 0 means that `pos` may be the origin of the search. The
+    /// game counts all matches from 1.18 on, all but the first from 1.13 to 1.17, and only those that
+    /// were picked before that.
+    pub passes: i32
+}
+
+/// Picks a random position with one of the given biomes in the square of `radius` blocks around a
+/// position, as the game does for strongholds and the spawn. This is accurate but slow.
+///
+/// `r` is `JavaRandom.new(world_seed)` for the spawn. The generator needs to be for the Overworld.
+@overflow(wrap)
+pub fn Generator.locate_biome(generator: Generator, x: i32, y: i32, z: i32, radius: i32, valid: BiomeSet, mut r: JavaRandom) -> LocatedBiome {
+    if generator.overworld is .Climate(noise) { return locate_biome_1_18(noise, x, y, z, radius, valid, mut r) }
+
+    let first_x = (x - radius) >> 2
+    let first_z = (z - radius) >> 2
+    let width = ((x + radius) >> 2) - first_x + 1
+    let height = ((z + radius) >> 2) - first_z + 1
+    let range = Range { scale: 4, x: first_x, z: first_z, size_x: width, size_z: height, y }
+    let ids = generator.buffer(range)
+    generator.generate(mut ids, range)
+    // From 1.13 on, the bound of the draw is one higher, and the first match draws nothing.
+    let skipped: i32 = if generator.version >= Version.V1_13 { 1 } else { 0 }
+    let found = LocatedBiome { pos: Pos { x, z }, passes: 0 }
+    let matches: i32 = 0
+    for i in 0..width * height {
+        if !valid.has(ids[i.to_u64()]) { continue }
+        if matches == 0 || r.next_int(matches + 1) == 0 {
+            found.pos = Pos { x: (first_x + i % width) * 4, z: (first_z + i / width) * 4 }
+            if skipped == 0 { matches += 1 }
+        }
+        if skipped == 1 { matches += 1 }
+    }
+    found.passes = std.num.max(0, matches - skipped)
+    found
+}
+
+@overflow(wrap)
+priv fn locate_biome_1_18(noise: BiomeNoise, x: i32, y: i32, z: i32, radius: i32, valid: BiomeSet, mut r: JavaRandom) -> LocatedBiome {
+    let cell_x = x >> 2
+    let cell_z = z >> 2
+    let reach = radius >> 2
+    let found = LocatedBiome { pos: Pos { x, z }, passes: 0 }
+    // The game starts each search for a biome from the previous one, which affects the result
+    // (MC-241546).
+    let previous: u64 = 0
+    for j in -reach..=reach {
+        for i in -reach..=reach {
+            let id = noise.biome_at_from(cell_x + i, y, cell_z + j, mut previous)
+            if !valid.has(id) { continue }
+            if found.passes == 0 || r.next_int(found.passes + 1) == 0 {
+                found.pos = Pos { x: (cell_x + i) * 4, z: (cell_z + j) * 4 }
+            }
+            found.passes += 1
+        }
+    }
+    found
+}
+
+/// Whether all biomes in the square of `radius` blocks around a position are in a set. With
+/// `corners_only`, only the corners of the square are checked.
+///
+/// From 1.18 on the game checks a cube. Only monuments need this check, and they need oceans or
+/// rivers, so it is enough to check the lowest cells for caves.
+@overflow(wrap)
+pub fn Generator.are_biomes_viable(generator: Generator, x: i32, y: i32, z: i32, radius: i32, valid: BiomeSet, corners_only: bool) -> bool {
+    let first_x = (x - radius) >> 2
+    let first_z = (z - radius) >> 2
+    let last_x = (x + radius) >> 2
+    let last_z = (z + radius) >> 2
+    let cell_y = (y - radius) >> 2
+    for corner in [(first_x, first_z), (last_x, last_z), (first_x, last_z), (last_x, first_z)] {
+        if !valid.has(generator.biome_at(4, corner.0, cell_y, corner.1)) { return false }
+    }
+    if corners_only { return true }
+
+    if generator.overworld is .Climate(noise) {
+        for cell_x in first_x..=last_x {
+            let previous: u64 = 0
+            for cell_z in first_z..=last_z {
+                if !valid.has(noise.biome_at_from(cell_x, cell_y, cell_z, mut previous)) { return false }
+            }
+        }
+        return true
+    }
+    let range = Range { scale: 4, x: first_x, z: first_z, size_x: last_x - first_x + 1, size_z: last_z - first_z + 1, y: cell_y }
+    let ids = generator.buffer(range)
+    generator.generate(mut ids, range)
+    for id in ids[0..range.len()] { if !valid.has(id) { return false } }
+    true
+}

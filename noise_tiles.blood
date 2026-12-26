@@ -1,0 +1,249 @@
+/// Fast sampling of Perlin noise at many positions on a plane.
+///
+/// A sample at a fixed height depends on the height only through its lattice corners. The gradients
+/// above and below the plane can therefore be blended once per corner, which leaves a linear
+/// function per corner to interpolate. Nearby positions share their corners.
+///
+/// The results are not bit-identical to `DoublePerlinNoise.sample`: they round in another order.
+/// They differ by less than `NOISE_ERROR`, so a caller can tell whether a value that it rounds to
+/// `f32` is certain, and sample exactly where it isn't.
+namespace cubiomes
+
+/// The number of positions in a tile.
+priv const TILE_LEN: u64 = 1024
+
+/// The number of lattice corners that a tile can hold for one octave.
+priv const TILE_CORNERS_MAX: u64 = 1200
+
+/// More than the largest difference between a tile's noise value and the exact one, at the same
+/// position. The rounding errors of the climate noises add up to less than 3e-14.
+priv const NOISE_ERROR: f64 = 0.00000000000005
+
+/// Positions on a plane, and the box around them.
+priv struct TilePositions {
+    x: [f64; 1024] = [0.0; 1024]
+    z: [f64; 1024] = [0.0; 1024]
+    x_min: f64 = 0.0
+    x_max: f64 = 0.0
+    z_min: f64 = 0.0
+    z_max: f64 = 0.0
+}
+
+/// The blended gradients at the lattice corners around a tile.
+priv struct TileCorners {
+    slope_x: [f64; 1200] = [0.0; 1200]
+    slope_z: [f64; 1200] = [0.0; 1200]
+    base: [f64; 1200] = [0.0; 1200]
+    /// Where each position is in its lattice cell, and the index of the first corner.
+    part_x: [f64; 1024] = [0.0; 1024]
+    part_z: [f64; 1024] = [0.0; 1024]
+    fade_x: [f64; 1024] = [0.0; 1024]
+    fade_z: [f64; 1024] = [0.0; 1024]
+    corner: [i32; 1024] = [0; 1024]
+}
+
+/// The axes of the plane in the noise. The noise is not symmetric in its axes.
+@derive(Copy, Eq)
+priv enum NoisePlane {
+    /// The plane at y = 0.
+    Xz
+    /// The plane at z = 0, with y as the second axis.
+    Xy
+}
+
+/// Computes the box around the first `count` positions.
+priv fn measure_positions(mut positions: TilePositions, count: u64) requires count >= 1 && count <= 1024 {
+    let x_min = positions.x[0]
+    let x_max = x_min
+    let z_min = positions.z[0]
+    let z_max = z_min
+    for i in 0..count {
+        let x = positions.x[i]
+        let z = positions.z[i]
+        x_min = if x < x_min { x } else { x_min }
+        x_max = if x > x_max { x } else { x_max }
+        z_min = if z < z_min { z } else { z_min }
+        z_max = if z > z_max { z } else { z_max }
+    }
+    positions.x_min = x_min
+    positions.x_max = x_max
+    positions.z_min = z_min
+    positions.z_max = z_max
+}
+
+/// The gradients of one octave below (0..16) and above (16..32) a plane, times their weights in the
+/// blend across it.
+@derive(Copy)
+priv struct PlaneGradients {
+    slope_x: [f64; 32] = [0.0; 32]
+    slope_z: [f64; 32] = [0.0; 32]
+    base: [f64; 32] = [0.0; 32]
+    /// The lattice cell of the plane on the axis across it.
+    cell: u8 = 0
+}
+
+priv fn plane_gradients(noise: PerlinNoise, plane: NoisePlane) -> PlaneGradients {
+    let across = if plane == NoisePlane.Xz { noise.b } else { noise.c }
+    let across_floor = across.floor()
+    let part = across - across_floor
+    level_gradients(plane, across_floor.to_i32().to_u8(), part, fade(part))
+}
+
+/// The gradients for a plane at the position `part` in the lattice cell `cell`. `above` is the weight of
+/// those above it.
+priv fn level_gradients(plane: NoisePlane, cell: u8, part: f64, above: f64) -> PlaneGradients {
+    let below = 1.0 - above
+    let gradients = PlaneGradients { cell }
+    for i in 0..16u64 {
+        let slope_z = if plane == NoisePlane.Xz { GRADIENT_Z[i] } else { GRADIENT_Y[i] }
+        let slope_across = if plane == NoisePlane.Xz { GRADIENT_Y[i] } else { GRADIENT_Z[i] }
+        gradients.slope_x[i] = below * GRADIENT_X[i]
+        gradients.slope_z[i] = below * slope_z
+        gradients.base[i] = below * (slope_across * part)
+        gradients.slope_x[i + 16] = above * GRADIENT_X[i]
+        gradients.slope_z[i + 16] = above * slope_z
+        gradients.base[i + 16] = above * (slope_across * (part - 1.0))
+    }
+    gradients
+}
+
+/// The indices of the gradients below and above the plane at a lattice corner.
+@inline(always) @overflow(wrap)
+priv fn corner_gradients(d: [u8; 257], plane: NoisePlane, cell: u8, x: u8, z: u8) -> (u64, u64) {
+    if plane == NoisePlane.Xz {
+        let first = d[x] + cell
+        return ((d[d[first] + z] & 15).to_u64(), (d[d[first.to_u64() + 1] + z] & 15).to_u64() + 16)
+    }
+    let hash = d[d[x] + z] + cell
+    ((d[hash] & 15).to_u64(), (d[hash.to_u64() + 1] & 15).to_u64() + 16)
+}
+
+/// Fills in the corners of one octave.
+@overflow(wrap)
+priv fn TileCorners.fill(mut corners: TileCorners, noise: PerlinNoise, plane: NoisePlane, first_x: i32, first_z: i32, width: u64, height: u64) {
+    let gradients = plane_gradients(noise, plane)
+    for i in 0..width {
+        let x = (first_x + i.to_i32()).to_u8()
+        for j in 0..height {
+            let hashes = corner_gradients(noise.d, plane, gradients.cell, x, (first_z + j.to_i32()).to_u8())
+            let near = hashes.0
+            let far = hashes.1
+            let at = j * width + i
+            corners.slope_x[at] = gradients.slope_x[near] + gradients.slope_x[far]
+            corners.slope_z[at] = gradients.slope_z[near] + gradients.slope_z[far]
+            corners.base[at] = gradients.base[near] + gradients.base[far]
+        }
+    }
+}
+
+/// Adds one octave at the first `count` positions to `sums`. `factor` scales the positions.
+@overflow(wrap)
+priv fn TileCorners.add_octave(mut corners: TileCorners, mut sums: [f64; 1024], positions: TilePositions, count: u64, noise: PerlinNoise, plane: NoisePlane, factor: f64)
+    requires count <= 1024 {
+    let scale = factor * noise.lacunarity
+    let offset_x = noise.a
+    let offset_z = if plane == NoisePlane.Xz { noise.c } else { noise.b }
+    let first_x = (positions.x_min * scale + offset_x).floor()
+    let first_z = (positions.z_min * scale + offset_z).floor()
+    let width = (positions.x_max * scale + offset_x).floor() - first_x + 2.0
+    let height = (positions.z_max * scale + offset_z).floor() - first_z + 2.0
+    if width * height > TILE_CORNERS_MAX.to_f64() {
+        add_scattered_octave(mut sums, positions, count, noise, plane, scale)
+        return
+    }
+    let stride = width.to_u64()
+    corners.fill(noise, plane, first_x.to_i32(), first_z.to_i32(), stride, height.to_u64())
+
+    corners.locate(positions, count, LatticePlane { scale, offset_x, offset_z, first_x, first_z, width })
+    corners.blend(mut sums, count, stride, noise.amplitude)
+}
+
+/// How the positions of a tile map to the lattice of an octave, and the corners stored of it.
+@derive(Copy)
+priv struct LatticePlane { scale: f64, offset_x: f64, offset_z: f64, first_x: f64, first_z: f64, width: f64 }
+
+/// Finds the place of each position in its lattice cell.
+@overflow(wrap)
+priv fn TileCorners.locate(mut corners: TileCorners, positions: TilePositions, count: u64, plane: LatticePlane) requires count <= 1024 {
+    for i in 0..count {
+        let x = positions.x[i] * plane.scale + plane.offset_x
+        let z = positions.z[i] * plane.scale + plane.offset_z
+        let floor_x = x.floor()
+        let floor_z = z.floor()
+        let part_x = x - floor_x
+        let part_z = z - floor_z
+        corners.part_x[i] = part_x
+        corners.part_z[i] = part_z
+        corners.fade_x[i] = fade(part_x)
+        corners.fade_z[i] = fade(part_z)
+        corners.corner[i] = ((floor_z - plane.first_z) * plane.width + (floor_x - plane.first_x)).to_i32()
+    }
+}
+
+/// Adds the values between the corners to `sums`.
+@overflow(wrap)
+priv fn TileCorners.blend(corners: TileCorners, mut sums: [f64; 1024], count: u64, stride: u64, amplitude: f64) requires count <= 1024 {
+    for i in 0..count {
+        let near = corners.corner[i].to_u64()
+        let far = near + stride
+        let part_x = std.simd.f64x2.from_array([corners.part_x[i], corners.part_x[i] - 1.0])
+        let part_z = corners.part_z[i]
+        let near_sum = std.simd.f64x2.load_slice(corners.base, near)
+        near_sum = std.simd.f64x2.fma(std.simd.f64x2.load_slice(corners.slope_x, near), part_x, near_sum)
+        near_sum = std.simd.f64x2.fma(std.simd.f64x2.load_slice(corners.slope_z, near), std.simd.f64x2.splat(part_z), near_sum)
+        let far_sum = std.simd.f64x2.load_slice(corners.base, far)
+        far_sum = std.simd.f64x2.fma(std.simd.f64x2.load_slice(corners.slope_x, far), part_x, far_sum)
+        far_sum = std.simd.f64x2.fma(std.simd.f64x2.load_slice(corners.slope_z, far), std.simd.f64x2.splat(part_z - 1.0), far_sum)
+        let sides = std.simd.f64x2.fma(far_sum - near_sum, std.simd.f64x2.splat(corners.fade_z[i]), near_sum)
+        let left = std.simd.f64x2.lane(sides, 0)
+        let right = std.simd.f64x2.lane(sides, 1)
+        sums[i] += amplitude * std.f64.fma(right - left, corners.fade_x[i], left)
+    }
+}
+
+/// The blended gradient of one corner at an offset from it.
+@inline(always)
+priv fn corner_value(gradients: PlaneGradients, hashes: (u64, u64), x: f64, z: f64) -> f64 {
+    let slope_x = gradients.slope_x[hashes.0] + gradients.slope_x[hashes.1]
+    let slope_z = gradients.slope_z[hashes.0] + gradients.slope_z[hashes.1]
+    std.f64.fma(slope_x, x, std.f64.fma(slope_z, z, gradients.base[hashes.0] + gradients.base[hashes.1]))
+}
+
+/// Like `TileCorners.add_octave`, for positions that are too far apart to share corners.
+@overflow(wrap)
+priv fn add_scattered_octave(mut sums: [f64; 1024], positions: TilePositions, count: u64, noise: PerlinNoise, plane: NoisePlane, scale: f64) requires count <= 1024 {
+    let gradients = plane_gradients(noise, plane)
+    let offset_x = noise.a
+    let offset_z = if plane == NoisePlane.Xz { noise.c } else { noise.b }
+    for i in 0..count {
+        let x = positions.x[i] * scale + offset_x
+        let z = positions.z[i] * scale + offset_z
+        let floor_x = x.floor()
+        let floor_z = z.floor()
+        let cell_x = floor_x.to_i32().to_u8()
+        let cell_z = floor_z.to_i32().to_u8()
+        x -= floor_x
+        z -= floor_z
+        let near_left = corner_value(gradients, corner_gradients(noise.d, plane, gradients.cell, cell_x, cell_z), x, z)
+        let near_right = corner_value(gradients, corner_gradients(noise.d, plane, gradients.cell, cell_x + 1, cell_z), x - 1.0, z)
+        let far_left = corner_value(gradients, corner_gradients(noise.d, plane, gradients.cell, cell_x, cell_z + 1), x, z - 1.0)
+        let far_right = corner_value(gradients, corner_gradients(noise.d, plane, gradients.cell, cell_x + 1, cell_z + 1), x - 1.0, z - 1.0)
+        let fade_x = fade(x)
+        let near = std.f64.fma(near_right - near_left, fade_x, near_left)
+        let far = std.f64.fma(far_right - far_left, fade_x, far_left)
+        sums[i] += noise.amplitude * std.f64.fma(far - near, fade(z), near)
+    }
+}
+
+/// Samples a noise at the first `count` positions into `values`. The errors are below `NOISE_ERROR`.
+priv fn sample_tile(mut corners: TileCorners, mut values: [f64; 1024], positions: TilePositions, count: u64, noise: DoublePerlinNoise, plane: NoisePlane)
+    requires count <= 1024 {
+    for i in 0..count { values[i] = 0.0 }
+    for i in 0..noise.octaves_a.octaves.len() {
+        corners.add_octave(mut values, positions, count, noise.octaves_a.octaves[i], plane, 1.0)
+    }
+    for i in 0..noise.octaves_b.octaves.len() {
+        corners.add_octave(mut values, positions, count, noise.octaves_b.octaves[i], plane, 337.0 / 331.0)
+    }
+    for i in 0..count { values[i] *= noise.amplitude }
+}

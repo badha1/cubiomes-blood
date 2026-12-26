@@ -71,7 +71,7 @@ public abstract class MultiNoiseBiomeSourceMixin extends BiomeSource {
     }
 
     private static class NPTreeC {
-        //copied from nptree_c.py
+        //writes the dump that tools/biome_tree reads
         private static class CNode {
             private int id = 0;
             private List<Pair<Integer, Integer>> range;

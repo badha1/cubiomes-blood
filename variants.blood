@@ -1,0 +1,408 @@
+/// The random properties of a structure: its rotation, starting piece, bounding box and so on.
+namespace cubiomes
+
+/// Not every structure type uses every field.
+@derive(Copy, Eq)
+pub struct StructureVariant {
+    /// Whether the village has zombies.
+    pub is_abandoned: bool = false
+    /// Whether the ruined portal is one of the giant ones, which have their own `start` numbers.
+    pub is_giant: bool = false
+    pub is_underground: bool = false
+    pub has_air_pocket: bool = false
+    pub has_basement: bool = false
+    pub is_cracked: bool = false
+    /// The number of distribution points of a geode, or of ladder pieces of an igloo.
+    pub size: i32 = 0
+    /// The number of the starting piece, or -1 if there is no choice or it is not known.
+    pub start: i32 = -1
+    /// The biome that selects the pieces, or `Biome.NONE`.
+    pub biome: i32 = Biome.NONE
+    /// Clockwise quarter turns.
+    pub rotation: i32 = 0
+    pub is_mirrored: bool = false
+    /// The corner of the bounding box, relative to the structure's position. `y` is absolute, and
+    /// 320 if it isn't known.
+    pub offset: Pos3 = Pos3 { y: 320 }
+    /// The size of the bounding box after the rotation. It is negative on an axis where a ruined
+    /// portal extends from `offset` towards lower coordinates.
+    pub extent: Pos3 = Pos3 {}
+}
+
+/// The variant of a structure at a block position, or `None` if the type is not supported or a
+/// geode does not generate there.
+///
+/// `biome` is the biome at the structure. Villages, ruined portals, shipwrecks, ocean ruins and
+/// abandoned camps need it. For others it can be `Biome.NONE`.
+@overflow(wrap)
+pub fn StructureVariant.of(kind: StructureKind, version: Version, seed: u64, x: i32, z: i32, biome: i32) -> Option<StructureVariant> {
+    let r = chunk_random(seed, x >> 4, z >> 4)
+    match kind {
+        .OceanRuin => .Some(StructureVariant { biome })
+        .Village => village_variant(version, mut r, x, z, biome)
+        .Bastion => .Some(bastion_variant(version, mut r, x, z))
+        .AncientCity => .Some(ancient_city_variant(mut r, x, z))
+        .RuinedPortal | .RuinedPortalNether => .Some(ruined_portal_variant(version, mut r, biome))
+        .NetherFossil => .Some(nether_fossil_variant(mut r))
+        .Monument => .Some(StructureVariant { offset: Pos3 { x: -29, y: 320, z: -29 }, extent: Pos3 { x: 58, z: 58 } })
+        .Igloo => {
+            if version <= Version.V1_12 { r = JavaRandom.new(population_seed(version, seed, (x >> 4) - 1, (z >> 4) - 1)) }
+            .Some(igloo_variant(mut r))
+        }
+        .Shipwreck => .Some(shipwreck_variant(mut r, biome))
+        .Outpost => .Some(StructureVariant { rotation: r.next_int(4) })
+        .DesertPyramid => .Some(temple_variant(version, mut r, Pos3 { x: 21, y: 15, z: 21 }))
+        .JungleTemple => .Some(temple_variant(version, mut r, Pos3 { x: 12, y: 10, z: 15 }))
+        .SwampHut => .Some(temple_variant(version, mut r, Pos3 { x: 7, y: 7, z: 9 }))
+        .Geode => geode_variant(version, seed, x, z)
+        .TrialChambers => .Some(trial_chambers_variant(mut r))
+        .AbandonedCamp => .Some(StructureVariant { biome, rotation: r.next_int(4), start: 1 + r.next_int(10) })
+        _ => .None
+    }
+}
+
+/// The block at the middle of the bounding box, given the structure's position. The game checks the
+/// biome here from 1.18 on.
+@overflow(wrap)
+pub fn StructureVariant.center(variant: StructureVariant, x: i32, z: i32) -> Pos {
+    // The division rounds towards zero, as in the game.
+    Pos {
+        x: ((x >> 4) * 32 + 2 * variant.offset.x + variant.extent.x - 1) / 2
+        z: ((z >> 4) * 32 + 2 * variant.offset.z + variant.extent.z - 1) / 2
+    }
+}
+
+/// Turns a box around its corner at the origin. Where the turned box extends towards lower
+/// coordinates, its corner moves to `turned_x` or `turned_z` minus its size there.
+priv fn StructureVariant.turn_box(mut variant: StructureVariant, size: Pos3, turned_x: i32, turned_z: i32) {
+    let turned = Pos3 { x: size.z, y: size.y, z: size.x }
+    variant.extent = if variant.rotation & 1 == 0 { size } else { turned }
+    variant.offset.x = if variant.rotation == 1 || variant.rotation == 2 { turned_x - variant.extent.x } else { 0 }
+    variant.offset.z = if variant.rotation >= 2 { turned_z - variant.extent.z } else { 0 }
+}
+
+/// Turns the box of a jigsaw structure. Before 1.18 the result depended on the sign of the position.
+priv fn StructureVariant.turn_jigsaw_box(mut variant: StructureVariant, version: Version, size: Pos3, x: i32, z: i32) {
+    if version >= Version.V1_18 {
+        variant.turn_box(size, 1, 1)
+    } else {
+        variant.turn_box(size, if x < 0 { 1 } else { 0 }, if z < 0 { 1 } else { 0 })
+    }
+}
+
+// ── Villages and other jigsaw structures ───────────────────────────────────────
+
+/// One of the starting pieces of a village. A draw below `below` that is not below that of the
+/// previous piece selects it.
+@derive(Copy)
+priv struct VillageStart { below: i32, start: i32, size: Pos3, is_abandoned: bool = false }
+
+priv const PLAINS_STARTS: [VillageStart; 8] = [
+    VillageStart { below: 50, start: 0, size: Pos3 { x: 9, y: 4, z: 9 } },
+    VillageStart { below: 100, start: 1, size: Pos3 { x: 10, y: 7, z: 10 } },
+    VillageStart { below: 150, start: 2, size: Pos3 { x: 8, y: 5, z: 15 } },
+    VillageStart { below: 200, start: 3, size: Pos3 { x: 11, y: 9, z: 11 } },
+    VillageStart { below: 201, start: 0, size: Pos3 { x: 9, y: 4, z: 9 }, is_abandoned: true },
+    VillageStart { below: 202, start: 1, size: Pos3 { x: 10, y: 7, z: 10 }, is_abandoned: true },
+    VillageStart { below: 203, start: 2, size: Pos3 { x: 8, y: 5, z: 15 }, is_abandoned: true },
+    VillageStart { below: 204, start: 3, size: Pos3 { x: 11, y: 9, z: 11 }, is_abandoned: true },
+]
+priv const DESERT_STARTS: [VillageStart; 6] = [
+    VillageStart { below: 98, start: 1, size: Pos3 { x: 17, y: 6, z: 9 } },
+    VillageStart { below: 196, start: 2, size: Pos3 { x: 12, y: 6, z: 12 } },
+    VillageStart { below: 245, start: 3, size: Pos3 { x: 15, y: 6, z: 15 } },
+    VillageStart { below: 247, start: 1, size: Pos3 { x: 17, y: 6, z: 9 }, is_abandoned: true },
+    VillageStart { below: 249, start: 2, size: Pos3 { x: 12, y: 6, z: 12 }, is_abandoned: true },
+    VillageStart { below: 250, start: 3, size: Pos3 { x: 15, y: 6, z: 15 }, is_abandoned: true },
+]
+priv const SAVANNA_STARTS: [VillageStart; 8] = [
+    VillageStart { below: 100, start: 1, size: Pos3 { x: 14, y: 5, z: 12 } },
+    VillageStart { below: 150, start: 2, size: Pos3 { x: 11, y: 6, z: 11 } },
+    VillageStart { below: 300, start: 3, size: Pos3 { x: 9, y: 6, z: 11 } },
+    VillageStart { below: 450, start: 4, size: Pos3 { x: 9, y: 6, z: 9 } },
+    VillageStart { below: 452, start: 1, size: Pos3 { x: 14, y: 5, z: 12 }, is_abandoned: true },
+    VillageStart { below: 453, start: 2, size: Pos3 { x: 11, y: 6, z: 11 }, is_abandoned: true },
+    VillageStart { below: 456, start: 3, size: Pos3 { x: 9, y: 6, z: 11 }, is_abandoned: true },
+    VillageStart { below: 459, start: 4, size: Pos3 { x: 9, y: 6, z: 9 }, is_abandoned: true },
+]
+priv const TAIGA_STARTS: [VillageStart; 4] = [
+    VillageStart { below: 49, start: 1, size: Pos3 { x: 22, y: 3, z: 18 } },
+    VillageStart { below: 98, start: 2, size: Pos3 { x: 9, y: 7, z: 9 } },
+    VillageStart { below: 99, start: 1, size: Pos3 { x: 22, y: 3, z: 18 }, is_abandoned: true },
+    VillageStart { below: 100, start: 2, size: Pos3 { x: 9, y: 7, z: 9 }, is_abandoned: true },
+]
+priv const SNOWY_STARTS: [VillageStart; 6] = [
+    VillageStart { below: 100, start: 1, size: Pos3 { x: 12, y: 8, z: 8 } },
+    VillageStart { below: 150, start: 2, size: Pos3 { x: 11, y: 5, z: 9 } },
+    VillageStart { below: 300, start: 3, size: Pos3 { x: 7, y: 7, z: 7 } },
+    VillageStart { below: 302, start: 1, size: Pos3 { x: 12, y: 8, z: 8 }, is_abandoned: true },
+    VillageStart { below: 303, start: 2, size: Pos3 { x: 11, y: 5, z: 9 }, is_abandoned: true },
+    VillageStart { below: 306, start: 3, size: Pos3 { x: 7, y: 7, z: 7 }, is_abandoned: true },
+]
+
+/// Draws a starting piece. The last piece's `below` is the sum of all weights.
+priv fn pick_village_start(mut r: JavaRandom, starts: [VillageStart]) -> VillageStart requires starts.len() > 0 {
+    let last = starts[starts.len() - 1]
+    let draw = r.next_int(last.below)
+    for start in starts { if draw < start.below { return start } }
+    last
+}
+
+priv fn village_variant(version: Version, mut r: JavaRandom, x: i32, z: i32, biome: i32) -> Option<StructureVariant> {
+    if version <= Version.V1_9 || !is_viable_structure_biome(StructureKind.Village, version, biome) { return .None }
+    if version <= Version.V1_13 {
+        r.skip(if version == Version.V1_13 { 10 } else { 11 })
+        return .Some(StructureVariant { is_abandoned: r.next_int(50) == 0 })
+    }
+    let style = if biome == Biome.MEADOW { Biome.PLAINS } else { biome }
+    let variant = StructureVariant { biome: style, rotation: r.next_int(4) }
+    let start = match style {
+        Biome.PLAINS => pick_village_start(mut r, PLAINS_STARTS)
+        Biome.DESERT => pick_village_start(mut r, DESERT_STARTS)
+        Biome.SAVANNA => pick_village_start(mut r, SAVANNA_STARTS)
+        Biome.TAIGA => pick_village_start(mut r, TAIGA_STARTS)
+        Biome.SNOWY_TUNDRA => pick_village_start(mut r, SNOWY_STARTS)
+        _ => { return .None }
+    }
+    variant.start = start.start
+    variant.is_abandoned = start.is_abandoned
+    variant.turn_jigsaw_box(version, start.size, x, z)
+    .Some(variant)
+}
+
+/// The sizes of the bastion starts: housing units, hoglin stable, treasure and bridge.
+priv const BASTION_SIZES: [Pos3; 4] = [
+    Pos3 { x: 46, y: 24, z: 46 }, Pos3 { x: 30, y: 24, z: 48 }, Pos3 { x: 38, y: 48, z: 38 }, Pos3 { x: 16, y: 32, z: 32 },
+]
+
+priv fn bastion_variant(version: Version, mut r: JavaRandom, x: i32, z: i32) -> StructureVariant {
+    let first = r.next_int(4)
+    let second = r.next_int(4)
+    // 1.16.1 drew the two in the opposite order.
+    let swapped = version == Version.V1_16_1
+    let variant = StructureVariant { rotation: if swapped { second } else { first }, start: if swapped { first } else { second } }
+    variant.turn_jigsaw_box(version, BASTION_SIZES[variant.start.to_u64()], x, z)
+    variant
+}
+
+@overflow(wrap)
+priv fn ancient_city_variant(mut r: JavaRandom, x: i32, z: i32) -> StructureVariant {
+    let variant = StructureVariant { rotation: r.next_int(4), start: 1 + r.next_int(3) }
+    variant.turn_box(Pos3 { x: 18, y: 31, z: 41 }, if x < 0 { 1 } else { 0 }, if z < 0 { 1 } else { 0 })
+    let turned = variant.rotation
+    if turned == 0 || turned == 3 { variant.offset.x = if x > 0 { -1 } else { 0 } }
+    if turned <= 1 { variant.offset.z = if z > 0 { -1 } else { 0 } }
+    // The city is placed by an anchor inside of its center piece.
+    let anchor = turned_step(turned, 13, 20)
+    variant.offset = Pos3 { x: variant.offset.x - anchor.x, y: -27, z: variant.offset.z - anchor.z }
+    variant
+}
+
+/// Turns the horizontal step (x, z) clockwise by quarter turns.
+@overflow(wrap)
+fn turned_step(rotation: i32, x: i32, z: i32) -> Pos {
+    match rotation & 3 {
+        0 => Pos { x, z }
+        1 => Pos { x: -z, z: x }
+        2 => Pos { x: -x, z: -z }
+        _ => Pos { x: z, z: -x }
+    }
+}
+
+priv fn trial_chambers_variant(mut r: JavaRandom) -> StructureVariant {
+    let y = r.next_int(21) - 40
+    let variant = StructureVariant { rotation: r.next_int(4), start: r.next_int(2) }
+    variant.turn_box(Pos3 { x: 19, y: 20, z: 19 }, 1, 1)
+    variant.offset.y = y
+    variant
+}
+
+// ── Ruined portals ─────────────────────────────────────────────────────────────
+
+/// The sizes of the giant portals 1 to 3.
+priv const GIANT_PORTAL_SIZES: [Pos3; 3] = [
+    Pos3 { x: 11, y: 17, z: 16 }, Pos3 { x: 11, y: 16, z: 16 }, Pos3 { x: 16, y: 16, z: 16 },
+]
+/// The sizes of the portals 1 to 10.
+priv const PORTAL_SIZES: [Pos3; 10] = [
+    Pos3 { x: 6, y: 10, z: 6 }, Pos3 { x: 9, y: 12, z: 9 }, Pos3 { x: 8, y: 9, z: 9 }, Pos3 { x: 8, y: 9, z: 9 },
+    Pos3 { x: 10, y: 7, z: 7 }, Pos3 { x: 5, y: 7, z: 7 }, Pos3 { x: 9, y: 7, z: 9 }, Pos3 { x: 14, y: 9, z: 9 },
+    Pos3 { x: 10, y: 8, z: 9 }, Pos3 { x: 12, y: 8, z: 10 },
+]
+
+/// The biome that stands for the type of ruined portal that generates in a biome.
+priv fn ruined_portal_style(version: Version, biome: i32) -> i32 {
+    let category = Biome.category(version, biome)
+    match category {
+        Biome.DESERT | Biome.JUNGLE | Biome.SWAMP | Biome.OCEAN | Biome.NETHER_WASTES => { return category }
+        _ => { }
+    }
+    match biome {
+        Biome.MANGROVE_SWAMP => Biome.SWAMP
+        Biome.MOUNTAINS | Biome.MOUNTAIN_EDGE | Biome.WOODED_MOUNTAINS | Biome.GRAVELLY_MOUNTAINS
+            | Biome.MODIFIED_GRAVELLY_MOUNTAINS | Biome.SAVANNA_PLATEAU | Biome.SHATTERED_SAVANNA
+            | Biome.SHATTERED_SAVANNA_PLATEAU | Biome.BADLANDS | Biome.ERODED_BADLANDS
+            | Biome.WOODED_BADLANDS_PLATEAU | Biome.MODIFIED_BADLANDS_PLATEAU
+            | Biome.MODIFIED_WOODED_BADLANDS_PLATEAU | Biome.SNOWY_TAIGA_MOUNTAINS | Biome.TAIGA_MOUNTAINS
+            | Biome.STONY_SHORE | Biome.MEADOW | Biome.FROZEN_PEAKS | Biome.JAGGED_PEAKS | Biome.STONY_PEAKS
+            | Biome.SNOWY_SLOPES => Biome.MOUNTAINS
+        _ => Biome.PLAINS
+    }
+}
+
+/// The seven types of ruined portals generate independently from one another, each in its own
+/// biomes, and together they cover every biome but the deep dark. There should therefore be a portal
+/// in every region.
+///
+/// The game checks the biome after it has chosen the type and the height, however. Where there are
+/// biomes underground, a portal can fail to generate, or two can generate above one another. That
+/// depends on the surface height and is not covered here.
+@overflow(wrap)
+priv fn ruined_portal_variant(version: Version, mut r: JavaRandom, biome: i32) -> StructureVariant {
+    let style = ruined_portal_style(version, biome)
+    let variant = StructureVariant { biome: style }
+    let draws_air_pocket = version <= Version.V26_2
+    if style == Biome.PLAINS || style == Biome.MOUNTAINS {
+        variant.is_underground = r.next_float() < 0.5
+        variant.has_air_pocket = variant.is_underground || (draws_air_pocket && r.next_float() < 0.5)
+    } else if style == Biome.JUNGLE {
+        variant.has_air_pocket = draws_air_pocket && r.next_float() < 0.5
+    }
+    variant.is_giant = r.next_float() < 0.05
+    variant.start = 1 + r.next_int(if variant.is_giant { 3 } else { 10 })
+    variant.rotation = r.next_int(4)
+    variant.is_mirrored = r.next_float() >= 0.5
+
+    let number = (variant.start - 1).to_u64()
+    let size = if variant.is_giant { GIANT_PORTAL_SIZES[number] } else { PORTAL_SIZES[number] }
+    // The portal turns around its middle, which moves the corner it is built from.
+    let corner = turned_corner(variant.rotation, size.x / 2, size.z / 2)
+    let far = turned_step(variant.rotation, if variant.is_mirrored { -size.x } else { size.x }, size.z)
+    variant.offset.x = corner.x
+    variant.offset.z = corner.z
+    variant.extent = Pos3 { x: far.x, z: far.z }
+    variant
+}
+
+/// Where the corner at the origin ends up when a piece turns around the pivot (x, z).
+@overflow(wrap)
+priv fn turned_corner(rotation: i32, pivot_x: i32, pivot_z: i32) -> Pos {
+    let step = turned_step(rotation, pivot_x, pivot_z)
+    Pos { x: pivot_x - step.x, z: pivot_z - step.z }
+}
+
+// ── Other structures ───────────────────────────────────────────────────────────
+
+/// The sizes of the 14 fossils.
+priv const NETHER_FOSSIL_SIZES: [Pos3; 14] = [
+    Pos3 { x: 4, y: 4, z: 5 }, Pos3 { x: 5, y: 1, z: 5 }, Pos3 { x: 3, y: 4, z: 2 }, Pos3 { x: 3, y: 4, z: 1 },
+    Pos3 { x: 2, y: 5, z: 1 }, Pos3 { x: 7, y: 5, z: 5 }, Pos3 { x: 4, y: 6, z: 5 }, Pos3 { x: 3, y: 5, z: 1 },
+    Pos3 { x: 3, y: 5, z: 5 }, Pos3 { x: 3, y: 7, z: 1 }, Pos3 { x: 5, y: 5, z: 7 }, Pos3 { x: 4, y: 4, z: 3 },
+    Pos3 { x: 4, y: 5, z: 6 }, Pos3 { x: 7, y: 7, z: 6 },
+]
+
+/// The extent is the size before the rotation. The fossil falls from `offset.y` to the ground; see
+/// `BlendedNoise.fossil_height`.
+priv fn nether_fossil_variant(mut r: JavaRandom) -> StructureVariant {
+    let x = r.next_int(16)
+    let z = r.next_int(16)
+    let y = r.next_int(94) + 32
+    let variant = StructureVariant { offset: Pos3 { x, y, z }, rotation: r.next_int(4), start: r.next_int(14) }
+    variant.extent = NETHER_FOSSIL_SIZES[variant.start.to_u64()]
+    variant
+}
+
+/// Applies one of the four orientations north, east, south and west to a scattered feature.
+priv fn StructureVariant.orient(mut variant: StructureVariant, orientation: i32, size: Pos3) {
+    variant.rotation = orientation & 1
+    variant.is_mirrored = orientation >= 2
+    variant.extent = if variant.rotation == 0 { size } else { Pos3 { x: size.z, y: size.y, z: size.x } }
+}
+
+priv fn igloo_variant(mut r: JavaRandom) -> StructureVariant {
+    let orientation = r.next_int(4)
+    let variant = StructureVariant { has_basement: r.next_double() < 0.5, size: r.next_int(8) + 4 }
+    variant.orient(orientation, Pos3 { x: 7, y: 5, z: 8 })
+    variant
+}
+
+priv fn temple_variant(version: Version, mut r: JavaRandom, size: Pos3) -> StructureVariant {
+    let variant = StructureVariant {}
+    // Up to 1.19 the orientation is not derived from this generator, so it is left out.
+    variant.orient(if version <= Version.V1_19 { 0 } else { r.next_int(4) }, size)
+    variant
+}
+
+/// A shipwreck in a biome that isn't an ocean is beached, which leaves fewer choices.
+priv fn shipwreck_variant(mut r: JavaRandom, biome: i32) -> StructureVariant {
+    let rotation = r.next_int(4)
+    let start = r.next_int(if Biome.is_oceanic(biome) { 20 } else { 11 })
+    let corner = turned_corner(rotation, 4, 15)
+    StructureVariant { biome, rotation, start, offset: Pos3 { x: corner.x, y: 320, z: corner.z } }
+}
+
+/// Geodes are roughly spheres around some points, which are 4 to 6 blocks from the origin on each
+/// axis. The offset is the middle of that range.
+@overflow(wrap)
+priv fn geode_variant(version: Version, seed: u64, x: i32, z: i32) -> Option<StructureVariant> {
+    let config = StructureConfig.of(StructureKind.Geode, version)?
+    let salted = population_seed(version, seed, x & ~15, z & ~15) + config.salt.to_u64()
+    let chunk = Pos {}
+    let variant = StructureVariant {}
+    if version >= Version.V1_18 {
+        let xr = Xoroshiro.new(salted)
+        if !config.rarity.allows_xoroshiro(mut xr) { return .None }
+        chunk = Pos { x: xr.next_int_java(16), z: xr.next_int_java(16) }
+        variant.offset.y = xr.next_int_java(89) - 53
+        variant.size = xr.next_int_java(2) + 3
+        xr.skip(2)
+        variant.is_cracked = xr.next_float().to_f64() < 0.95
+    } else {
+        let r = JavaRandom.new(salted)
+        if !config.rarity.allows_java(mut r) { return .None }
+        chunk = Pos { x: r.next_int(16), z: r.next_int(16) }
+        variant.offset.y = r.next_int(41) + 11
+        variant.size = r.next_int(2) + 3
+        r.skip(2)
+        variant.is_cracked = r.next_float().to_f64() < 0.95
+    }
+    variant.offset.x = chunk.x - (x & 15) + 5
+    variant.offset.z = chunk.z - (z & 15) + 5
+    .Some(variant)
+}
+
+// ── Villages before 1.14 ───────────────────────────────────────────────────────
+
+/// The most houses of each type that a village before 1.14 can have. It often has fewer.
+@derive(Copy, Eq)
+pub struct VillageHouses {
+    pub small_houses: i32
+    pub churches: i32
+    pub libraries: i32
+    pub wood_huts: i32
+    pub butchers: i32
+    pub large_farms: i32
+    pub small_farms: i32
+    pub blacksmiths: i32
+    pub large_houses: i32
+}
+
+/// Draws the house limits. Returns the generator too, which the village goes on to use.
+pub fn village_houses(version: Version, seed: u64, chunk_x: i32, chunk_z: i32) -> (VillageHouses, JavaRandom)
+    requires version < Version.V1_14 {
+    let r = chunk_random(seed, chunk_x, chunk_z)
+    // Before 1.13 every chunk discards one number first.
+    if version <= Version.V1_12 { r.skip(1) }
+    let houses = VillageHouses {
+        small_houses: r.next_int(3) + 2
+        churches: r.next_int(2)
+        libraries: r.next_int(3)
+        wood_huts: r.next_int(4) + 2
+        butchers: r.next_int(3)
+        large_farms: r.next_int(4) + 1
+        small_farms: r.next_int(3) + 2
+        blacksmiths: r.next_int(2)
+        large_houses: r.next_int(4)
+    }
+    (houses, r)
+}

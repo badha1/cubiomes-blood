@@ -1,0 +1,341 @@
+/// The blended 3D noise that shapes terrain: before 1.18, in Beta, and `base_3d_noise` since 1.18.
+namespace cubiomes
+
+priv const SURFACE_SCALE: f64 = 684.412
+
+/// Samples a Perlin map with the rounding of 1.17 and later, or of the versions before.
+@inline(always)
+priv fn sample_versioned(noise: PerlinNoise, shifted: bool, x: f64, y: f64, z: f64, y_amp: f64, y_max: f64) -> f64 {
+    if shifted { noise.sample_1_17(x, y, z, y_amp, y_max) } else { noise.sample(x, y, z, y_amp, y_max) }
+}
+
+// ── Blending ───────────────────────────────────────────────────────────────────
+//
+// Both noises below consist of two sums of 16 octaves, and a third sum of 8 that blends them. At
+// most positions the third saturates, so that only one of the others counts. The octaves get
+// stronger with their index, so the first few from the top tell most of the value.
+
+/// More than the largest absolute value of a Perlin map with a smeared y axis.
+///
+/// A corner adds at most the distance to it along two axes, times its weight. The weights sum to 1.
+/// The distance along y is at most 1, and the weighted distance along another axis at most 0.5.
+priv const SMEARED_PERLIN_MAX: f64 = 1.5
+
+/// A margin for rounding errors in comparisons, far above the errors of the sums.
+priv const SUM_MARGIN: f64 = 0.0001
+
+/// A position in the lattice of the first octave, and the step of the smeared y axis.
+@derive(Copy)
+priv struct NoisePoint { x: f64, y: f64, z: f64, smear: f64 }
+
+/// Which of the first two sums count.
+priv enum Blend {
+    Min
+    Max
+    /// Both, and the third sum is between -10 and 10.
+    Between(f64)
+}
+
+/// Where a value lies relative to a threshold.
+@derive(Copy, Eq)
+priv enum Side { Below, Above, Unknown }
+
+/// Samples octave `i` at `scale`, which is `0.5` to the power of `i`, times its amplitude.
+@inline(always)
+priv fn sample_octave(octaves: OctaveNoise, shifted: bool, i: u64, point: NoisePoint, scale: f64, amplitude: f64) -> f64 {
+    let y = point.y * scale
+    sample_versioned(octaves.octaves[i], shifted, point.x * scale, y, point.z * scale, point.smear * scale, y) * amplitude
+}
+
+/// Samples the third sum from its strongest octave on, until it is certain to saturate.
+@inline
+priv fn sample_blend(octaves: OctaveNoise, shifted: bool, point: NoisePoint) -> Blend {
+    let values: [f64; 8] = [0.0; 8]
+    let scale = 1.0 / 128.0
+    let amplitude = 128.0
+    let sum = 0.0
+    for step in 0..8u64 {
+        let i = 7 - step
+        values[i] = sample_octave(octaves, shifted, i, point, scale, amplitude)
+        sum += values[i]
+        let rest = SMEARED_PERLIN_MAX * amplitude + SUM_MARGIN
+        if sum - rest > 10.0 { return .Max }
+        if sum + rest < -10.0 { return .Min }
+        scale *= 2.0
+        amplitude *= 0.5
+    }
+    // The rounding depends on the order of the sum.
+    let main = 0.0
+    for i in 0..8u64 { main += values[i] }
+    .Between(main)
+}
+
+/// Samples one of the first two sums.
+@inline
+priv fn sum_octaves(octaves: OctaveNoise, shifted: bool, point: NoisePoint) -> f64 {
+    let sum = 0.0
+    let scale = 1.0
+    let amplitude = 1.0
+    for i in 0..16u64 {
+        sum += sample_octave(octaves, shifted, i, point, scale, amplitude)
+        scale *= 0.5
+        amplitude *= 2.0
+    }
+    sum
+}
+
+/// Compares one of the first two sums with a threshold, using only its strongest octaves.
+@inline
+priv fn octaves_side(octaves: OctaveNoise, shifted: bool, point: NoisePoint, threshold: f64) -> Side {
+    let scale = 1.0 / 32768.0
+    let amplitude = 32768.0
+    let sum = 0.0
+    for step in 0..SIDE_OCTAVES {
+        sum += sample_octave(octaves, shifted, 15 - step, point, scale, amplitude)
+        let rest = SMEARED_PERLIN_MAX * amplitude + SUM_MARGIN
+        if sum - rest > threshold { return .Above }
+        if sum + rest < threshold { return .Below }
+        scale *= 2.0
+        amplitude *= 0.5
+    }
+    .Unknown
+}
+
+/// The octaves that `octaves_side` samples. Values that are still close to the threshold after
+/// these are usually near the surface, where the exact value is needed anyway.
+priv const SIDE_OCTAVES: u64 = 7
+
+/// Compares the blended sums with a threshold.
+priv fn blended_side(first: OctaveNoise, second: OctaveNoise, third: OctaveNoise, shifted: bool, point: NoisePoint, main: NoisePoint, threshold: f64) -> Side {
+    let limit = SMEARED_PERLIN_MAX * 65536.0
+    if threshold > limit { return .Below }
+    if threshold < -limit { return .Above }
+    match sample_blend(third, shifted, main) {
+        .Min => octaves_side(first, shifted, point, threshold)
+        .Max => octaves_side(second, shifted, point, threshold)
+        .Between(_) => {
+            let side = octaves_side(first, shifted, point, threshold)
+            if side == Side.Unknown || side == octaves_side(second, shifted, point, threshold) { side } else { .Unknown }
+        }
+    }
+}
+
+// ── Surface noise ──────────────────────────────────────────────────────────────
+
+/// The terrain noise of the End, and of the Overworld from Beta 1.8 to 1.17.
+pub struct SurfaceNoise {
+    pub scale_xz: f64
+    pub scale_y: f64
+    pub factor_xz: f64 = 80.0
+    pub factor_y: f64 = 160.0
+    /// Whether samples round the y axis as 1.17 does.
+    pub shifted: bool
+    pub octaves_min: OctaveNoise = OctaveNoise {}
+    pub octaves_max: OctaveNoise = OctaveNoise {}
+    pub octaves_main: OctaveNoise = OctaveNoise {}
+    /// The noises below are only seeded for the Overworld.
+    pub octaves_surface: OctaveNoise = OctaveNoise {}
+    pub octaves_depth: OctaveNoise = OctaveNoise {}
+}
+
+pub fn SurfaceNoise.new(dimension: Dimension, seed: u64, version: Version) -> SurfaceNoise {
+    let end = dimension == Dimension.End
+    let noise = SurfaceNoise {
+        scale_xz: if end { 2.0 } else { 0.9999999814507745 }
+        scale_y: if end { 1.0 } else { 0.9999999814507745 }
+        shifted: version >= Version.V1_17
+    }
+    let r = JavaRandom.new(seed)
+    noise.octaves_min.init_java(mut r, -15, 16)
+    noise.octaves_max.init_java(mut r, -15, 16)
+    noise.octaves_main.init_java(mut r, -7, 8)
+    if !end {
+        noise.octaves_surface.init_java(mut r, -3, 4)
+        r.skip(262 * 10)
+        noise.octaves_depth.init_java(mut r, -15, 16)
+    }
+    noise
+}
+
+/// The position in the first two sums, and in the third.
+@inline(always)
+priv fn SurfaceNoise.points(noise: SurfaceNoise, x: i32, y: i32, z: i32) -> (NoisePoint, NoisePoint) {
+    let scale_xz = SURFACE_SCALE * noise.scale_xz
+    let scale_y = SURFACE_SCALE * noise.scale_y
+    let step_xz = scale_xz / noise.factor_xz
+    let step_y = scale_y / noise.factor_y
+    let block_x = x.to_f64()
+    let block_y = y.to_f64()
+    let block_z = z.to_f64()
+    (
+        NoisePoint { x: block_x * scale_xz, y: block_y * scale_y, z: block_z * scale_xz, smear: scale_y },
+        NoisePoint { x: block_x * step_xz, y: block_y * step_y, z: block_z * step_xz, smear: step_y },
+    )
+}
+
+pub fn SurfaceNoise.sample(noise: SurfaceNoise, x: i32, y: i32, z: i32) -> f64 {
+    let points = noise.points(x, y, z)
+    match sample_blend(noise.octaves_main, noise.shifted, points.1) {
+        .Min => sum_octaves(noise.octaves_min, noise.shifted, points.0) / 512.0
+        .Max => sum_octaves(noise.octaves_max, noise.shifted, points.0) / 512.0
+        .Between(main) => {
+            let value_min = sum_octaves(noise.octaves_min, noise.shifted, points.0) / 512.0
+            let value_max = sum_octaves(noise.octaves_max, noise.shifted, points.0) / 512.0
+            clamped_lerp(0.5 + 0.05 * main, value_min, value_max)
+        }
+    }
+}
+
+/// Compares `SurfaceNoise.sample` with a threshold, if a few octaves are enough to tell.
+priv fn surface_side(noise: SurfaceNoise, x: i32, y: i32, z: i32, threshold: f64) -> Side {
+    let points = noise.points(x, y, z)
+    blended_side(noise.octaves_min, noise.octaves_max, noise.octaves_main, noise.shifted, points.0, points.1, threshold * 512.0)
+}
+
+/// Like `SurfaceNoise.sample`, but sums the octaves as the End does, which rounds differently.
+pub fn SurfaceNoise.sample_end(noise: SurfaceNoise, x: i32, y: i32, z: i32) -> f64 {
+    let points = noise.points(x, y, z)
+    match sample_blend(noise.octaves_main, noise.shifted, points.1) {
+        .Min => sum_octaves_down(noise.octaves_min, noise.shifted, points.0, 15, 64.0, 0.0)
+        .Max => sum_octaves_down(noise.octaves_max, noise.shifted, points.0, 15, 64.0, 0.0)
+        .Between(_) => {
+            let value_min = sum_octaves_down(noise.octaves_min, noise.shifted, points.0, 15, 64.0, 0.0)
+            let value_max = sum_octaves_down(noise.octaves_max, noise.shifted, points.0, 15, 64.0, 0.0)
+            clamped_lerp(sum_octaves_down(noise.octaves_main, noise.shifted, points.1, 7, 0.05 * 128.0, 0.5), value_min, value_max)
+        }
+    }
+}
+
+/// Adds the octaves from `last` down to 0 to `sum`. `amplitude` is that of the first one.
+@inline @overflow(wrap)
+priv fn sum_octaves_down(octaves: OctaveNoise, shifted: bool, point: NoisePoint, last: u64, amplitude: f64, sum: f64) -> f64 {
+    let scale = 1.0 / (1u64 << last).to_f64()
+    let total = sum
+    let factor = amplitude
+    for step in 0..last + 1 {
+        total += sample_octave(octaves, shifted, last - step, point, scale, factor)
+        scale *= 2.0
+        factor *= 0.5
+    }
+    total
+}
+
+/// Like `SurfaceNoise.sample_end`, but stops as soon as the value is known to lie outside of
+/// `value_min..value_max`, and then returns that limit.
+pub fn SurfaceNoise.sample_between(noise: SurfaceNoise, x: i32, y: i32, z: i32, value_min: f64, value_max: f64) -> f64 {
+    let points = noise.points(x, y, z)
+    let noise_min = 0.0
+    let noise_max = 0.0
+    let scale = 1.0 / 32768.0
+    let amplitude = 64.0
+    for step in 0..16u64 {
+        noise_min += sample_octave(noise.octaves_min, noise.shifted, 15 - step, points.0, scale, amplitude)
+        noise_max += sample_octave(noise.octaves_max, noise.shifted, 15 - step, points.0, scale, amplitude)
+        if noise_min - amplitude > value_max && noise_max - amplitude > value_max { return value_max }
+        if noise_min + amplitude < value_min && noise_max + amplitude < value_min { return value_min }
+        scale *= 2.0
+        amplitude *= 0.5
+    }
+    scale = 1.0 / 128.0
+    amplitude = 0.05 * 128.0
+    let noise_main = 0.5
+    for step in 0..8u64 {
+        noise_main += sample_octave(noise.octaves_main, noise.shifted, 7 - step, points.1, scale, amplitude)
+        if noise_main - amplitude > 1.0 { return noise_max }
+        if noise_main + amplitude < 0.0 { return noise_min }
+        scale *= 2.0
+        amplitude *= 0.5
+    }
+    clamped_lerp(noise_main, noise_min, noise_max)
+}
+
+// ── Blended noise ──────────────────────────────────────────────────────────────
+
+/// `base_3d_noise`, the terrain noise of 1.18 and later.
+pub struct BlendedNoise {
+    priv multiplier_xz: f64
+    priv multiplier_y: f64
+    priv factor_xz: f64 = 80.0
+    priv factor_y: f64
+    priv smear_y: f64
+    /// Whether samples round the y axis as 1.17 does.
+    priv shifted: bool
+    priv octaves_min: OctaveNoise = OctaveNoise {}
+    priv octaves_max: OctaveNoise = OctaveNoise {}
+    priv octaves_main: OctaveNoise = OctaveNoise {}
+}
+
+pub fn BlendedNoise.new(world_seed: u64, dimension: Dimension, version: Version) -> BlendedNoise {
+    let scale_y = match dimension { .Overworld => 0.125, .Nether => 0.375, .End => 0.25 }
+    let smear = match dimension { .Overworld | .Nether => 8.0, .End => 4.0 }
+    let noise = BlendedNoise {
+        multiplier_xz: SURFACE_SCALE * 0.25
+        multiplier_y: SURFACE_SCALE * scale_y
+        factor_y: if dimension == Dimension.Nether { 60.0 } else { 160.0 }
+        smear_y: SURFACE_SCALE * scale_y * smear
+        shifted: version >= Version.V1_17
+    }
+    match dimension {
+        .Overworld => {
+            // The MD5 hash of "minecraft:terrain".
+            let positional = positional_random(world_seed)
+            let xr = Xoroshiro { lo: positional.lo ^ 0x1ee555222ef96f14, hi: positional.hi ^ 0xe2bedfdbebe43d33 }
+            noise.octaves_min.init_xoroshiro_legacy(mut xr, -15, 16)
+            noise.octaves_max.init_xoroshiro_legacy(mut xr, -15, 16)
+            noise.octaves_main.init_xoroshiro_legacy(mut xr, -7, 8)
+        }
+        .Nether => noise.init_java(JavaRandom.new(world_seed))
+        .End => {
+            // The Java string hash of "minecraft:terrain".
+            let r = JavaRandom.new(world_seed)
+            noise.init_java(JavaRandom.new(r.next_long() ^ 0x62d03a68))
+        }
+    }
+    noise
+}
+
+priv fn BlendedNoise.init_java(mut noise: BlendedNoise, start: JavaRandom) {
+    let r = start
+    noise.octaves_min.init_java(mut r, -15, 16)
+    noise.octaves_max.init_java(mut r, -15, 16)
+    noise.octaves_main.init_java(mut r, -7, 8)
+}
+
+/// The position in the first two sums, and in the third.
+@inline(always)
+priv fn BlendedNoise.points(noise: BlendedNoise, x: i32, y: i32, z: i32) -> (NoisePoint, NoisePoint) {
+    let point = NoisePoint {
+        x: x.to_f64() * noise.multiplier_xz
+        y: y.to_f64() * noise.multiplier_y
+        z: z.to_f64() * noise.multiplier_xz
+        smear: noise.smear_y
+    }
+    let main = NoisePoint {
+        x: point.x / noise.factor_xz
+        y: point.y / noise.factor_y
+        z: point.z / noise.factor_xz
+        smear: noise.smear_y / noise.factor_y
+    }
+    (point, main)
+}
+
+/// Samples the noise at a block position.
+pub fn BlendedNoise.sample(noise: BlendedNoise, x: i32, y: i32, z: i32) -> f64 {
+    let points = noise.points(x, y, z)
+    let blended = match sample_blend(noise.octaves_main, noise.shifted, points.1) {
+        .Min => sum_octaves(noise.octaves_min, noise.shifted, points.0) / 512.0
+        .Max => sum_octaves(noise.octaves_max, noise.shifted, points.0) / 512.0
+        .Between(main) => {
+            let value_min = sum_octaves(noise.octaves_min, noise.shifted, points.0) / 512.0
+            let value_max = sum_octaves(noise.octaves_max, noise.shifted, points.0) / 512.0
+            clamped_lerp((main / 10.0 + 1.0) / 2.0, value_min, value_max)
+        }
+    }
+    blended / 128.0
+}
+
+/// Compares `BlendedNoise.sample` with a threshold, if a few octaves are enough to tell.
+priv fn blended_noise_side(noise: BlendedNoise, x: i32, y: i32, z: i32, threshold: f64) -> Side {
+    let points = noise.points(x, y, z)
+    blended_side(noise.octaves_min, noise.octaves_max, noise.octaves_main, noise.shifted, points.0, points.1, threshold * 65536.0)
+}

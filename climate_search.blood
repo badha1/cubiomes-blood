@@ -1,0 +1,351 @@
+/// The extremes of the climate noise in an area, and the climates in which biomes can generate, for
+/// 1.18 and later. Climate values here are scaled by 10000, as in the game's biome table.
+namespace cubiomes
+
+/// The factor between sampled noise and the values in the biome table.
+pub const CLIMATE_SCALE: f64 = 10000.0
+
+// ── Extremes of the noise ──────────────────────────────────────────────────────
+
+/// Estimates the minimum and maximum of a climate noise over an area of 1:4 cells. It follows the
+/// slopes of the noise, so it needs far fewer samples than there are cells in a large area, but it
+/// can miss a narrow extreme.
+///
+/// `visit` gets the cell and value of the positions on the way. If it returns true the search stops
+/// and the result is `None`.
+@overflow(wrap)
+pub fn DoublePerlinNoise.value_range(noise: DoublePerlinNoise, area: Area, visit: (i32, i32, f64) -> bool) -> Option<(f64, f64)>
+    requires area.width > 0 requires area.height > 0 requires noise.octaves_a.octaves.len() > 0 {
+    let lacunarity_min = std.f64.MAX
+    let lacunarity_max = 0.0
+    for octave in noise.octaves_a.octaves {
+        lacunarity_min = std.num.min(lacunarity_min, octave.lacunarity)
+        lacunarity_max = std.num.max(lacunarity_max, octave.lacunarity)
+    }
+    if area.len().to_f64() < 1000.0 * lacunarity_max.sqrt() { return noise.value_range_exact(area, visit) }
+
+    // Both extremes are searched as minima. The maximum is that of the negated noise.
+    let low = std.f64.MAX
+    let high_negated = std.f64.MAX
+
+    // The first descents start one half of the largest noise period apart, to get good bounds.
+    let step = (0.5 / lacunarity_min - FLOAT_EPSILON).to_i32() + 1
+    let jump = lacunarity_max / lacunarity_min * 1.5
+    let j: i32 = 0
+    while j < area.height {
+        let i: i32 = 0
+        while i < area.width {
+            low = std.num.min(low, noise.descend(area, CLIMATE_SCALE, (i, j), step, step, jump, visit)?)
+            high_negated = std.num.min(high_negated, noise.descend(area, -CLIMATE_SCALE, (i, j), step, step, jump, visit)?)
+            i += step
+        }
+        j += step
+    }
+
+    // The second round has starts at a distance of the smallest noise period.
+    let step_fine = (1.0 / (PERLIN_GRADIENT_MAX * lacunarity_max + FLOAT_EPSILON)).to_i32() + 1
+    let refined = noise.refine_minimum(area, CLIMATE_SCALE, step_fine, low, visit)?
+    low = refined.0
+    // The highest start of the first search is a better bound for the second one.
+    high_negated = noise.refine_minimum(area, -CLIMATE_SCALE, step_fine, std.num.min(high_negated, -refined.1), visit)?.0
+    .Some((low, -high_negated))
+}
+
+/// The rounding margin for steps, which is that of an `f32`.
+priv const FLOAT_EPSILON: f64 = 0.00000011920928955078125
+/// The steepest slope of Perlin noise with an amplitude and a lacunarity of one.
+priv const PERLIN_GRADIENT_MAX: f64 = 3.75
+
+@overflow(wrap)
+priv fn DoublePerlinNoise.value_range_exact(noise: DoublePerlinNoise, area: Area, visit: (i32, i32, f64) -> bool) -> Option<(f64, f64)> {
+    let low = std.f64.MAX
+    let high = -std.f64.MAX
+    for j in 0..area.height {
+        for i in 0..area.width {
+            let value = CLIMATE_SCALE * noise.sample((area.x + i).to_f64(), 0.0, (area.z + j).to_f64())
+            if visit(area.x + i, area.z + j, value) { return .None }
+            low = std.num.min(low, value)
+            high = std.num.max(high, value)
+        }
+    }
+    .Some((low, high))
+}
+
+/// The most that the scaled noise can change over a distance of `step` cells.
+priv fn DoublePerlinNoise.change_max(noise: DoublePerlinNoise, step: i32) -> f64 {
+    let change = 0.0
+    for octave in noise.octaves_a.octaves {
+        change += std.num.min(step.to_f64() * octave.lacunarity, 1.0) * octave.amplitude
+    }
+    for octave in noise.octaves_b.octaves {
+        change += std.num.min(step.to_f64() * octave.lacunarity * (337.0 / 331.0), 1.0) * octave.amplitude
+    }
+    (CLIMATE_SCALE * change * noise.amplitude).abs()
+}
+
+/// Descends from the points of a grid that can lead below `lowest`. Returns the new minimum and the
+/// highest value among the starts.
+@overflow(wrap)
+priv fn DoublePerlinNoise.refine_minimum(
+    noise: DoublePerlinNoise, area: Area, factor: f64, step: i32, lowest: f64, visit: (i32, i32, f64) -> bool,
+) -> Option<(f64, f64)> {
+    let minimum = lowest
+    let highest = -std.f64.MAX
+    let change = noise.change_max(step)
+    // The grid has one more column and row, for the far edges of the area.
+    let columns = (area.width + step - 1) / step
+    let rows = (area.height + step - 1) / step
+    let stride = columns.to_u64() + 1
+    let len = stride * (rows.to_u64() + 1)
+    let is_skipped: Vec<bool> = Vec.with_capacity(len)
+    for _ in 0..len { is_skipped.push(false) }
+
+    for row in 0..=rows {
+        let j = std.num.min(row * step, area.height - 1)
+        for column in 0..=columns {
+            if is_skipped[row.to_u64() * stride + column.to_u64()] { continue }
+            let i = std.num.min(column * step, area.width - 1)
+            let value = factor * noise.sample((area.x + i).to_f64(), 0.0, (area.z + j).to_f64())
+            if visit(area.x + i, area.z + j, if factor < 0.0 { -value } else { value }) { return .None }
+            highest = std.num.max(highest, value)
+
+            // How many steps away the noise can be as low as the current minimum.
+            let distance = 1.5 * (value - minimum) / change
+            if distance <= 1.0 {
+                minimum = std.num.min(minimum, noise.descend(area, factor, (i, j), step, step * 2, distance, visit)?)
+                continue
+            }
+            let reach = distance.to_i32()
+            for b in row..std.num.min(row + reach, rows) {
+                for a in std.num.max(column - reach + 1, 0)..std.num.min(column + reach, columns) {
+                    is_skipped[b.to_u64() * stride + a.to_u64()] = true
+                }
+            }
+        }
+    }
+    .Some((minimum, highest))
+}
+
+/// A position on the way to a minimum, relative to the area.
+priv struct Descent {
+    area: Area
+    factor: f64
+    /// How far to try to jump for each unit that the value changes in one step.
+    jump: f64
+    i: i32
+    j: i32
+    value: f64
+}
+
+/// Follows the noise times `factor` downwards from a start in the area, and returns the value at the
+/// minimum. It gives up after `steps_max` steps or when it is more than `distance_max` away.
+@overflow(wrap)
+priv fn DoublePerlinNoise.descend(
+    noise: DoublePerlinNoise, area: Area, factor: f64, start: (i32, i32), distance_max: i32, steps_max: i32, jump: f64,
+    visit: (i32, i32, f64) -> bool,
+) -> Option<f64> {
+    let at = Descent { area, factor, jump, i: start.0, j: start.1, value: 0.0 }
+    at.value = at.sample(noise, 0, 0)
+    if at.report(visit) { return .None }
+    // The direction of the last step along each axis is the first to try next.
+    let direction_x: i32 = 0
+    let direction_z: i32 = 0
+    for _ in 0..steps_max {
+        direction_x = at.step_along(noise, direction_x, true)
+        if direction_x != 0 { if at.report(visit) { return .None } }
+        direction_z = at.step_along(noise, direction_z, false)
+        if direction_z != 0 { if at.report(visit) { return .None } }
+
+        if direction_x == 0 && direction_z == 0 {
+            // This is almost always a minimum, but the noise can still fall along a diagonal.
+            let is_minimum = true
+            for diagonal in [(1i32, 1i32), (-1i32, 1i32), (1i32, -1i32), (-1i32, -1i32)] {
+                let value = at.sample(noise, diagonal.0, diagonal.1)
+                if value < at.value {
+                    direction_x = diagonal.0
+                    direction_z = diagonal.1
+                    at.move_by(direction_x, direction_z, value)
+                    is_minimum = false
+                    break
+                }
+            }
+            if is_minimum { break }
+        }
+        if (at.i - start.0).abs() > distance_max || (at.j - start.1).abs() > distance_max { break }
+    }
+    .Some(at.value)
+}
+
+/// The value at an offset, which is infinite outside the area.
+@inline
+@overflow(wrap)
+priv fn Descent.sample(at: Descent, noise: DoublePerlinNoise, offset_i: i32, offset_j: i32) -> f64 {
+    let i = at.i + offset_i
+    let j = at.j + offset_j
+    if i < 0 || i >= at.area.width || j < 0 || j >= at.area.height { return std.f64.INFINITY }
+    at.factor * noise.sample((at.area.x + i).to_f64(), 0.0, (at.area.z + j).to_f64())
+}
+
+@inline
+@overflow(wrap)
+priv fn Descent.move_by(mut at: Descent, offset_i: i32, offset_j: i32, value: f64) {
+    at.i += offset_i
+    at.j += offset_j
+    at.value = value
+}
+
+@overflow(wrap)
+priv fn Descent.report(at: Descent, visit: (i32, i32, f64) -> bool) -> bool {
+    visit(at.area.x + at.i, at.area.z + at.j, if at.factor < 0.0 { -at.value } else { at.value })
+}
+
+/// Moves down along one axis, by more than one cell if the slope is steep. Returns the direction, or
+/// 0 if both neighbors are higher.
+@overflow(wrap)
+priv fn Descent.step_along(mut at: Descent, noise: DoublePerlinNoise, preferred: i32, is_x: bool) -> i32 {
+    let direction: i32 = if preferred == 0 { 1 } else { preferred }
+    let value = at.sample_along(noise, direction, is_x)
+    if value >= at.value {
+        direction = -direction
+        value = at.sample_along(noise, direction, is_x)
+        if value >= at.value { return 0 }
+    }
+    let offset = direction
+    let far = (direction.to_f64() * at.jump * (at.value - value)).to_i32()
+    if far > 2 || far < -2 {
+        let value_far = at.sample_along(noise, far, is_x)
+        if value_far < value {
+            offset = far
+            value = value_far
+        }
+    }
+    if is_x { at.move_by(offset, 0, value) } else { at.move_by(0, offset, value) }
+    direction
+}
+
+@inline
+priv fn Descent.sample_along(at: Descent, noise: DoublePerlinNoise, offset: i32, is_x: bool) -> f64 {
+    if is_x { at.sample(noise, offset, 0) } else { at.sample(noise, 0, offset) }
+}
+
+// ── Climates of the biomes ─────────────────────────────────────────────────────
+
+/// The minimum and maximum of each climate parameter, in the order temperature, humidity,
+/// continentalness, erosion, depth and weirdness.
+@derive(Copy)
+pub struct ClimateLimits { pub ranges: [(i32, i32); 6] }
+
+/// The climate values between which the biome can change. The biome is the same everywhere beyond.
+pub const CLIMATE_EXTREMES: ClimateLimits = ClimateLimits {
+    // The extremes of the depth have more dependencies.
+    ranges: [(-4501, 5500), (-3500, 6999), (-10500, 3001), (-7799, 5500), (1000, 10500), (-9333, 9333)]
+}
+/// The temperature and humidity between which the biome of Beta 1.7 and earlier can change.
+pub const CLIMATE_EXTREMES_BETA: [(i32, i32); 2] = [(0, 10000), (0, 10000)]
+
+/// The climate in which a biome can generate, or `None` if it isn't an Overworld biome with a known
+/// climate in this version.
+pub fn ClimateLimits.of(version: Version, biome: i32) -> Option<ClimateLimits> {
+    if version < Version.V1_18 { return .None }
+    for limits in BIOME_LIMITS {
+        if limits.biome == biome && version >= limits.since { return .Some(ClimateLimits { ranges: limits.ranges }) }
+    }
+    .None
+}
+
+/// Whether two ranges of climates have a point in common.
+pub fn ClimateLimits.overlaps(a: ClimateLimits, b: ClimateLimits) -> bool {
+    for i in 0..6u64 {
+        if a.ranges[i].0 > b.ranges[i].1 || a.ranges[i].1 < b.ranges[i].0 { return false }
+    }
+    true
+}
+
+/// The Overworld biomes that can generate in a range of climates.
+pub fn ClimateLimits.possible_biomes(limits: ClimateLimits, version: Version) -> BiomeSet {
+    let found = BiomeSet {}
+    for id in 0..192i32 {
+        if !Biome.is_overworld(version, id) { continue }
+        if ClimateLimits.of(version, id) is .Some(own) { if own.overlaps(limits) { found.add(id) } }
+    }
+    found
+}
+
+/// The climate in which a biome generates, from a version on.
+@derive(Copy)
+priv struct BiomeLimits { since: Version, biome: i32, ranges: [(i32, i32); 6] }
+
+priv const MIN: i32 = -2147483648
+priv const MAX: i32 = 2147483647
+
+/// The newest versions come first, so the first match is the one to use.
+priv const BIOME_LIMITS: [BiomeLimits; 68] = [
+    BiomeLimits { since: .V26_4, biome: Biome.ICE_CAVES, ranges: [(MIN, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX), (0, MAX)] },
+    BiomeLimits { since: .V26_3, biome: Biome.DAPPLED_FOREST, ranges: [(-4500, -1500), (MIN, -3500), (-1900, MAX), (MIN, MAX), (MIN, MAX), (-500, MAX)] },
+    BiomeLimits { since: .V26_2, biome: Biome.SULFUR_CAVES, ranges: [(MIN, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX), (2000, 9000), (MIN, -9500)] },
+    BiomeLimits { since: .V1_21_5, biome: Biome.PALE_GARDEN, ranges: [(-1500, 2000), (3000, MAX), (300, MAX), (-7799, 500), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_21_4, biome: Biome.PALE_GARDEN, ranges: [(-1500, 2000), (3000, MAX), (300, MAX), (-7799, 500), (MIN, MAX), (2666, MAX)] },
+    BiomeLimits { since: .V1_20, biome: Biome.SWAMP, ranges: [(-4500, 2000), (MIN, MAX), (-1100, MAX), (5500, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_20, biome: Biome.GROVE, ranges: [(MIN, 2000), (-1000, MAX), (-1899, MAX), (MIN, -3750), (MIN, 10500), (MIN, MAX)] },
+    BiomeLimits { since: .V1_20, biome: Biome.SNOWY_SLOPES, ranges: [(MIN, 2000), (MIN, -1000), (-1899, MAX), (MIN, -3750), (MIN, 10500), (MIN, MAX)] },
+    BiomeLimits { since: .V1_20, biome: Biome.JAGGED_PEAKS, ranges: [(MIN, 2000), (MIN, MAX), (-1899, MAX), (MIN, -3750), (MIN, 10500), (-9333, -4000)] },
+    BiomeLimits { since: .V1_20, biome: Biome.FROZEN_PEAKS, ranges: [(MIN, 2000), (MIN, MAX), (-1899, MAX), (MIN, -3750), (MIN, 10500), (4000, 9333)] },
+    BiomeLimits { since: .V1_20, biome: Biome.STONY_PEAKS, ranges: [(2000, 5500), (MIN, MAX), (-1899, MAX), (MIN, -3750), (MIN, 10500), (-9333, 9333)] },
+    BiomeLimits { since: .V1_20, biome: Biome.CHERRY_GROVE, ranges: [(-4500, 2000), (MIN, -1000), (300, MAX), (-7799, 500), (MIN, MAX), (2666, MAX)] },
+    BiomeLimits { since: .V1_19_2, biome: Biome.ERODED_BADLANDS, ranges: [(5500, MAX), (MIN, -1000), (-1899, MAX), (MIN, 500), (MIN, MAX), (-500, MAX)] },
+    BiomeLimits { since: .V1_19_2, biome: Biome.GROVE, ranges: [(MIN, 2000), (-1000, MAX), (-1899, MAX), (MIN, -3750), (MIN, 10499), (MIN, MAX)] },
+    BiomeLimits { since: .V1_19_2, biome: Biome.SNOWY_SLOPES, ranges: [(MIN, 2000), (MIN, -1000), (-1899, MAX), (MIN, -3750), (MIN, 10499), (MIN, MAX)] },
+    BiomeLimits { since: .V1_19_2, biome: Biome.JAGGED_PEAKS, ranges: [(MIN, 2000), (MIN, MAX), (-1899, MAX), (MIN, -3750), (MIN, 10499), (-9333, -4001)] },
+    BiomeLimits { since: .V1_19_2, biome: Biome.DEEP_DARK, ranges: [(MIN, MAX), (MIN, MAX), (MIN, MAX), (MIN, 1818), (10500, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_19_2, biome: Biome.MANGROVE_SWAMP, ranges: [(2000, MAX), (MIN, MAX), (-1100, MAX), (5500, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.OCEAN, ranges: [(-1500, 2000), (MIN, MAX), (-4550, -1900), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.PLAINS, ranges: [(-4500, 5500), (MIN, 1000), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.DESERT, ranges: [(5500, MAX), (MIN, MAX), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.MOUNTAINS, ranges: [(MIN, 2000), (MIN, 1000), (-1899, MAX), (4500, 5500), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.FOREST, ranges: [(-4500, 5500), (-1000, 3000), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.TAIGA, ranges: [(MIN, -1500), (1000, MAX), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.SWAMP, ranges: [(-4500, MAX), (MIN, MAX), (-1100, MAX), (5500, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.RIVER, ranges: [(-4500, MAX), (MIN, MAX), (-1900, MAX), (MIN, MAX), (MIN, MAX), (-500, 500)] },
+    BiomeLimits { since: .V1_18, biome: Biome.FROZEN_OCEAN, ranges: [(MIN, -4501), (MIN, MAX), (-4550, -1900), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.FROZEN_RIVER, ranges: [(MIN, -4501), (MIN, MAX), (-1900, MAX), (MIN, MAX), (MIN, MAX), (-500, 500)] },
+    BiomeLimits { since: .V1_18, biome: Biome.SNOWY_TUNDRA, ranges: [(MIN, -4500), (MIN, 1000), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.MUSHROOM_FIELDS, ranges: [(MIN, MAX), (MIN, MAX), (MIN, -10500), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.BEACH, ranges: [(-4500, 5500), (MIN, MAX), (-1900, -1100), (-2225, MAX), (MIN, MAX), (MIN, 2666)] },
+    BiomeLimits { since: .V1_18, biome: Biome.JUNGLE, ranges: [(2000, 5500), (1000, MAX), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.JUNGLE_EDGE, ranges: [(2000, 5500), (1000, 3000), (-1899, MAX), (MIN, MAX), (MIN, MAX), (-500, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.DEEP_OCEAN, ranges: [(-1500, 2000), (MIN, MAX), (-10500, -4551), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.STONE_SHORE, ranges: [(MIN, MAX), (MIN, MAX), (-1900, -1100), (MIN, -2225), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.SNOWY_BEACH, ranges: [(MIN, -4500), (MIN, MAX), (-1900, -1100), (-2225, MAX), (MIN, MAX), (MIN, 2666)] },
+    BiomeLimits { since: .V1_18, biome: Biome.BIRCH_FOREST, ranges: [(-1500, 2000), (1000, 3000), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.DARK_FOREST, ranges: [(-1500, 2000), (3000, MAX), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.SNOWY_TAIGA, ranges: [(MIN, -4500), (-1000, MAX), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.GIANT_TREE_TAIGA, ranges: [(-4500, -1500), (3000, MAX), (-1899, MAX), (MIN, MAX), (MIN, MAX), (-500, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.WOODED_MOUNTAINS, ranges: [(MIN, 2000), (1000, MAX), (-1899, MAX), (4500, 5500), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.SAVANNA, ranges: [(2000, 5500), (MIN, -1000), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.SAVANNA_PLATEAU, ranges: [(2000, 5500), (MIN, -1000), (-1100, MAX), (MIN, 500), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.BADLANDS, ranges: [(5500, MAX), (MIN, 1000), (-1899, MAX), (MIN, 500), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.WOODED_BADLANDS_PLATEAU, ranges: [(5500, MAX), (1000, MAX), (-1899, MAX), (MIN, 500), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.WARM_OCEAN, ranges: [(5500, MAX), (MIN, MAX), (-10500, -1900), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.LUKEWARM_OCEAN, ranges: [(2001, 5500), (MIN, MAX), (-4550, -1900), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.COLD_OCEAN, ranges: [(-4500, -1501), (MIN, MAX), (-4550, -1900), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.DEEP_LUKEWARM_OCEAN, ranges: [(2001, 5500), (MIN, MAX), (-10500, -4551), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.DEEP_COLD_OCEAN, ranges: [(-4500, -1501), (MIN, MAX), (-10500, -4551), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.DEEP_FROZEN_OCEAN, ranges: [(MIN, -4501), (MIN, MAX), (-10500, -4551), (MIN, MAX), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.SUNFLOWER_PLAINS, ranges: [(-1500, 2000), (MIN, -3500), (-1899, MAX), (MIN, MAX), (MIN, MAX), (-500, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.GRAVELLY_MOUNTAINS, ranges: [(MIN, -1500), (MIN, -1000), (-1899, MAX), (4500, 5500), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.FLOWER_FOREST, ranges: [(-1500, 2000), (MIN, -3500), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, -500)] },
+    BiomeLimits { since: .V1_18, biome: Biome.ICE_SPIKES, ranges: [(MIN, -4500), (MIN, -3500), (-1899, MAX), (MIN, MAX), (MIN, MAX), (-500, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.TALL_BIRCH_FOREST, ranges: [(-1500, 2000), (1000, 3000), (-1899, MAX), (MIN, MAX), (MIN, MAX), (-500, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.GIANT_SPRUCE_TAIGA, ranges: [(-4500, -1500), (3000, MAX), (-1900, MAX), (MIN, MAX), (MIN, MAX), (MIN, -500)] },
+    BiomeLimits { since: .V1_18, biome: Biome.SHATTERED_SAVANNA, ranges: [(-1500, MAX), (MIN, 3000), (-1899, 300), (4500, 5500), (MIN, MAX), (501, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.ERODED_BADLANDS, ranges: [(5500, MAX), (MIN, -1000), (-1899, MAX), (MIN, 500), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.BAMBOO_JUNGLE, ranges: [(2000, 5500), (3000, MAX), (-1899, MAX), (MIN, MAX), (MIN, MAX), (-500, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.DRIPSTONE_CAVES, ranges: [(MIN, MAX), (MIN, 6999), (3001, MAX), (MIN, MAX), (1000, 9500), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.LUSH_CAVES, ranges: [(MIN, MAX), (2001, MAX), (MIN, MAX), (MIN, MAX), (1000, 9500), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.MEADOW, ranges: [(-4500, 2000), (MIN, 3000), (300, MAX), (-7799, 500), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.GROVE, ranges: [(MIN, 2000), (-1000, MAX), (-1899, MAX), (MIN, -3750), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.SNOWY_SLOPES, ranges: [(MIN, 2000), (MIN, -1000), (-1899, MAX), (MIN, -3750), (MIN, MAX), (MIN, MAX)] },
+    BiomeLimits { since: .V1_18, biome: Biome.JAGGED_PEAKS, ranges: [(MIN, 2000), (MIN, MAX), (-1899, MAX), (MIN, -3750), (MIN, MAX), (-9333, -4001)] },
+    BiomeLimits { since: .V1_18, biome: Biome.FROZEN_PEAKS, ranges: [(MIN, 2000), (MIN, MAX), (-1899, MAX), (MIN, -3750), (MIN, MAX), (4000, 9333)] },
+    BiomeLimits { since: .V1_18, biome: Biome.STONY_PEAKS, ranges: [(2000, 5500), (MIN, MAX), (-1899, MAX), (MIN, -3750), (MIN, MAX), (-9333, 9333)] },
+]

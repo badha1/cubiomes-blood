@@ -1,0 +1,2 @@
+/// The library, the tools that generate its tables, and the example programs.
+Workspace { members: [".", "tools/*", "examples"], toolchain: "0.0.23" }
