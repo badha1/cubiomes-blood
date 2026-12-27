@@ -1,7 +1,7 @@
 /// `cubiomes`: Minecraft Java Edition biome, terrain, structure, ore and loot generation.
 Package {
     name: "cubiomes"
-    version: "0.1.0"
+    version: "0.1.1"
     // For the functions that run on all cores, and for `search_seeds_to_file`. A package that fetches this
     // one has to grant the same.
     caps: [.Fs, .Scheduler]
