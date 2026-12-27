@@ -4,6 +4,8 @@ namespace cubiomes
 /// Nether biomes depend on temperature and humidity. The game also has altitude and weirdness here,
 /// but they are always zero, so biomes don't change with height at scale 1:4.
 pub struct NetherNoise {
+    /// How climates are compared depends on it.
+    pub version: Version = Version.NEWEST
     pub temperature: DoublePerlinNoise = DoublePerlinNoise {}
     pub humidity: DoublePerlinNoise = DoublePerlinNoise {}
 }
@@ -20,25 +22,49 @@ pub fn NetherNoise.set_seed(mut noise: NetherNoise, seed: u64) {
 @derive(Copy)
 priv struct NetherPoint { temperature: f32, humidity: f32, offset: f32, biome: i32 }
 
+/// In the order in which the game goes through them from 1.18 on. The first of the nearest wins.
 priv const NETHER_POINTS: [NetherPoint; 5] = [
     NetherPoint { temperature: 0.0, humidity: 0.0, offset: 0.0, biome: Biome.NETHER_WASTES },
-    NetherPoint { temperature: 0.0, humidity: -0.5, offset: 0.0, biome: Biome.SOUL_SAND_VALLEY },
     NetherPoint { temperature: 0.4, humidity: 0.0, offset: 0.0, biome: Biome.CRIMSON_FOREST },
-    NetherPoint { temperature: 0.0, humidity: 0.5, offset: 0.140625, biome: Biome.WARPED_FOREST },
+    NetherPoint { temperature: 0.0, humidity: -0.5, offset: 0.0, biome: Biome.SOUL_SAND_VALLEY },
     NetherPoint { temperature: -0.5, humidity: 0.0, offset: 0.030625, biome: Biome.BASALT_DELTAS },
+    NetherPoint { temperature: 0.0, humidity: 0.5, offset: 0.140625, biome: Biome.WARPED_FOREST },
 ]
 
+/// The squared distance along one axis, in units of 0.0001, as the game rounds it from 1.18 on.
+/// The end of a range is outside of it from 26.4 on, even if the range is a single value.
+@inline(always) @overflow(wrap)
+priv fn scaled_distance(version: Version, point: f32, value: i64) -> i64 {
+    let distance = value - (point * 10000.0).round().to_i64()
+    if distance >= 0 && version >= Version.V26_4 { distance += 1 }
+    distance * distance
+}
+
+/// The squared distance of a climate to that of a biome.
+@inline(always)
+priv fn nether_distance(version: Version, point: NetherPoint, temperature: f32, humidity: f32) -> f64 {
+    if version < Version.V1_18 {
+        let dx = point.temperature - temperature
+        let dy = point.humidity - humidity
+        return (dx * dx + dy * dy + point.offset).to_f64()
+    }
+    // These are whole numbers far below 2^53, so nothing is lost.
+    let along = scaled_distance(version, point.temperature, climate_scaled(temperature)) + scaled_distance(version, point.humidity, climate_scaled(humidity))
+    along.to_f64() + (point.offset.to_f64() * 100000000.0).round()
+}
+
 /// The biome at a 1:4 position, and how much nearer its climate is than that of the next biome.
+///
+/// If two biomes are equally near, the game from 1.18 on keeps the one that it looked up last. The
+/// result is then the biome that it finds if it hasn't looked up any.
 pub fn NetherNoise.biome_and_margin(noise: NetherNoise, x: i32, z: i32) -> (i32, f32) {
     let temperature = noise.temperature.sample(x.to_f64(), 0.0, z.to_f64()).to_f32()
     let humidity = noise.humidity.sample(x.to_f64(), 0.0, z.to_f64()).to_f32()
     let biome = Biome.NETHER_WASTES
-    let nearest = std.f32.MAX
-    let second = std.f32.MAX
+    let nearest = std.f64.MAX
+    let second = std.f64.MAX
     for point in NETHER_POINTS {
-        let dx = point.temperature - temperature
-        let dy = point.humidity - humidity
-        let distance = dx * dx + dy * dy + point.offset
+        let distance = nether_distance(noise.version, point, temperature, humidity)
         if distance < nearest {
             second = nearest
             nearest = distance
@@ -47,7 +73,8 @@ pub fn NetherNoise.biome_and_margin(noise: NetherNoise, x: i32, z: i32) -> (i32,
             second = distance
         }
     }
-    (biome, second.sqrt() - nearest.sqrt())
+    let scale = if noise.version < Version.V1_18 { 1.0 } else { 0.0001 }
+    (biome, ((second.sqrt() - nearest.sqrt()) * scale).to_f32())
 }
 
 /// The biome at a 1:4 position.
@@ -87,6 +114,7 @@ pub fn NetherNoise.generate_volume(noise: NetherNoise, mut out: [i32], range: Ra
     }
     let temperature_grid = new_noise_grid(noise.temperature, range.x * step, step, width)
     let humidity_grid = new_noise_grid(noise.humidity, range.x * step, step, width)
+    let margin = nether_margin(noise.version)
     let temperatures = Vec.filled(width, 0.0f32)
     let humidities = Vec.filled(width, 0.0f32)
     for j in 0..range.size_z {
@@ -94,7 +122,7 @@ pub fn NetherNoise.generate_volume(noise: NetherNoise, mut out: [i32], range: Ra
         sample_grid_row(mut temperature_grid, mut temperatures, noise.temperature, z)
         sample_grid_row(mut humidity_grid, mut humidities, noise.humidity, z)
         let row = j.to_u64() * width
-        for i in 0..width { out[row + i] = nearest_nether_biome(temperatures[i], humidities[i]) }
+        for i in 0..width { out[row + i] = nearest_nether_biome(temperatures[i], humidities[i], margin) }
         for i in 0..width {
             if out[row + i] < 0 { out[row + i] = noise.biome_at((range.x + i.to_i32()) * step, z) }
         }
@@ -102,15 +130,22 @@ pub fn NetherNoise.generate_volume(noise: NetherNoise, mut out: [i32], range: Ra
     repeat_plane(mut out, range)
 }
 
-/// How much nearer than another one a climate must be to be certainly the nearest, with errors of
-/// `GRID_ERROR` in both values. No two climates are more than 1 apart on either axis.
-priv const NETHER_MARGIN: f32 = 0.00003
+/// How much nearer than another one a climate must be to be certainly the nearest, in squared
+/// distance.
+///
+/// The errors of `GRID_ERROR` in both values take 0.00003 of it. The distances of two biomes along
+/// both axes add up to at most 1, so rounding the values by less than 0.0001 takes another 0.0002,
+/// and so does the end of the ranges in 26.4.
+priv fn nether_margin(version: Version) -> f32 {
+    if version < Version.V1_18 { return 0.00003 }
+    if version < Version.V26_4 { 0.00025 } else { 0.00045 }
+}
 
 /// The biome for an approximate climate, or -1 if it is too close to another one.
 ///
 /// The square of the climate itself is left out of the squared distances, as it is the same in all.
 @inline(always)
-priv fn nearest_nether_biome(temperature: f32, humidity: f32) -> i32 {
+priv fn nearest_nether_biome(temperature: f32, humidity: f32, margin: f32) -> i32 {
     let biome = Biome.NETHER_WASTES
     let nearest: f32 = 0.0
     let second = std.f32.MAX
@@ -123,5 +158,5 @@ priv fn nearest_nether_biome(temperature: f32, humidity: f32) -> i32 {
         biome = if is_nearer { point.biome } else { biome }
         nearest = if is_nearer { distance } else { nearest }
     }
-    if second - nearest > NETHER_MARGIN { biome } else { -1 }
+    if second - nearest > margin { biome } else { -1 }
 }

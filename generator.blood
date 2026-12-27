@@ -31,7 +31,7 @@ pub struct Generator {
     pub overworld: OverworldNoise
     /// The terrain that decides where the oceans of Beta 1.7 and earlier are.
     pub beta_surface: BetaSurfaceNoise = BetaSurfaceNoise {}
-    pub nether: NetherNoise = NetherNoise {}
+    pub nether: NetherNoise
     pub end: EndNoise
 }
 
@@ -43,7 +43,7 @@ pub fn Generator.new(version: Version, options: GeneratorOptions) -> Generator {
     } else {
         OverworldNoise.Climate(BiomeNoise.new(version))
     }
-    Generator { version, options, overworld, end: EndNoise.new(version) }
+    Generator { version, options, overworld, nether: NetherNoise { version }, end: EndNoise.new(version) }
 }
 
 /// Prepares the generator for a dimension of a world.

@@ -6,13 +6,13 @@ Cubiomes is a standalone library, written in [Blood](https://github.com/anomalyc
 
 This library gives the same results as the [C version](https://github.com/xpple/cubiomes) it was ported from, except where that [differs from the game](#development), in much less time:
 
-- **Nether maps are 19× faster** on one core, and more than 40× on eight.
+- **Nether maps are 18× faster** on one core, and more than 40× on eight.
 - **Overworld maps of 26.4 are 4 to 9× faster** on one core, and 18 to 25× on eight.
 - **Searching seeds of 26.4 for a rare biome is 3 to 5× faster**, because a seed is dropped as soon as the biome is impossible.
 
 | Operation | C | Blood, one core | Speedup | Blood, eight cores | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Nether biome map, 1:4 | 6.3 ms | 0.32 ms | **19×** | 0.15 ms | **43×** |
+| Nether biome map, 1:4 | 6.3 ms | 0.34 ms | **18×** | 0.15 ms | **42×** |
 | End biome map, 1:4 | 0.66 ms | 0.054 ms | **12×** | 0.077 ms | 8.6× |
 | Overworld biome map, 1:1 | 69.1 ms | 7.7 ms | **9.0×** | 2.8 ms | **25×** |
 | Overworld biome map, 1:4 | 90.4 ms | 20.6 ms | **4.4×** | 4.9 ms | **18×** |
@@ -24,7 +24,7 @@ This library gives the same results as the [C version](https://github.com/xpple/
 | Terrain of 16 chunks, every block | 11.1 ms | 4.8 ms | **2.3×** | | |
 | Overworld biome map of 1.17, 1:4 | 0.90 ms | 0.48 ms | **1.9×** | 0.25 ms | 3.6× |
 
-The version is 26.4 unless the table says otherwise. The 1:4 maps have 256×256 cells and the 1:1 map has 512×512. The C library has no threads of its own, so its times are for one core. The End map is so quick that sharing it between cores costs more than it saves.
+The version is 26.4 unless the table says otherwise. The 1:4 maps have 256×256 cells and the 1:1 map has 512×512. The C library has no threads of its own, so its times are for one core. Its time for the Nether is without the [correction](#development) that `speed.sh` applies, which makes it slower. The End map is so quick that sharing it between cores costs more than it saves.
 
 Not everything gains as much. Fully seeding a generator and finding the spawn are 1.1× as fast, and finding strongholds is 1.3×. Rolling the loot of a buried treasure is slower, at 229 ns instead of 147 ns.
 
@@ -314,6 +314,7 @@ pub fn main() fails { std.sys.IoError } {
 - **Village chests in 1.14 and 1.15** never have a loot seed. This is not a gap in the library: the game itself only picks the loot when a player opens the chest.
 - **Trail ruins** come without the items that are buried in them.
 - **The world spawn** is an estimate, because the library doesn't model individual blocks.
+- **Nether biomes from 1.18 on** can differ from the game in very rare places that are equally near to two biomes: about 1 in 15,000, and 1 in 180,000 in 26.4. What the game picks there depends on the place that it looked up before.
 - **The seed finder** can miss small patches of a biome from 1.18 on, unless `spacing` is 1.
 
 ## Development
@@ -332,7 +333,7 @@ Some files in `tables` are generated. These commands write them again:
 | `structure_layouts.blood` | `data/minecraft/structure` (`structures` before 1.21) and `data/minecraft/worldgen` from the game's server file, in one directory per version, such as `layouts/26_4` | `blood run structure_layouts.main -- layouts tables/structure_layouts.blood` |
 | `xoroshiro_jumps.blood` | None | `blood run xoroshiro_jumps.main -- tables/xoroshiro_jumps.blood` |
 
-The results are the same as those of the C version, except where that differs from the game: the loot of desert pyramids and igloos in 1.19.2, and some enchantments and compasses in loot. The comparison knows these differences. What the C version lacks was compared with the game itself. After a change to the calculations, check that the results are still the same, and measure the difference in speed:
+The results are the same as those of the C version, except where that differs from the game: the loot of desert pyramids and igloos in 1.19.2, some enchantments and compasses in loot, and about 1 in 5,000 Nether biomes from 1.18 on. The comparison knows these differences, or corrects them in the C version with `tools/harness/c/fixes.patch`. What the C version lacks was compared with the game itself. After a change to the calculations, check that the results are still the same, and measure the difference in speed:
 
 ```
 $ tools/harness/compare.sh

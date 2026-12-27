@@ -1,8 +1,88 @@
 Fixes for errors in the C library that the Blood port doesn't have: reads and writes outside of
 arrays, a depth that overflows, a null check of the wrong pointer, state that isn't restored, two
-damaged nodes of the 26.2 biome tree, and climate limits that leave out parts of two cave biomes.
-Without them the results of C are wrong or depend on what is in memory.
+damaged nodes of the 26.2 biome tree, climate limits that leave out parts of two cave biomes, and
+Nether climates that aren't rounded as in the game from 1.18 on. Without them the results of C are
+wrong or depend on what is in memory.
 
+diff --git a/biomenoise.c b/biomenoise.c
+index d927e6c..4e43970 100644
+--- a/biomenoise.c
++++ b/biomenoise.c
+@@ -184,11 +184,12 @@ void setNetherSeed(NetherNoise *nn, uint64_t seed)
+ int getNetherBiome(const NetherNoise *nn, int x, int y, int z, float *ndel)
+ {
+     const float npoints[5][4] = {
++        // PATCH: in the order of the game, which decides between equally near biomes.
+         { 0,    0,      0,              nether_wastes       },
+-        { 0,   -0.5,    0,              soul_sand_valley    },
+         { 0.4,  0,      0,              crimson_forest      },
+-        { 0,    0.5,    0.375*0.375,    warped_forest       },
++        { 0,   -0.5,    0,              soul_sand_valley    },
+         {-0.5,  0,      0.175*0.175,    basalt_deltas       },
++        { 0,    0.5,    0.375*0.375,    warped_forest       },
+     };
+ 
+     y = 0;
+@@ -196,13 +197,25 @@ int getNetherBiome(const NetherNoise *nn, int x, int y, int z, float *ndel)
+     float humidity = sampleDoublePerlin(&nn->humidity, x, y, z);
+ 
+     int i, id = 0;
+-    float dmin = FLT_MAX;
+-    float dmin2 = FLT_MAX;
++    double dmin = DBL_MAX;
++    double dmin2 = DBL_MAX;
+     for (i = 0; i < 5; i++)
+     {
+         float dx = npoints[i][0] - temp;
+         float dy = npoints[i][1] - humidity;
+-        float dsq = dx*dx + dy*dy + npoints[i][2];
++        double dsq = dx*dx + dy*dy + npoints[i][2];
++        if (nn->mc >= MC_1_18)
++        {   // PATCH: climates are whole numbers from 1.18 on, and the end of a
++            // range is outside of it from 26.4 on.
++            int64_t t = (int64_t)(temp * 10000.0F) - llround(npoints[i][0] * 10000.0);
++            int64_t h = (int64_t)(humidity * 10000.0F) - llround(npoints[i][1] * 10000.0);
++            if (nn->mc >= MC_26_4)
++            {
++                t += t >= 0;
++                h += h >= 0;
++            }
++            dsq = (double)(t*t + h*h) + round(npoints[i][2] * 1e8);
++        }
+         if (dsq < dmin)
+         {
+             dmin2 = dmin;
+@@ -214,7 +227,7 @@ int getNetherBiome(const NetherNoise *nn, int x, int y, int z, float *ndel)
+     }
+ 
+     if (ndel)
+-        *ndel = sqrtf(dmin2) - sqrtf(dmin);
++        *ndel = (sqrt(dmin2) - sqrt(dmin)) * (nn->mc >= MC_1_18 ? 0.0001 : 1.0);
+ 
+     id = (int) npoints[id][3];
+     return id;
+@@ -299,6 +312,9 @@ int mapNether3D(const NetherNoise *nn, int *out, Range r, float confidence)
+                 int zj = (r.z+j)*scale;
+                 int v = getNetherBiome(nn, xi, yk, zj, &noisedelta);
+                 yout[j*r.sx+i] = v;
++                // PATCH: rounding the climates can change the distances by this much.
++                if (nn->mc >= MC_1_18)
++                    noisedelta -= 0.0006F;
+                 float cellrad = noisedelta * invgrad;
+                 fillRad3D(out, i, j, k, r.sx, r.sy, r.sz, v, cellrad);
+             }
+diff --git a/biomenoise.h b/biomenoise.h
+index ab9400e..ee51345 100644
+--- a/biomenoise.h
++++ b/biomenoise.h
+@@ -60,6 +60,7 @@ STRUCT(NetherNoise)
+     DoublePerlinNoise temperature;
+     DoublePerlinNoise humidity;
+     PerlinNoise oct[8]; ///< buffer for octaves in double perlin noise
++    int mc; // PATCH: how climates are compared depends on the version
+ };
+ 
+ /// \struct EndNoise
 diff --git a/features/stronghold.c b/features/stronghold.c
 index b3e5f62..4bcc295 100644
 --- a/features/stronghold.c
@@ -17,7 +97,7 @@ index b3e5f62..4bcc295 100644
              int maxY = p->bb1.y;
              for (int i = 0; i < count; i++) {
 diff --git a/finders.c b/finders.c
-index a5c0fbf..34acdc2 100644
+index a5c0fbf..f7b93e8 100644
 --- a/finders.c
 +++ b/finders.c
 @@ -2108,8 +2108,6 @@ L_feature:
@@ -138,6 +218,18 @@ index 6855c25..3f7c6b6 100644
      int8_t type;
      int chestCount;
      Pos chestPoses[4];        ///< assume a maximum of four chests
+diff --git a/generator.c b/generator.c
+index 0f760b0..5b83190 100644
+--- a/generator.c
++++ b/generator.c
+@@ -121,6 +121,7 @@ void applySeed(Generator *g, int dim, uint64_t seed)
+     }
+     else if (dim == DIM_NETHER && g->mc >= MC_1_16_1)
+     {
++        g->nn.mc = g->mc;
+         setNetherSeed(&g->nn, seed);
+     }
+     else if (dim == DIM_END && g->mc >= MC_1_9)
 diff --git a/noise.c b/noise.c
 index b097135..6e370ce 100644
 --- a/noise.c

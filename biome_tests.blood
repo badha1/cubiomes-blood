@@ -41,6 +41,23 @@ test "the origin of the Nether is a waste in 1.18.2" {
     assert generator.biome_at(1, 0, 0, 0) == Biome.NETHER_WASTES
 }
 
+test "the climates of the Nether are rounded from 1.18 on" {
+    // At the first place the rounding decides, and at the second one the end of the ranges.
+    for (version, first, second) in [
+        (Version.V1_17, Biome.BASALT_DELTAS, Biome.CRIMSON_FOREST)
+        (Version.V1_18, Biome.NETHER_WASTES, Biome.NETHER_WASTES)
+        (Version.V26_3, Biome.NETHER_WASTES, Biome.NETHER_WASTES)
+        (Version.V26_4, Biome.NETHER_WASTES, Biome.CRIMSON_FOREST)
+    ] {
+        let generator = Generator.new(version, GeneratorOptions {})
+        generator.set_seed(Dimension.Nether, 7)
+        check_biomes(generator, [
+            KnownBiome { scale: 4, x: 437, y: 0, z: -314, biome: first }
+            KnownBiome { scale: 4, x: 367, y: 0, z: -330, biome: second }
+        ])
+    }
+}
+
 test "26.4 fixes the rounding of climates, MC-262252" {
     let generator = Generator.new(Version.V26_3, GeneratorOptions {})
     generator.set_seed(Dimension.Overworld, (-3829811542736183482i64).to_u64())
