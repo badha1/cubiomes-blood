@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # This installs the compiler version that `workspace.blood` pins.
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
       - run: blood check
       - run: blood test
       - name: Check that the generated tables are up to date
