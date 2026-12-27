@@ -340,8 +340,15 @@ priv fn perlin_cell(d: [u8; 257], h1: u8, h2: u8, h3: u8, d1: f64, d2: f64, d3: 
     lerp(fade(d3), std.simd.f64x2.lane(ends, 0), std.simd.f64x2.lane(ends, 1))
 }
 
+/// A lattice cell and a position in it, as `perlin_cell` takes them.
+///
+/// The callers pass it on themselves, because the compiler stops inlining `gradient_dot_pair` if
+/// `perlin_cell` is called any deeper. With Blood 0.0.25 that made the noise 1.6 times slower.
+@derive(Copy)
+priv struct PerlinPosition { h1: u8, h2: u8, h3: u8, d1: f64, d2: f64, d3: f64, t2: f64 }
+
 @inline(always)
-priv fn perlin_sample_shifted(noise: PerlinNoise, x: f64, y: f64, z: f64, y_amp: f64, y_max: f64, y_shift: f64) -> f64 {
+priv fn perlin_position(noise: PerlinNoise, x: f64, y: f64, z: f64, y_amp: f64, y_max: f64, y_shift: f64) -> PerlinPosition {
     let h2 = noise.h2
     let d2 = noise.d2
     let t2 = noise.t2
@@ -362,17 +369,19 @@ priv fn perlin_sample_shifted(noise: PerlinNoise, x: f64, y: f64, z: f64, y_amp:
         let y_clamp = if y_max >= 0.0 && y_max < d2 { y_max } else { d2 }
         d2 -= (y_clamp / y_amp + y_shift).floor() * y_amp
     }
-    perlin_cell(noise.d, i1.to_i32().to_u8(), h2, i3.to_i32().to_u8(), d1, d2, d3, t2)
+    PerlinPosition { h1: i1.to_i32().to_u8(), h2, h3: i3.to_i32().to_u8(), d1, d2, d3, t2 }
 }
 
 /// Samples Perlin noise. A nonzero `y_amp` smears the y axis in steps of that size.
 pub fn PerlinNoise.sample(noise: PerlinNoise, x: f64, y: f64, z: f64, y_amp: f64, y_max: f64) -> f64 {
-    perlin_sample_shifted(noise, x, y, z, y_amp, y_max, 0.0)
+    let at = perlin_position(noise, x, y, z, y_amp, y_max, 0.0)
+    perlin_cell(noise.d, at.h1, at.h2, at.h3, at.d1, at.d2, at.d3, at.t2)
 }
 
 /// Samples Perlin noise as Minecraft 1.17 and later do.
 pub fn PerlinNoise.sample_1_17(noise: PerlinNoise, x: f64, y: f64, z: f64, y_amp: f64, y_max: f64) -> f64 {
-    perlin_sample_shifted(noise, x, y, z, y_amp, y_max, PERLIN_Y_SHIFT_1_17)
+    let at = perlin_position(noise, x, y, z, y_amp, y_max, PERLIN_Y_SHIFT_1_17)
+    perlin_cell(noise.d, at.h1, at.h2, at.h3, at.d1, at.d2, at.d3, at.t2)
 }
 
 @inline(always)
