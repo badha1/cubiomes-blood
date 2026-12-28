@@ -1,0 +1,53 @@
+# Blood has an action like this one, but using it downloads the whole repository of the compiler, which
+# takes longer than the tests.
+name: Set up Blood
+description: Installs the compiler version that `workspace.blood` pins, and caches it.
+inputs:
+  store:
+    description: A name for the store in `~/blood-store`, to keep it and the object cache for later runs.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: version
+      shell: bash
+      run: |
+        version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)
+        if [ -z "$version" ]; then
+          echo "::error::workspace.blood pins no toolchain"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - id: cache
+      uses: actions/cache@v6
+      with:
+        path: ~/.blood
+        key: blood-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.version }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        # The installer verifies the checksum of the compiler.
+        curl -fsSL --retry 3 --max-time 60 -o "$RUNNER_TEMP/install.sh" \
+          "https://raw.githubusercontent.com/anomalyco/blood/v$VERSION/tools/install/install.sh"
+        sh "$RUNNER_TEMP/install.sh" --root "$HOME/.blood" --version "$VERSION" --repo anomalyco/blood
+    - shell: bash
+      run: |
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" --version
+    # Blood reuses what it compiled before from its store and its object cache, also when parts of the code have changed since.
+    # A new store is only saved once a week, because the upload takes longer than it gains.
+    - if: inputs.store != ''
+      id: week
+      shell: bash
+      run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+    - if: inputs.store != ''
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/blood-store
+          ~/.cache/blood
+        key: blood-store-${{ inputs.store }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.version }}-${{ steps.week.outputs.week }}
+        restore-keys: |
+          blood-store-${{ inputs.store }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.version }}-

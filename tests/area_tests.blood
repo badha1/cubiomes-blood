@@ -85,6 +85,7 @@ priv fn check_parallel(generator: Generator, range: Range) needs { std.tasks.Tas
 
 // The tests of the climates are apart because a single test may only use so much memory.
 
+@tag("vm")
 test "all cores generate the same as one" {
     provide { std.tasks.Tasks.Deterministic } {
         check_parallel(seeded(.V1_12, .Overworld), Range { scale: 1, x: -20, z: -70, size_x: 33, size_z: 34 })
@@ -92,12 +93,14 @@ test "all cores generate the same as one" {
     }
 }
 
+@tag("vm")
 test "all cores generate the same climates as one" {
     provide { std.tasks.Tasks.Deterministic } {
         check_parallel(seeded(.V1_21_11, .Overworld), Range { scale: 4, x: -20, z: -70, size_x: 4, size_z: 17, y: -4, size_y: 16 })
     }
 }
 
+@tag("vm")
 test "all cores generate the same coarse climates as one" {
     provide { std.tasks.Tasks.Deterministic } {
         // At scales above 1:4 a cell can depend on the cell before it, also across two strips.
@@ -105,6 +108,7 @@ test "all cores generate the same coarse climates as one" {
     }
 }
 
+@tag("vm")
 test "all cores find the same heights as one" {
     provide { std.tasks.Tasks.Deterministic } {
         let generator = seeded(.V1_21_11, .Overworld)

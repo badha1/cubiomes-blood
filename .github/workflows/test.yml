@@ -12,21 +12,35 @@ permissions:
 
 jobs:
   test:
+    name: ${{ matrix.task }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        # The platforms that `setup-blood` supports.
         os: [ubuntu-latest, macos-latest]
+        # These run next to each other, so that the whole takes no longer than the slowest of them.
+        task: [check, native-tests, vm-tests]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 10
+    env:
+      # Every test has to run, also those whose code is the same as in the stored run.
+      BLOOD_NO_VERDICT_CACHE: 1
     steps:
       - uses: actions/checkout@v7
-      # This installs the compiler version that `workspace.blood` pins.
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
-      - run: blood check
-      - run: blood test
-      - name: Check that the generated tables are up to date
+      - uses: ./.github/actions/setup-blood
+        with:
+          # `blood check` always starts afresh.
+          store: ${{ matrix.task != 'check' && matrix.task || '' }}
+      - if: matrix.task == 'check'
+        run: blood check
+      # Optimized tests are about ten times as fast, and still check for overflow. Tests that simulate
+      # several cores only run in Blood's virtual machine, which `--release` can't use.
+      - if: matrix.task == 'native-tests'
+        run: blood test --release --skip-tag vm --db ~/blood-store
+      - if: matrix.task == 'native-tests'
+        name: Check that the generated tables are up to date
         run: |
-          blood run loot_tables.main -- loot/loot_tables tables/loot_sources.blood
-          blood run xoroshiro_jumps.main -- tables/xoroshiro_jumps.blood
+          blood run --db ~/blood-store loot_tables.main -- loot/loot_tables tables/loot_sources.blood
+          blood run --db ~/blood-store xoroshiro_jumps.main -- tables/xoroshiro_jumps.blood
           git diff --exit-code
+      - if: matrix.task == 'vm-tests'
+        run: blood test --tag vm --db ~/blood-store
