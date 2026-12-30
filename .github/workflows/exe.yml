@@ -1,0 +1,26 @@
+name: Build exe
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip -OutFile blood.zip
+          Expand-Archive blood.zip $env:RUNNER_TEMP\blood
+          $b = Get-ChildItem $env:RUNNER_TEMP\blood -Recurse -Filter blood.exe | Select-Object -First 1
+          Add-Content $env:GITHUB_PATH $b.DirectoryName
+      - name: Build engine and window
+        shell: pwsh
+        run: |
+          blood build app.engine.main --release -o engine.exe
+          if ($LASTEXITCODE) { exit 1 }
+          if (-not (.\engine.exe search 26.4 0 1 0 village 300 any 0)) { throw "engine test failed" }
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll /resource:engine.exe,engine.exe /out:CubiomesSearch.exe app\App.cs
+          if ($LASTEXITCODE) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CubiomesSearch
+          path: CubiomesSearch.exe
