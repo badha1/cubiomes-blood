@@ -1,0 +1,72 @@
+/// `engine search VERSION LARGE COUNT START STRUCTURE RADIUS BIOME RADIUS` prints seeds.
+/// `engine map VERSION LARGE SEED DIMENSION X Z SCALE` prints a PPM image.
+namespace app.engine
+
+fn structure(name: str) -> Option<cubiomes.StructureKind> {
+    match name {
+        "village" => .Some(.Village), "outpost" => .Some(.Outpost), "monument" => .Some(.Monument),
+        "mansion" => .Some(.Mansion), "desert_pyramid" => .Some(.DesertPyramid),
+        "jungle_temple" => .Some(.JungleTemple), "swamp_hut" => .Some(.SwampHut), "igloo" => .Some(.Igloo),
+        "shipwreck" => .Some(.Shipwreck), "ancient_city" => .Some(.AncientCity),
+        "trial_chambers" => .Some(.TrialChambers), "trail_ruins" => .Some(.TrailRuins),
+        "ruined_portal" => .Some(.RuinedPortal), "treasure" => .Some(.Treasure),
+        "stronghold" => .Some(.Stronghold),
+        _ => .None,
+    }
+}
+
+fn number(word: str) -> i64 {
+    std.num.parse_i64(word) ?? 0
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.len() < 8 { return }
+        let .Some(version) = cubiomes.Version.parse(a[1]) else { return }
+        let large = a[2] == "1"
+        if a[0] == "map" {
+            let generator = cubiomes.Generator.new(version, cubiomes.GeneratorOptions { large_biomes: large })
+            let dimension: cubiomes.Dimension = match a[4] {
+                "nether" => .Nether, "end" => .End, _ => .Overworld,
+            }
+            generator.set_seed(dimension, number(a[3]).to_u64())
+            let scale = number(a[7]).to_i32()
+            let range = cubiomes.Range {
+                scale: scale, x: number(a[5]).to_i32() / scale - 128, z: number(a[6]).to_i32() / scale - 128,
+                size_x: 256, size_z: 256, y: 15, size_y: 1
+            }
+            let biomes = generator.buffer(range)
+            generator.generate(mut biomes, range)
+            let image = cubiomes.BiomeColors.default().image(biomes[0..range.plane_len()], 256, 256, 2, false)
+            std.sys.Stdio.write_out(image.to_ppm())?
+            return
+        }
+        let structures: Vec<cubiomes.StructurePlace> = []
+        if structure(a[5]) is .Some(kind) {
+            structures.push(cubiomes.StructurePlace { kind: kind, area: cubiomes.Area.around(0, 0, number(a[6]).to_i32()) })
+        }
+        let biomes: Vec<cubiomes.BiomePlace> = []
+        for id in 0..256i32 {
+            if cubiomes.Biome.name(version, id) is .Some(name) {
+                if name == a[7] && a.len() > 8 {
+                    biomes.push(cubiomes.BiomePlace {
+                        area: cubiomes.Area.around(0, 0, number(a[8]).to_i32() / 4)
+                        any_of: cubiomes.BiomeSet.of([id])
+                    })
+                }
+            }
+        }
+        let query = cubiomes.SeedQuery { version: version, large_biomes: large, structures: structures, biomes: biomes }
+        let .Some(finder) = cubiomes.SeedFinder.new(query, number(a[4]).to_u64()) else { return }
+        let wanted = number(a[3])
+        let count: i64 = 0
+        while !finder.is_finished() {
+            for seed in finder.next_batch() {
+                std.sys.Stdio.write_out(std.bytes.of_str("${seed.to_i64()}\n"))?
+                count += 1
+                if count >= wanted { return }
+            }
+        }
+    }
+}

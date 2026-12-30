@@ -1,0 +1,5 @@
+Package {
+    name: "app"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [Dep { name: "cubiomes", caps: [.Fs, .Scheduler] }]
+}
